@@ -230,6 +230,17 @@ impl CachedVolume<'_> {
         self.volume.open_file_io(device, self.cache, path)
     }
 
+    /// Rename a regular file in the fixed root directory without touching its FAT chain.
+    pub fn rename_file<D: SectorDevice>(
+        &mut self,
+        device: &mut D,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<([u8; 11], u32, u16), Error<D::Error>> {
+        self.volume
+            .rename_file_io(device, self.cache, old_path, new_path)
+    }
+
     pub fn create_file<D: SectorDevice>(
         &mut self,
         device: &mut D,
@@ -435,6 +446,18 @@ impl File {
 
     pub const fn is_empty(self) -> bool {
         self.size == 0
+    }
+
+    pub(crate) const fn directory_lba(self) -> u32 {
+        self.directory_lba
+    }
+
+    pub(crate) const fn directory_offset(self) -> u16 {
+        self.directory_offset
+    }
+
+    pub(crate) fn set_short_name(&mut self, short_name: [u8; 11]) {
+        self.short_name = short_name;
     }
 }
 
@@ -740,6 +763,46 @@ impl Volume {
         };
         let _ = self.validate_file_chain_io(device, cache, file)?;
         Ok(file)
+    }
+
+    #[inline(never)]
+    fn rename_file_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<([u8; 11], u32, u16), Error<D::Error>> {
+        let old_name = short_name(old_path)?;
+        let new_name = short_name(new_path)?;
+        if old_name == new_name {
+            return Err(Error::FileExists);
+        }
+        let (_, _, directory_lba, directory_offset) =
+            self.find_root_file_io(device, cache, &old_name)?;
+        match self.find_root_file_io(device, cache, &new_name) {
+            Ok(_) => return Err(Error::FileExists),
+            Err(Error::FileNotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let mut sector = [0u8; SECTOR_SIZE];
+        cache.read(self, device, directory_lba, &mut sector)?;
+        let offset = usize::from(directory_offset);
+        if offset > SECTOR_SIZE - 32 || !offset.is_multiple_of(32) {
+            return Err(Error::InvalidGeometry);
+        }
+        let entry = &mut sector[offset..offset + 32];
+        if entry[0] == 0
+            || entry[0] == 0xe5
+            || entry[11] == 0x0f
+            || entry[11] & 0x08 != 0
+            || entry[..11] != old_name
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+        entry[..11].copy_from_slice(&new_name);
+        self.write_checked_io(device, cache, directory_lba, &sector)?;
+        Ok((new_name, directory_lba, directory_offset))
     }
 
     /// Create a regular file in the fixed root directory; existing names are rejected.

@@ -265,6 +265,21 @@ user_a_list_marker_done:
     testq %rax, %rax
     jne user_a_unexpected_return
 
+    /* Probe persisted rename state through the new name. */
+    movl $10, %eax
+    leaq rename_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    je user_a_create_initial_file
+    testq %rax, %rax
+    js user_a_unexpected_return
+    movl %eax, %edi
+    movl $12, %eax
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    jmp user_a_cold_boot_readback
+user_a_create_initial_file:
     /* Create a new regular file, append in two writes, then read it back. */
     movq $19, %rax
     movabsq $0x40002000, %rdi
@@ -528,15 +543,37 @@ user_a_check_zero_chunk:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+    movl $36, %eax
+    leaq write_path(%rip), %rdi
+    leaq rename_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq write_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movl $36, %eax
+    leaq rename_path(%rip), %rdi
+    leaq reuse_path(%rip), %rsi
+    int $0x80
+    cmpq $-17, %rax
+    jne user_a_unexpected_return
+    movl $1, %eax
+    movl $76, %edi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
     movq $1, %rax
     movq $53, %rdi
     int $0x80
     jmp user_a_write_test_done
 
 user_a_cold_boot_readback:
-    /* A fresh QEMU process starts here only if NEW.TXT survived the prior boot. */
+    /* A fresh QEMU process starts here only if RENAMED.TXT survived the prior boot. */
     movq $34, %rax
-    leaq write_path(%rip), %rdi
+    leaq rename_path(%rip), %rdi
     int $0x80
     cmpq $1, %rax
     jne user_a_unexpected_return
@@ -560,7 +597,7 @@ user_a_cold_boot_readback:
     testq %rax, %rax
     jne user_a_unexpected_return
     movq $10, %rax
-    leaq write_path(%rip), %rdi
+    leaq rename_path(%rip), %rdi
     int $0x80
     cmpq $1, %rax
     jne user_a_unexpected_return
@@ -707,6 +744,8 @@ missing_path:
     .asciz "MISSING.TXT"
 write_path:
     .asciz "NEW.TXT"
+rename_path:
+    .asciz "RENAMED.TXT"
 reuse_path:
     .asciz "REUSE.TXT"
 probe_text:

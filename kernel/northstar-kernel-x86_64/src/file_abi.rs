@@ -121,6 +121,21 @@ impl FileTable {
         Ok(())
     }
 
+    pub fn rename_file(
+        &mut self,
+        directory_lba: u32,
+        directory_offset: u16,
+        short_name: [u8; 11],
+    ) {
+        for entry in self.entries.iter_mut().flatten() {
+            if entry.file.directory_lba() == directory_lba
+                && entry.file.directory_offset() == directory_offset
+            {
+                entry.file.set_short_name(short_name);
+            }
+        }
+    }
+
     pub fn close(&mut self, descriptor: u64) -> Result<(), TableError> {
         let index = descriptor_index(descriptor)?;
         self.entries[index]
