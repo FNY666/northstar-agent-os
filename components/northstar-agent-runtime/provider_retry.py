@@ -629,7 +629,8 @@ def execute(
             summary = summary.with_fault(attempt, fault)
             keep, decision = policy.plan(attempt, fault, waited_ms=summary.waited_ms)
             if keep is None:
-                assert isinstance(decision, StopRetry)
+                if not isinstance(decision, StopRetry):
+                    raise TypeError("retry policy returned a non-StopRetry stop decision")
                 summary = summary.with_stop(attempt, decision)
                 raise
             assert isinstance(decision, AttemptRecord)  # plan() returns one of the two

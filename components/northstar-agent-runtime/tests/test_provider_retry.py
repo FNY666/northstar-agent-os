@@ -563,6 +563,20 @@ class ExecuteTests(unittest.TestCase):
         execute(call, policy=RetryPolicy(max_attempts=2, base_delay_ms=5, jitter="none", sleeper=lambda seconds: slept.append(seconds)))
         self.assertEqual([0.005], slept)
 
+    def test_execute_rejects_an_invalid_stop_decision_explicitly(self):
+        class InvalidPolicy:
+            enabled = True
+            sleeper = None
+
+            def plan(self, attempt, fault, *, waited_ms=0):
+                return None, object()
+
+        def call():
+            raise _error("invalid api key", status=401)
+
+        with self.assertRaisesRegex(TypeError, "StopRetry"):
+            execute(call, policy=InvalidPolicy())
+
     def test_a_stop_is_reported_as_a_decision_not_an_action(self):
         seen: list[AttemptRecord] = []
 
