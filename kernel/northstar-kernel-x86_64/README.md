@@ -30,6 +30,7 @@ rustup target add x86_64-unknown-none
 ./kernel/northstar-kernel-x86_64/tests/run-fat16-process-spawn-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-root-shell-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-elf-page-permissions-qemu.sh
+./kernel/northstar-kernel-x86_64/tests/run-kernel-wx-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-frame-allocator-tests.sh
 ./kernel/northstar-kernel-x86_64/tests/run-frame-allocator-qemu.sh
 ./kernel/northstar-kernel-x86_64/tests/run-e820-qemu.sh

@@ -42,6 +42,7 @@ fn main() {
     let user_fault_test = user_fault_test_mode;
     let kernel_exception_test =
         env::var("NORTHSTAR_KERNEL_EXCEPTION_TEST").ok().as_deref() == Some("1");
+    let kernel_wx_test = env::var("NORTHSTAR_KERNEL_WX_TEST").ok().as_deref() == Some("1");
     let frame_allocator_test =
         env::var("NORTHSTAR_FRAME_ALLOCATOR_TEST").ok().as_deref() == Some("1");
     let high_frame_test = env::var("NORTHSTAR_HIGH_FRAME_TEST").ok().as_deref() == Some("1");
@@ -125,6 +126,7 @@ fn main() {
         || user_fault_test_mode
         || elf_page_permissions_test
         || kernel_exception_test
+        || kernel_wx_test
         || frame_allocator_test
         || high_frame_test
         || demand_paging_test
@@ -207,6 +209,7 @@ fn main() {
         user_fault_test_mode,
         elf_page_permissions_test,
         kernel_exception_test,
+        kernel_wx_test,
         frame_allocator_test,
         demand_paging_test,
         brk_test,
@@ -312,6 +315,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_ELF_PAGE_PERMISSION_SCENARIO");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_EXCEPTION_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_WX_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FRAME_ALLOCATOR_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_HIGH_FRAME_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_DEMAND_PAGING_TEST");
@@ -339,6 +343,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_user_fault_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_elf_page_permissions_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_kernel_exception_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_kernel_wx_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_frame_allocator_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_high_frame_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_demand_paging_test)");
@@ -380,6 +385,9 @@ fn main() {
     }
     if kernel_exception_test {
         println!("cargo:rustc-cfg=northstar_kernel_exception_test");
+    }
+    if kernel_wx_test {
+        println!("cargo:rustc-cfg=northstar_kernel_wx_test");
     }
     if frame_allocator_test {
         println!("cargo:rustc-cfg=northstar_frame_allocator_test");
@@ -452,7 +460,7 @@ fn main() {
     println!("cargo:rustc-link-arg=-T{}", linker_script.display());
     println!(
         "cargo:rustc-link-arg=--defsym=__northstar_bios_user_elf_staged={}",
-        if fat16_boot { 0 } else { 1 }
+        if fat16_boot || e1000_test { 0 } else { 1 }
     );
     println!("cargo:rustc-link-arg=-nostdlib");
     println!("cargo:rustc-link-arg=-static");

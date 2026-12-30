@@ -54,6 +54,7 @@ if [ "$COMPAT_BUILD" != 1 ]; then
     || [ "${NORTHSTAR_USER_FAULT_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_KERNEL_EXCEPTION_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_KERNEL_WX_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_FRAME_ALLOCATOR_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_HIGH_FRAME_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_DEMAND_PAGING_TEST:-0}" = 1 ] \
@@ -77,6 +78,9 @@ fi
 BIOS_STAGE_USER_ELF=1
 if [ "$FAT16_BOOT_BUILD" = 1 ] \
   && [ "${NORTHSTAR_FAT32_USER_ABI_TEST:-0}" != 1 ]; then
+  BIOS_STAGE_USER_ELF=0
+fi
+if [ "$E1000_TEST" = 1 ]; then
   BIOS_STAGE_USER_ELF=0
 fi
 

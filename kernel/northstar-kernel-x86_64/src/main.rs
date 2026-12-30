@@ -42,7 +42,7 @@ mod anonymous_mmap;
 mod brk;
 use anonymous_mmap::{MappingError, MmapState, MAX_MMAP_PAGES, MMAP_BASE, MMAP_END};
 mod page_table;
-use page_table::user_leaf_entry;
+use page_table::{supervisor_leaf_entry, user_leaf_entry};
 #[allow(dead_code)]
 mod ata_pio;
 mod dhcp;
@@ -76,6 +76,13 @@ use file_abi::{FileTable, TableError, MAX_OPEN_FILES, MAX_READ_BYTES, MAX_WRITE_
 use page_table::NO_EXECUTE;
 
 const PAGE_SIZE: usize = ELF_PAGE_SIZE;
+const KERNEL_IDENTITY_WINDOW_SIZE: u64 = 2 * 1024 * 1024;
+const KERNEL_IDENTITY_PT_COUNT: usize = 2;
+const PAGE_TABLE_ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
+const PAGE_PRESENT: u64 = 1;
+const PAGE_WRITABLE: u64 = 1 << 1;
+const PAGE_USER: u64 = 1 << 2;
+const PAGE_HUGE: u64 = 1 << 7;
 const USER_BASE: u64 = 0x4000_0000;
 const USER_CODE: u64 = USER_BASE;
 const USER_WINDOW_SIZE: u64 = 0x20_0000;
@@ -586,6 +593,28 @@ static mut VGA_ROW: usize = 0;
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 static mut VGA_COLUMN: usize = 0;
 static mut NX_ENABLED: bool = false;
+#[cfg(northstar_kernel_wx_test)]
+#[used]
+#[unsafe(link_section = ".rodata.northstar_kernel_wx_probe")]
+static KERNEL_WX_RODATA_PROBE: u8 = 0xa5;
+#[cfg(northstar_kernel_wx_test)]
+#[used]
+#[unsafe(link_section = ".data.northstar_kernel_wx_probe")]
+static mut KERNEL_WX_DATA_PROBE: u8 = 0x3c;
+#[cfg(northstar_kernel_wx_test)]
+#[used]
+#[unsafe(link_section = ".bss.northstar_kernel_wx_probe")]
+static mut KERNEL_WX_BSS_PROBE: u8 = 0;
+#[cfg(northstar_kernel_wx_test)]
+static mut KERNEL_WX_EXPECTED_ADDRESS: u64 = 0;
+#[cfg(northstar_kernel_wx_test)]
+static mut KERNEL_WX_EXPECTED_RIP: u64 = 0;
+#[cfg(northstar_kernel_wx_test)]
+static mut KERNEL_WX_EXPECTED_RESUME: u64 = 0;
+#[cfg(northstar_kernel_wx_test)]
+static mut KERNEL_WX_EXPECTED_KIND: u8 = 0;
+#[cfg(northstar_kernel_wx_test)]
+static mut KERNEL_WX_FAULT_MASK: u8 = 0;
 #[unsafe(no_mangle)]
 static mut USER_FPU_STATES: [FpuState; MAX_RUNTIME_TASKS] = [FpuState([0; 512]); MAX_RUNTIME_TASKS];
 #[unsafe(no_mangle)]
@@ -747,10 +776,25 @@ unsafe extern "C" {
     static mut gdt_tss_high: u64;
     static __kernel_start: u8;
     static __kernel_end: u8;
+    static __kernel_text_start: u8;
+    static __kernel_text_end: u8;
+    static __kernel_rodata_start: u8;
+    static __kernel_rodata_end: u8;
+    static __kernel_data_start: u8;
+    static __kernel_data_end: u8;
+    static __kernel_bss_start: u8;
+    static __kernel_bss_end: u8;
     static __kernel_boot_stack_bottom: u8;
     static __kernel_boot_stack_top: u8;
     static mut __pd: [u64; 512];
     static mut __pdpt: [u64; 512];
+    static mut __kernel_identity_pts: [[u64; 512]; 2];
+    #[cfg(northstar_kernel_wx_test)]
+    static northstar_kernel_wx_probe_fault_site: u8;
+    #[cfg(northstar_kernel_wx_test)]
+    static northstar_kernel_wx_probe_resume: u8;
+    #[cfg(northstar_kernel_wx_test)]
+    fn northstar_kernel_wx_probe_write(address: u64);
     static user_b_image_start: u8;
     static user_b_image_end: u8;
     fn enter_user_frame(frame: *mut TrapFrame) -> !;
@@ -1538,6 +1582,294 @@ fn enable_nx_if_supported() -> bool {
         efer_nxe = ((high as u64) << 32) | low as u64;
     }
     supported && cr0 & (1 << 16) != 0 && efer_nxe & (1 << 11) != 0
+}
+
+fn apply_identity_permission_range(
+    pt: *mut u64,
+    window_base: u64,
+    start: u64,
+    end: u64,
+    writable: bool,
+    executable: bool,
+) -> bool {
+    let page_size = PAGE_SIZE as u64;
+    if start > end || start & (page_size - 1) != 0 || end & (page_size - 1) != 0 {
+        return false;
+    }
+    let window_end = window_base + KERNEL_IDENTITY_WINDOW_SIZE;
+    if start >= window_end || end <= window_base {
+        return true;
+    }
+    let range_start = start.max(window_base);
+    let range_end = end.min(window_end);
+    if range_start & (page_size - 1) != 0 || range_end & (page_size - 1) != 0 {
+        return false;
+    }
+    let mut address = range_start;
+    while address < range_end {
+        let index = ((address - window_base) / page_size) as usize;
+        let Some(entry) = supervisor_leaf_entry(address, writable, executable, true) else {
+            return false;
+        };
+        unsafe { pt.add(index).write(entry) };
+        address += page_size;
+    }
+    true
+}
+
+/// Split only 2 MiB identity windows containing the kernel image or boot stack.
+/// Other first-GiB mappings and the independent PCI-MMIO branch are unchanged.
+fn install_kernel_identity_permissions(nx_enabled: bool) -> Option<usize> {
+    if !nx_enabled {
+        return None;
+    }
+    let text_start = addr_of!(__kernel_text_start) as u64;
+    let text_end = addr_of!(__kernel_text_end) as u64;
+    let rodata_start = addr_of!(__kernel_rodata_start) as u64;
+    let rodata_end = addr_of!(__kernel_rodata_end) as u64;
+    let data_start = addr_of!(__kernel_data_start) as u64;
+    let data_end = addr_of!(__kernel_data_end) as u64;
+    let bss_start = addr_of!(__kernel_bss_start) as u64;
+    let bss_end = addr_of!(__kernel_bss_end) as u64;
+    let stack_start = addr_of!(__kernel_boot_stack_bottom) as u64;
+    let stack_end = addr_of!(__kernel_boot_stack_top) as u64;
+    let page_mask = PAGE_SIZE as u64 - 1;
+    if text_start >= text_end
+        || text_end > rodata_start
+        || rodata_start > rodata_end
+        || rodata_end > data_start
+        || data_start > data_end
+        || data_end > bss_start
+        || bss_start > bss_end
+        || bss_end > stack_start
+        || stack_start >= stack_end
+        || [
+            text_start,
+            text_end,
+            rodata_start,
+            rodata_end,
+            data_start,
+            data_end,
+            bss_start,
+            bss_end,
+            stack_start,
+            stack_end,
+        ]
+        .iter()
+        .any(|address| address & page_mask != 0)
+    {
+        return None;
+    }
+
+    let first_window = text_start / KERNEL_IDENTITY_WINDOW_SIZE;
+    let last_window = (stack_end - 1) / KERNEL_IDENTITY_WINDOW_SIZE;
+    let window_count = last_window.checked_sub(first_window)?.checked_add(1)? as usize;
+    if window_count == 0
+        || window_count > KERNEL_IDENTITY_PT_COUNT
+        || last_window >= 512
+        || stack_end > 1 << 30
+    {
+        return None;
+    }
+
+    unsafe {
+        let pd = addr_of_mut!(__pd).cast::<u64>();
+        let page_tables = addr_of_mut!(__kernel_identity_pts).cast::<u64>();
+        for slot in 0..window_count {
+            let window_index = first_window as usize + slot;
+            let window_base = window_index as u64 * KERNEL_IDENTITY_WINDOW_SIZE;
+            let old_pde = pd.add(window_index).read();
+            let expected_base = window_base & 0x000f_ffff_ffe0_0000;
+            if old_pde & (PAGE_PRESENT | PAGE_HUGE) != (PAGE_PRESENT | PAGE_HUGE)
+                || old_pde & 0x000f_ffff_ffe0_0000 != expected_base
+            {
+                return None;
+            }
+            let pt = page_tables.add(slot * 512);
+            for index in 0..512usize {
+                let physical = window_base + (index * PAGE_SIZE) as u64;
+                let entry = supervisor_leaf_entry(physical, true, false, true)?;
+                pt.add(index).write(entry);
+            }
+            if !apply_identity_permission_range(pt, window_base, text_start, text_end, false, true)
+                || !apply_identity_permission_range(
+                    pt,
+                    window_base,
+                    rodata_start,
+                    rodata_end,
+                    false,
+                    false,
+                )
+                || !apply_identity_permission_range(
+                    pt,
+                    window_base,
+                    data_start,
+                    data_end,
+                    true,
+                    false,
+                )
+                || !apply_identity_permission_range(
+                    pt,
+                    window_base,
+                    bss_start,
+                    bss_end,
+                    true,
+                    false,
+                )
+                || !apply_identity_permission_range(
+                    pt,
+                    window_base,
+                    stack_start,
+                    stack_end,
+                    true,
+                    false,
+                )
+            {
+                return None;
+            }
+            pd.add(window_index)
+                .write(pt as u64 | PAGE_PRESENT | PAGE_WRITABLE);
+        }
+
+        let cr3: u64;
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        asm!("mov cr3, {}", in(reg) cr3, options(nomem, nostack, preserves_flags));
+    }
+    Some(window_count)
+}
+
+#[cfg(northstar_kernel_wx_test)]
+fn supervisor_leaf_for_cr3(cr3: u64, address: u64) -> Option<u64> {
+    if cr3 & (PAGE_SIZE as u64 - 1) != 0 || address >= 1 << 30 {
+        return None;
+    }
+    unsafe {
+        let pml4_entry = (cr3 as *const u64)
+            .add(((address >> 39) & 0x1ff) as usize)
+            .read();
+        if pml4_entry & PAGE_PRESENT == 0 {
+            return None;
+        }
+        let pdpt_address = pml4_entry & PAGE_TABLE_ADDRESS_MASK;
+        if pdpt_address >= 1 << 30 {
+            return None;
+        }
+        let pdpt_entry = (pdpt_address as *const u64)
+            .add(((address >> 30) & 0x1ff) as usize)
+            .read();
+        if pdpt_entry & PAGE_PRESENT == 0 {
+            return None;
+        }
+        let pd_address = pdpt_entry & PAGE_TABLE_ADDRESS_MASK;
+        if pd_address >= 1 << 30 {
+            return None;
+        }
+        let pde = (pd_address as *const u64)
+            .add(((address >> 21) & 0x1ff) as usize)
+            .read();
+        if pde & PAGE_PRESENT == 0 {
+            return None;
+        }
+        if pde & PAGE_HUGE != 0 {
+            let physical =
+                (pde & 0x000f_ffff_ffe0_0000) | (address & (KERNEL_IDENTITY_WINDOW_SIZE - 1));
+            let mut leaf = physical | PAGE_PRESENT;
+            if pde & PAGE_WRITABLE != 0 {
+                leaf |= PAGE_WRITABLE;
+            }
+            if pde & (1 << 63) != 0 {
+                leaf |= 1 << 63;
+            }
+            return Some(leaf);
+        }
+        let pt_address = pde & PAGE_TABLE_ADDRESS_MASK;
+        if pt_address >= 1 << 30 {
+            return None;
+        }
+        let leaf = (pt_address as *const u64)
+            .add(((address >> 12) & 0x1ff) as usize)
+            .read();
+        (leaf & PAGE_PRESENT != 0).then_some(leaf)
+    }
+}
+
+#[cfg(northstar_kernel_wx_test)]
+fn kernel_wx_leaf_matches(cr3: u64, address: u64, writable: bool, executable: bool) -> bool {
+    let Some(entry) = supervisor_leaf_for_cr3(cr3, address) else {
+        return false;
+    };
+    entry & PAGE_PRESENT != 0
+        && entry & PAGE_USER == 0
+        && (entry & PAGE_WRITABLE != 0) == writable
+        && (entry & (1 << 63) != 0) != executable
+        && entry & PAGE_TABLE_ADDRESS_MASK == address & PAGE_TABLE_ADDRESS_MASK
+}
+
+#[cfg(northstar_kernel_wx_test)]
+fn expect_kernel_wx_write_fault(address: u64, kind: u8) -> bool {
+    unsafe {
+        addr_of_mut!(KERNEL_WX_EXPECTED_ADDRESS).write(address);
+        addr_of_mut!(KERNEL_WX_EXPECTED_RIP)
+            .write(addr_of!(northstar_kernel_wx_probe_fault_site) as u64);
+        addr_of_mut!(KERNEL_WX_EXPECTED_RESUME)
+            .write(addr_of!(northstar_kernel_wx_probe_resume) as u64);
+        addr_of_mut!(KERNEL_WX_EXPECTED_KIND).write(kind);
+        northstar_kernel_wx_probe_write(address);
+        let mask = addr_of!(KERNEL_WX_FAULT_MASK).read();
+        addr_of_mut!(KERNEL_WX_EXPECTED_ADDRESS).write(0);
+        addr_of_mut!(KERNEL_WX_EXPECTED_RIP).write(0);
+        addr_of_mut!(KERNEL_WX_EXPECTED_RESUME).write(0);
+        addr_of_mut!(KERNEL_WX_EXPECTED_KIND).write(0);
+        mask & kind != 0
+    }
+}
+
+#[cfg(northstar_kernel_wx_test)]
+fn verify_kernel_wx_boot_permissions() -> bool {
+    let text = northstar_kernel_wx_probe_write as *const () as usize as u64;
+    let rodata = addr_of!(KERNEL_WX_RODATA_PROBE) as u64;
+    let data = addr_of!(KERNEL_WX_DATA_PROBE) as u64;
+    let bss = addr_of!(KERNEL_WX_BSS_PROBE) as u64;
+    let stack = addr_of!(__kernel_boot_stack_bottom) as u64;
+    let cr3: u64;
+    unsafe { asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+    if !kernel_wx_leaf_matches(cr3, text, false, true)
+        || !kernel_wx_leaf_matches(cr3, rodata, false, false)
+        || !kernel_wx_leaf_matches(cr3, data, true, false)
+        || !kernel_wx_leaf_matches(cr3, bss, true, false)
+        || !kernel_wx_leaf_matches(cr3, stack, true, false)
+    {
+        return false;
+    }
+    unsafe {
+        write_volatile(addr_of_mut!(KERNEL_WX_DATA_PROBE), 0x5a);
+        write_volatile(addr_of_mut!(KERNEL_WX_BSS_PROBE), 0xa5);
+        if read_volatile(addr_of!(KERNEL_WX_DATA_PROBE)) != 0x5a
+            || read_volatile(addr_of!(KERNEL_WX_BSS_PROBE)) != 0xa5
+        {
+            return false;
+        }
+        addr_of_mut!(KERNEL_WX_FAULT_MASK).write(0);
+    }
+    if !expect_kernel_wx_write_fault(text, 1) || !expect_kernel_wx_write_fault(rodata, 2) {
+        return false;
+    }
+    serial_write(b"NORTHSTAR_KERNEL_WX_FAULTS_OK text=ro-write-fault rodata=ro-write-fault bss=rw-success error=0x3 cr0_wp=1 efer_nxe=1\r\n");
+    true
+}
+
+#[cfg(northstar_kernel_wx_test)]
+fn verify_kernel_wx_task_cr3(task_cr3: u64) -> bool {
+    let text = northstar_kernel_wx_probe_write as *const () as usize as u64;
+    let rodata = addr_of!(KERNEL_WX_RODATA_PROBE) as u64;
+    let data = addr_of!(KERNEL_WX_DATA_PROBE) as u64;
+    let bss = addr_of!(KERNEL_WX_BSS_PROBE) as u64;
+    let stack = addr_of!(__kernel_boot_stack_bottom) as u64;
+    kernel_wx_leaf_matches(task_cr3, text, false, true)
+        && kernel_wx_leaf_matches(task_cr3, rodata, false, false)
+        && kernel_wx_leaf_matches(task_cr3, data, true, false)
+        && kernel_wx_leaf_matches(task_cr3, bss, true, false)
+        && kernel_wx_leaf_matches(task_cr3, stack, true, false)
 }
 
 unsafe fn build_address_space(pml4: *mut u64, pdpt: *mut u64, pd: *mut u64, pt: *mut u64) -> u64 {
@@ -8976,6 +9308,43 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     if cs & 3 == 0 && vector == IDT_TIMER_VECTOR {
         return handle_timer_interrupt(frame_ptr);
     }
+    #[cfg(northstar_kernel_wx_test)]
+    if cs & 3 == 0 && vector == IDT_PAGE_FAULT_VECTOR {
+        let expected_kind = unsafe { addr_of!(KERNEL_WX_EXPECTED_KIND).read() };
+        if expected_kind != 0 {
+            let address: u64;
+            unsafe {
+                asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags))
+            };
+            let rip = unsafe { addr_of!((*frame_ptr).rip).read() };
+            let expected_address = unsafe { addr_of!(KERNEL_WX_EXPECTED_ADDRESS).read() };
+            let expected_rip = unsafe { addr_of!(KERNEL_WX_EXPECTED_RIP).read() };
+            let resume = unsafe { addr_of!(KERNEL_WX_EXPECTED_RESUME).read() };
+            if error_code != 0x3
+                || address != expected_address
+                || rip != expected_rip
+                || resume == 0
+            {
+                serial_write(
+                    b"NORTHSTAR_KERNEL_FAIL wx_probe_fault_mismatch cpl=0 vector=14 error=",
+                );
+                serial_write_hex(error_code);
+                serial_write(b" cr2=");
+                serial_write_hex(address);
+                serial_write(b" rip=");
+                serial_write_hex(rip);
+                serial_write(b"\r\n");
+                exit_qemu(0x11);
+            }
+            unsafe {
+                addr_of_mut!((*frame_ptr).rip).write(resume);
+                let mask = addr_of!(KERNEL_WX_FAULT_MASK).read();
+                addr_of_mut!(KERNEL_WX_FAULT_MASK).write(mask | expected_kind);
+                addr_of_mut!(KERNEL_WX_EXPECTED_KIND).write(0);
+            }
+            return frame_ptr;
+        }
+    }
     if cs & 3 != 3 {
         serial_write(b"NORTHSTAR_KERNEL_EXCEPTION cpl=");
         serial_write_u32((cs & 3) as u32);
@@ -10293,6 +10662,16 @@ extern "C" fn kernel_main() -> ! {
         exit_qemu(0x11);
     }
 
+    let nx_enabled = enable_nx_if_supported();
+    unsafe { addr_of_mut!(NX_ENABLED).write(nx_enabled) };
+    let Some(split_windows) = install_kernel_identity_permissions(nx_enabled) else {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL kernel_identity_permissions_unavailable\r\n");
+        exit_qemu(0x11);
+    };
+    serial_write(b"NORTHSTAR_KERNEL_PAGE_POLICY nx=1 cr0_wp=1 efer_nxe=1 split_2m_windows=");
+    serial_write_u32(split_windows as u32);
+    serial_write(b" kernel_text=ro-x rodata=ro-nx data_bss=rw-nx boot_stack=rw-nx\r\n");
+
     initialize_frame_allocator();
     let (pci_functions, e1000_result) = unsafe { e1000::discover_and_initialize(map_pci_mmio) };
     report_pci_e1000(pci_functions, &e1000_result);
@@ -10513,6 +10892,13 @@ extern "C" fn kernel_main() -> ! {
         serial_write(b"NORTHSTAR_KERNEL_FAIL user_task_image_setup\r\n");
         exit_qemu(0x11);
     }
+    #[cfg(northstar_kernel_wx_test)]
+    if !verify_kernel_wx_task_cr3(runtime_task(0).cr3)
+        || !verify_kernel_wx_task_cr3(runtime_task(1).cr3)
+    {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL kernel_wx_task_cr3_permissions\r\n");
+        exit_qemu(0x11);
+    }
     #[cfg(northstar_fat16_process_test)]
     unsafe {
         addr_of_mut!(PROCESS_TEST_FREE_FRAMES_BASELINE).write(frame_allocator_mut().free_count());
@@ -10530,6 +10916,13 @@ extern "C" fn kernel_main() -> ! {
         exit_qemu(0x11);
     }
     install_tss_and_idt();
+    #[cfg(northstar_kernel_wx_test)]
+    if !verify_kernel_wx_boot_permissions() {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL kernel_wx_boot_permissions\r\n");
+        exit_qemu(0x11);
+    }
+    #[cfg(northstar_kernel_wx_test)]
+    serial_write(b"NORTHSTAR_KERNEL_WX_SHARED_CR3_OK tasks=2,3 text=ro-x rodata=ro-nx data_bss=rw-nx boot_stack=rw-nx\r\n");
     // Keep DHCP lifecycle work moving while every CPL3 task is blocked. Timer IRQs
     // only wake/schedule; the idle loop performs network I/O with IRQs disabled.
     initialize_pic_pit(

@@ -208,6 +208,7 @@ long_mode_entry:
  * The TSS descriptor is patched by Rust after the BSS has been cleared.
  * Selectors: kernel code=0x18, user data=0x23, user code=0x2b, TSS=0x30.
  */
+.section .data.boot_gdt,"aw",@progbits
 .align 8
 gdt_start:
     .quad 0x0000000000000000
@@ -239,6 +240,10 @@ __pdpt:
 .global __pd
 __pd:
     .skip 4096
+.align 4096
+.global __kernel_identity_pts
+__kernel_identity_pts:
+    .skip 8192
 
 /*
  * Common CPL3 trap frame layout, from low to high addresses:
@@ -253,6 +258,20 @@ __pd:
 
 .section .text,"ax"
 .code64
+.section .text.northstar_wx_probe,"ax",@progbits
+.code64
+.global northstar_kernel_wx_probe_write
+.type northstar_kernel_wx_probe_write,@function
+northstar_kernel_wx_probe_write:
+.global northstar_kernel_wx_probe_fault_site
+northstar_kernel_wx_probe_fault_site:
+    movb $0x5a, (%rdi)
+.global northstar_kernel_wx_probe_resume
+northstar_kernel_wx_probe_resume:
+    ret
+.size northstar_kernel_wx_probe_write, .-northstar_kernel_wx_probe_write
+
+.section .text,"ax"
 .macro ISR_NOERR number
     .globl isr_\number
     .type isr_\number,@function
