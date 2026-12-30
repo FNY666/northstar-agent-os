@@ -778,8 +778,6 @@ class DispatchTests(RuntimeTestCase):
         self.assertEqual(call["permission_source"], "offensive")
 
     def test_model_arguments_are_schema_checked_before_pretooluse(self):
-        from hooks import HookRegistry
-
         effects = []
         hook_calls = []
         gate_calls = []
@@ -979,8 +977,6 @@ class DispatchTests(RuntimeTestCase):
         self.assertEqual(report.tool_calls[0].execution_status, "completed")
 
     def test_deep_model_input_is_bounded_before_copy_hooks_or_gate(self):
-        from hooks import HookRegistry
-
         nested = "leaf"
         for _ in range(40):
             nested = {"nested": nested}
