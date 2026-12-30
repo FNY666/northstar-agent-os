@@ -144,6 +144,8 @@ const SYS_PROCESS_WAIT: u64 = 14;
 const SYS_PROCESS_SPAWN_AGENT: u64 = 35;
 const SYS_IPC_RECEIVE_TIMEOUT: u64 = 36;
 #[cfg(northstar_fat16_boot)]
+const SYS_PROCESS_WAIT_TIMEOUT: u64 = 37;
+#[cfg(northstar_fat16_boot)]
 const SYS_TTY_READ_LINE: u64 = 15;
 #[cfg(northstar_fat16_boot)]
 const SYS_TTY_WRITE: u64 = 16;
@@ -960,6 +962,20 @@ fn exit_qemu(code: u8) -> ! {
     }
 }
 
+#[inline(never)]
+fn check_boot_kernel_stack_guard() {
+    for index in 0..1024usize {
+        let guard = 0x0010_0000usize as *const u32;
+        let value = unsafe { guard.add(index).read_volatile() };
+        if value != 0x51ac_7ead {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL BOOT_KERNEL_STACK_GUARD address=");
+            serial_write_hex((0x0010_0000usize + index * 4) as u64);
+            serial_write(b"\r\n");
+            exit_qemu(0x11);
+        }
+    }
+}
+
 unsafe fn kernel_mut() -> &'static mut Kernel {
     unsafe { (&mut *addr_of_mut!(KERNEL)).assume_init_mut() }
 }
@@ -1348,8 +1364,8 @@ fn initialize_frame_allocator() {
     let kernel_end = addr_of!(__kernel_end) as u64;
     // The low-MiB reservation covers IVT/BDA, BIOS/video/device space, the
     // boot sector, E820 staging/header, the 0x80000 ELF staging copy, the
-    // 0x90000..0xA0000 transition stack, and all kernel/BSS static paging and
-    // stack objects. Keep each named boot-owned area explicit as well.
+    // 0x90000..0xA0000 transition stack, and kernel/BSS static objects. The
+    // Rust bootstrap stack is separately reserved at 0x100000..0x140000.
     let reserved = [
         PhysicalRange::new(0, FRAME_POOL_START),
         PhysicalRange::new(0x0001_0000, kernel_end),
@@ -1361,6 +1377,7 @@ fn initialize_frame_allocator() {
         PhysicalRange::new(0x0000_7c00, 0x0000_7e00),
         PhysicalRange::new(0x0008_0000, 0x0008_f000),
         PhysicalRange::new(0x0009_0000, 0x000a_0000),
+        PhysicalRange::new(0x0010_0000, 0x0014_0000),
     ];
     let test_limit = if cfg!(northstar_frame_allocator_test) {
         Some(FRAME_TEST_POOL_FRAMES)
@@ -3739,6 +3756,7 @@ mod four_pit {
     static mut ARMED: u8 = 0;
     static mut TURNS: u32 = 0;
     static mut CHECKED: u8 = 0;
+    static mut TIMED_WAIT_RELEASED: bool = false;
 
     pub(super) fn report(slot: usize, marker: u64) -> i64 {
         let bit = 1u8 << slot;
@@ -3760,6 +3778,16 @@ mod four_pit {
                     port_out(0x21, 0xfe);
                     0
                 }
+                94 if TURNS == 8 => {
+                    if current_id() == 2 {
+                        TIMED_WAIT_RELEASED = true;
+                        0
+                    } else if TIMED_WAIT_RELEASED {
+                        1
+                    } else {
+                        0
+                    }
+                }
                 _ => -1,
             }
         }
@@ -3768,11 +3796,19 @@ mod four_pit {
     // IRQ0 stays enabled for ATA deadlines. Only preempt between the
     // parent's first report and the eighth measured context switch.
     pub(super) fn preempting() -> bool {
-        unsafe { ARMED & 1 != 0 && TURNS < 8 }
+        unsafe { ARMED & 1 != 0 && TURNS < 8 && current_index() < 4 }
     }
 
     pub(super) fn switched(from: usize, to: usize) {
         unsafe {
+            // Ignore later cooperative switches after the measured eight turns.
+            if TURNS >= 8 {
+                return;
+            }
+            // Ignore later cooperative switches after the measured eight turns.
+            if TURNS >= 8 {
+                return;
+            }
             // Start measuring at slot zero after every task set its sentinels.
             if ARMED != 0xf || (TURNS == 0 && from != 0) {
                 return;
@@ -3798,7 +3834,7 @@ mod four_pit {
 
 fn emit_marker(task_index: usize, marker: u64) -> i64 {
     #[cfg(northstar_fat16_process_test)]
-    if (90..=93).contains(&marker) {
+    if (90..=94).contains(&marker) {
         return four_pit::report(task_index, marker);
     }
     match (task_index, marker) {
@@ -4674,6 +4710,9 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         return frame_ptr;
     }
     let woken = sync_kernel_timer_ticks();
+    // A bounded WaitChild is a liveness guarantee: if the child is CPU-bound,
+    // switch at the deadline so the timed-out parent can actually run.
+    let timed_child_wait_ready = unsafe { kernel_mut().has_ready_timed_child_wait() };
     // FAT16 boots need the PIT as a monotonic source for ATA deadlines, but
     // ordinary FAT16 scenarios retain their deterministic cooperative
     // scheduler. Timer preemption remains exercised by its dedicated test;
@@ -4687,6 +4726,7 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         && !cfg!(northstar_timer_preemption_test)
         && !cfg!(northstar_idle_task_test)
         && !unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() }
+        && !timed_child_wait_ready
     {
         return frame_ptr;
     }
@@ -5649,8 +5689,101 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 }
             }
         }
+        #[cfg(northstar_fat16_boot)]
+        SYS_PROCESS_WAIT_TIMEOUT => {
+            let child_raw = frame.rdi as u32;
+            if frame.rdi >> 32 != 0 {
+                frame.rax = ABI_INVALID_ARGUMENT as u64; frame.rdx = 0;
+                return frame as *mut TrapFrame;
+            }
+            let result = {
+                let kernel = unsafe { kernel_mut() };
+                task_id_from_raw(kernel, child_raw).map(|child_task_id|
+                    dispatch_from_trap(kernel, task_id, Syscall::WaitChildTimeout {
+                        task_id: child_task_id, timeout_ticks: frame.rsi,
+                    }))
+            };
+            match result {
+                Some(Ok(KernelReply::TaskBlocked(_))) => {
+                    #[cfg(northstar_fat16_process_test)]
+                    if task_id == 2 && child_raw == 11 {
+                        serial_write(b"NORTHSTAR_WAIT_BLOCKED parent=2 child=11 budget_ticks=");
+                        serial_write_u32(frame.rsi as u32);
+                        serial_write(b"\r\n");
+                    }
+                    if frame.rip < USER_BASE + 2 {
+                        serial_write(b"NORTHSTAR_KERNEL_FAIL timed_wait_rip_underflow\r\n");
+                        exit_qemu(0x11);
+                    }
+                    frame.rip -= 2;
+                    schedule_after_current(frame)
+                }
+                Some(Ok(KernelReply::ChildWaitTimedOut(_))) => {
+                    #[cfg(northstar_fat16_process_test)]
+                    if task_id == 2 && child_raw == 11 {
+                        serial_write(b"NORTHSTAR_WAIT_TIMEOUT parent=2 child=11 budget_ticks=");
+                        serial_write_u32(frame.rsi as u32);
+                        serial_write(b" errno=-110\r\n");
+                    }
+                    frame.rax = ABI_TIMED_OUT as u64; frame.rdx = 0;
+                    frame as *mut TrapFrame
+                }
+                Some(Ok(KernelReply::Task(child_record))) => {
+                    #[cfg(northstar_fat16_process_test)]
+                    if task_id == 2 && child_raw == 11 {
+                        serial_write(b"NORTHSTAR_WAIT_TERMINAL parent=2 child=11 child_id=");
+                        serial_write_u32(child_raw);
+                        serial_write(b" status=");
+                        serial_write_hex(child_record.exit_code.unwrap_or(0) as i64 as u64);
+                        serial_write(b"\r\n");
+                    }
+                    let child_index = unsafe { addr_of!(RUNTIME_TASKS).read() }.iter()
+                        .position(|r| r.task_id == child_record.id && r.dynamic_child);
+                    let Some(child_index) = child_index else {
+                        frame.rax = ABI_INVALID_STATE as u64; frame.rdx = 0;
+                        return frame as *mut TrapFrame;
+                    };
+                    let mut child_runtime = unsafe { addr_of!(RUNTIME_TASKS[child_index]).read() };
+                    if child_runtime.cr3 == 0 || child_runtime.owned_frames.count == 0 {
+                        serial_write(b"NORTHSTAR_KERNEL_FAIL timed_wait_child_resources\r\n");
+                        exit_qemu(0x11);
+                    }
+                    let reaped = {
+                        let kernel = unsafe { kernel_mut() };
+                        dispatch_from_trap(kernel, task_id, Syscall::ReapChild { task_id: child_record.id })
+                    };
+                    if !matches!(reaped, Ok(KernelReply::TaskReaped(_))) {
+                        serial_write(b"NORTHSTAR_KERNEL_FAIL timed_wait_child_reap\r\n");
+                        exit_qemu(0x11);
+                    }
+                    retire_child_slot(child_index, &mut child_runtime);
+                    frame.rax = child_record.exit_code.unwrap_or(ABI_INVALID_STATE as i32) as i64 as u64;
+                    frame.rdx = child_raw as u64;
+                    frame as *mut TrapFrame
+                }
+                Some(Err(error)) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame.rdx = 0;
+                    frame as *mut TrapFrame
+                }
+                None => {
+                    frame.rax = ABI_TASK_NOT_FOUND as u64;
+                    frame.rdx = 0;
+                    frame as *mut TrapFrame
+                }
+                Some(Ok(_)) => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame.rdx = 0;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
         _ => {
-            serial_write(b"NORTHSTAR_SYSCALL_REJECTED unsupported_number\r\n");
+            serial_write(b"NORTHSTAR_SYSCALL_REJECTED unsupported_number task=");
+            serial_write_u32(current_id());
+            serial_write(b" nr=");
+            serial_write_u32(frame.rax as u32);
+            serial_write(b"\r\n");
             frame.rax = ABI_UNSUPPORTED as u64;
             frame as *mut TrapFrame
         }
@@ -6163,6 +6296,12 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let timed_receive_expired = audit_contains(
         kernel, Operation::ReceiveMessage, 11, Some(11), Outcome::Blocked,
     ) && audit_contains(kernel, Operation::ReceiveMessage, 11, Some(11), Outcome::TimedOut);
+    let timed_wait_blocked = audit_contains(kernel, Operation::WaitChild,
+        parent_id.get(), Some(11), Outcome::Blocked);
+    let timed_wait_expired = audit_contains(kernel, Operation::WaitChild,
+        parent_id.get(), Some(11), Outcome::TimedOut);
+    let timed_child_exited_after_timeout = audit_contains(kernel, Operation::ExitSelf,
+        11, Some(11), Outcome::Success);
     let raw_create_denied = audit_contains(
         kernel,
         Operation::CreateTask,
@@ -6204,6 +6343,9 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && all_reap_audits_parent_scoped
         && orphan_clean
         && timed_receive_expired
+        && timed_wait_blocked
+        && timed_wait_expired
+        && timed_child_exited_after_timeout
         && normal_child_exits
         && fault_child_faulted
         && raw_create_denied
@@ -6213,8 +6355,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && unsafe { addr_of!(OBSERVED_RING3_MASK).read() == 3 }
         && unsafe { addr_of!(OBSERVED_SWITCHES).read() >= 3 };
     if all_observed {
-        serial_write(b"NORTHSTAR_PROCESS_IPC_OK root_send_denied=1 root_receive_denied=1 agent_send=1 agent_receive=1 receive_block_wake=1 timed_receive=1 deadline_ticks=2 payload=1 sender=1 restricted_principal=1 principals_reaped=1\r\n");
-        serial_write(b"NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7,8,9,10,11,12,13 parent_principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 concurrent_children=2 agent_children=4 ipc=send_receive_block_wake timed_receive=deadline_ticks_2 root_ipc_denied=2 wait_blocking=7 wait_immediate=2 exit=8 fault=2 root_reaped=1 parent_reaped=9 frames_restored=1\r\n");
+        serial_write(b"NORTHSTAR_PROCESS_IPC_OK root_send_denied=1 root_receive_denied=1 agent_send=1 agent_receive=1 receive_block_wake=1 timed_receive=1 deadline_ticks=2 timed_child_wait=1 wait_timeout_ticks=3 child_survived=1 payload=1 sender=1 restricted_principal=1 principals_reaped=1\r\n");
+        serial_write(b"NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7,8,9,10,11,12,13 parent_principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 concurrent_children=2 agent_children=4 ipc=send_receive_block_wake timed_receive=deadline_ticks_2 timed_child_wait=deadline_ticks_3 child_exit_after_timeout=1 root_ipc_denied=2 wait_blocking=7 wait_immediate=2 exit=8 fault=2 root_reaped=1 parent_reaped=9 frames_restored=1\r\n");
         serial_write(b"NORTHSTAR_PROCESS_SPAWN_OK root_identity_inherited=1 raw_create_kernel_owned=1 direct_parent_wait=1 exit_fault_cleanup=1 runtime_slots=4 concurrent_child_slots=2 agent_ipc_capabilities=least_privilege principal_reap=1 slot_reuse=1 address_spaces_private=1 fd_tables_private=1\r\n");
         exit_qemu(0x10);
     }
@@ -7338,6 +7480,7 @@ fn verify_bios_large_kernel_probe() {
 #[allow(unreachable_code)]
 extern "C" fn kernel_main() -> ! {
     serial_init();
+    check_boot_kernel_stack_guard();
     #[cfg(northstar_bios_large_kernel_test)]
     verify_bios_large_kernel_probe();
     #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
@@ -7739,6 +7882,9 @@ extern "C" fn kernel_main() -> ! {
     #[cfg(not(any(northstar_process_lifecycle_test, northstar_user_fault_test)))]
     serial_write(b"NORTHSTAR_TASK_CREATE_OK root_principal=1 tasks=2 isolation=per_task_cr3\r\n");
     let first_frame = unsafe { addr_of!(RUNTIME_TASKS[first_task_index]).read().saved_frame };
+    check_boot_kernel_stack_guard();
+    #[cfg(northstar_elf_page_permissions_test)]
+    serial_write(b"NORTHSTAR_BOOT_KERNEL_STACK_GUARD_OK bytes=258048 base=0x00100000 top=0x00140000 reserved=1\r\n");
     unsafe { enter_user_frame(first_frame) }
 }
 

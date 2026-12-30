@@ -215,13 +215,17 @@ user_entry:
     int $0x80
     cmpq $30, %rax
     jne process_test_fail
-    movq $14, %rax
+    /* A zero-budget wait can collect an already exited child. */
+    movq $37, %rax
     movq $10, %rdi
+    xorq %rsi, %rsi
     int $0x80
     cmpq $31, %rax
     jne process_test_fail
+    cmpq $10, %rdx
+    jne process_test_fail
 
-    /* Re-enable monotonic IRQ ticks without enabling process preemption. */
+    /* Keep IRQ0 available outside the measured four-slot round robin. */
     movq $1, %rax
     movq $93, %rdi
     int $0x80
@@ -235,10 +239,59 @@ user_entry:
     int $0x80
     cmpq $11, %rax
     jne process_test_fail
+    /* Reject a non-child and a 64-bit alias of our live task. */
+    movq $37, %rax
+    movq $3, %rdi
+    xorq %rsi, %rsi
+    movq $123, %rdx
+    int $0x80
+    cmpq $-2, %rax
+    jne process_test_fail
+    testq %rdx, %rdx
+    jne process_test_fail
+    movq $37, %rax
+    movabsq $0x10000000b, %rdi
+    int $0x80
+    cmpq $-22, %rax
+    jne process_test_fail
+
+    /* Poll, then block while child 11 runs without yielding. */
+    movq $37, %rax
+    movq $11, %rdi
+    xorq %rsi, %rsi
+    movq $123, %rdx
+    int $0x80
+    cmpq $-110, %rax
+    jne process_test_fail
+    testq %rdx, %rdx
+    jne process_test_fail
+    movq $37, %rax
+    movq $11, %rdi
+    movq $3, %rsi
+    int $0x80
+    cmpq $-110, %rax
+    jne process_test_fail
+    testq %rdx, %rdx
+    jne process_test_fail
+
+    /* Release the test rendezvous only after the timeout reached CPL3. */
+    movq $1, %rax
+    movq $94, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne process_test_fail
+    movq $37, %rax
+    movq $11, %rdi
+    movq $500, %rsi
+    int $0x80
+    cmpq $-110, %rax
+    jne process_test_fail
+    cmpq $11, %rdx
+    jne process_test_fail
     movq $14, %rax
     movq $11, %rdi
     int $0x80
-    cmpq $44, %rax
+    cmpq $-3, %rax             /* cannot reap twice */
     jne process_test_fail
 
     /* A nested service exits without waiting for its Agent. */

@@ -237,6 +237,11 @@ pub enum Syscall {
     WaitChild {
         task_id: TaskId,
     },
+    /// Direct child only. Zero polls; expiry never terminates or reaps the child.
+    WaitChildTimeout {
+        task_id: TaskId,
+        timeout_ticks: u64,
+    },
     ExitSelf {
         exit_code: i32,
     },
@@ -324,6 +329,8 @@ pub enum KernelReply {
     },
     MessageReceived(IpcMessage),
     MessageTimedOut(TaskId),
+    /// Carries the requested child ID, not the waiting parent.
+    ChildWaitTimedOut(TaskId),
     NamespaceCreated(NamespaceId),
     CapabilityIssued(CapabilityHandle),
     CapabilityRevoked(CapabilityHandle),
@@ -541,6 +548,9 @@ pub struct Kernel {
     sleep_deadlines: [Option<u64>; MAX_TASKS],
     receive_deadlines: [Option<u64>; MAX_TASKS],
     receive_timeout_pending: [bool; MAX_TASKS],
+    child_wait_targets: [Option<TaskId>; MAX_TASKS],
+    child_wait_deadlines: [Option<u64>; MAX_TASKS],
+    child_wait_timeout_pending: [bool; MAX_TASKS],
     waiting_for_child: [Option<TaskId>; MAX_TASKS],
     next_principal_id: u32,
     next_task_id: u32,
@@ -607,6 +617,9 @@ impl Kernel {
             sleep_deadlines: [None; MAX_TASKS],
             receive_deadlines: [None; MAX_TASKS],
             receive_timeout_pending: [false; MAX_TASKS],
+            child_wait_targets: [None; MAX_TASKS],
+            child_wait_deadlines: [None; MAX_TASKS],
+            child_wait_timeout_pending: [false; MAX_TASKS],
             waiting_for_child: [None; MAX_TASKS],
             next_principal_id: 2,
             next_task_id: 2,
@@ -666,7 +679,9 @@ impl Kernel {
         let result = self.apply(context.caller_task, call);
         let outcome = match result {
             Ok(KernelReply::TaskBlocked(_)) => Outcome::Blocked,
-            Ok(KernelReply::MessageTimedOut(_)) => Outcome::TimedOut,
+            Ok(KernelReply::MessageTimedOut(_) | KernelReply::ChildWaitTimedOut(_)) => {
+                Outcome::TimedOut
+            }
             Ok(_) => Outcome::Success,
             Err(KernelError::InvalidCaller) => Outcome::InvalidCaller,
             Err(KernelError::PermissionDenied) => Outcome::Denied,
@@ -700,6 +715,7 @@ impl Kernel {
                 | KernelReply::TaskTerminated(task_id)
                 | KernelReply::TaskReaped(task_id)
                 | KernelReply::TaskExited(task_id)
+                | KernelReply::ChildWaitTimedOut(task_id)
                 | KernelReply::TaskFaulted(task_id),
             ) => Some(task_id),
             Ok(KernelReply::TaskBlocked(task_id) | KernelReply::MessageTimedOut(task_id)) => {
@@ -865,8 +881,35 @@ impl Kernel {
                 }
             }
         }
+        for index in 0..MAX_TASKS {
+            let Some(deadline) = self.child_wait_deadlines[index] else {
+                continue;
+            };
+            if deadline > now {
+                continue;
+            }
+            self.child_wait_deadlines[index] = None;
+            self.waiting_for_child[index] = None;
+            if let Some(mut task) = self.tasks[index] {
+                if task.state == TaskState::Blocked {
+                    task.state = TaskState::Ready;
+                    self.tasks[index] = Some(task);
+                    self.child_wait_timeout_pending[index] = true;
+                    woken += 1;
+                }
+            }
+        }
         self.timer_wakeups = self.timer_wakeups.saturating_add(woken as u64);
         woken
+    }
+
+    /// A timed child-wait deadline expired and its waiter is ready.
+    /// Architecture glue uses this only to schedule the waiter at that tick.
+    pub fn has_ready_timed_child_wait(&self) -> bool {
+        (0..MAX_TASKS).any(|slot| {
+            self.child_wait_timeout_pending[slot]
+                && self.tasks[slot].is_some_and(|task| task.state == TaskState::Ready)
+        })
     }
 
     /// Number of PIT ticks used by task sleep deadlines since boot.
@@ -968,7 +1011,9 @@ impl Kernel {
             Syscall::TerminateTask { task_id, .. } => (Operation::TerminateTask, Some(task_id)),
             Syscall::ReapTask { task_id } => (Operation::ReapTask, Some(task_id)),
             Syscall::ReapChild { task_id } => (Operation::ReapChild, Some(task_id)),
-            Syscall::WaitChild { task_id } => (Operation::WaitChild, Some(task_id)),
+            Syscall::WaitChild { task_id } | Syscall::WaitChildTimeout { task_id, .. } => {
+                (Operation::WaitChild, Some(task_id))
+            }
             Syscall::ExitSelf { .. } => (Operation::ExitSelf, None),
             Syscall::YieldSelf => (Operation::YieldSelf, None),
             Syscall::FaultSelf { .. } => (Operation::FaultSelf, None),
@@ -1034,6 +1079,9 @@ impl Kernel {
         self.sleep_deadlines[target_slot] = None;
         self.receive_deadlines[target_slot] = None;
         self.receive_timeout_pending[target_slot] = false;
+        self.child_wait_targets[target_slot] = None;
+        self.child_wait_deadlines[target_slot] = None;
+        self.child_wait_timeout_pending[target_slot] = false;
         self.waiting_for_child[target_slot] = None;
         self.task_count -= 1;
         Ok(KernelReply::TaskReaped(task_id))
@@ -1046,9 +1094,17 @@ impl Kernel {
         let principal = self
             .principal_record(caller.principal_id)
             .ok_or(KernelError::InvalidCaller)?;
-        if !matches!(call, Syscall::ReceiveMessageTimeout { .. }) {
-            if let Some(slot) = self.task_slot(caller_task_id) {
+        if let Some(slot) = self.task_slot(caller_task_id) {
+            if !matches!(call, Syscall::ReceiveMessageTimeout { .. }) {
                 self.receive_timeout_pending[slot] = false;
+            }
+            let timed_wait_replay = matches!(call,
+                Syscall::WaitChildTimeout { task_id, .. }
+                    if self.child_wait_targets[slot] == Some(task_id));
+            if !timed_wait_replay {
+                self.child_wait_targets[slot] = None;
+                self.child_wait_deadlines[slot] = None;
+                self.child_wait_timeout_pending[slot] = false;
             }
         }
 
@@ -1089,6 +1145,9 @@ impl Kernel {
                 self.waiting_for_child[task_slot] = None;
                 self.receive_deadlines[task_slot] = None;
                 self.receive_timeout_pending[task_slot] = false;
+                self.child_wait_targets[task_slot] = None;
+                self.child_wait_deadlines[task_slot] = None;
+                self.child_wait_timeout_pending[task_slot] = false;
                 self.agent_contract
                     .initialize_task(task_slot, ROOT_NAMESPACE_ID);
                 self.task_count += 1;
@@ -1155,6 +1214,9 @@ impl Kernel {
                 self.waiting_for_child[task_slot] = None;
                 self.receive_deadlines[task_slot] = None;
                 self.receive_timeout_pending[task_slot] = false;
+                self.child_wait_targets[task_slot] = None;
+                self.child_wait_deadlines[task_slot] = None;
+                self.child_wait_timeout_pending[task_slot] = false;
                 self.agent_contract
                     .initialize_task(task_slot, ROOT_NAMESPACE_ID);
                 self.principal_count += 1;
@@ -1558,17 +1620,66 @@ impl Kernel {
                 ) {
                     return Ok(KernelReply::Task(target));
                 }
+                self.block_parent_for_child(caller_task_id, task_id)
+            }
+            Syscall::WaitChildTimeout {
+                task_id,
+                timeout_ticks,
+            } => {
+                if caller_task_id == ROOT_TASK_ID || caller.state != TaskState::Running {
+                    return Err(KernelError::PermissionDenied);
+                }
+                let target_slot = self.task_slot(task_id).ok_or(KernelError::TaskNotFound)?;
+                let target = self.tasks[target_slot].ok_or(KernelError::TaskNotFound)?;
+                if target.parent_task != Some(caller_task_id) {
+                    return Err(KernelError::PermissionDenied);
+                }
                 let caller_slot = self
                     .task_slot(caller_task_id)
                     .ok_or(KernelError::InvalidCaller)?;
-                let mut blocked = caller;
-                blocked.state = TaskState::Blocked;
-                self.tasks[caller_slot] = Some(blocked);
-                self.waiting_for_child[caller_slot] = Some(task_id);
-                self.sleep_deadlines[caller_slot] = None;
-                self.receive_deadlines[caller_slot] = None;
-                self.receive_timeout_pending[caller_slot] = false;
-                Ok(KernelReply::TaskBlocked(caller_task_id))
+                if self.child_wait_timeout_pending[caller_slot]
+                    && self.child_wait_targets[caller_slot] == Some(task_id)
+                {
+                    self.child_wait_timeout_pending[caller_slot] = false;
+                    self.child_wait_targets[caller_slot] = None;
+                    self.child_wait_deadlines[caller_slot] = None;
+                    return Ok(KernelReply::ChildWaitTimedOut(task_id));
+                }
+                if matches!(
+                    target.state,
+                    TaskState::Exited | TaskState::Terminated | TaskState::Faulted
+                ) {
+                    self.child_wait_targets[caller_slot] = None;
+                    self.child_wait_deadlines[caller_slot] = None;
+                    self.child_wait_timeout_pending[caller_slot] = false;
+                    self.waiting_for_child[caller_slot] = None;
+                    return Ok(KernelReply::Task(target));
+                }
+                if timeout_ticks == 0 {
+                    return Ok(KernelReply::ChildWaitTimedOut(task_id));
+                }
+                let deadline = match self.child_wait_targets[caller_slot] {
+                    Some(existing) if existing == task_id => {
+                        if let Some(deadline) = self.child_wait_deadlines[caller_slot] {
+                            deadline
+                        } else {
+                            return Err(KernelError::InvalidTaskState);
+                        }
+                    }
+                    Some(_) => return Err(KernelError::InvalidTaskState),
+                    None => self
+                        .timer_ticks
+                        .checked_add(timeout_ticks)
+                        .ok_or(KernelError::InvalidTaskState)?,
+                };
+                if deadline <= self.timer_ticks {
+                    self.child_wait_targets[caller_slot] = None;
+                    self.child_wait_deadlines[caller_slot] = None;
+                    return Ok(KernelReply::ChildWaitTimedOut(task_id));
+                }
+                self.child_wait_targets[caller_slot] = Some(task_id);
+                self.child_wait_deadlines[caller_slot] = Some(deadline);
+                self.block_parent_for_child(caller_task_id, task_id)
             }
             Syscall::ExitSelf { exit_code } => {
                 if !principal
@@ -1816,6 +1927,24 @@ impl Kernel {
         }
     }
 
+    fn block_parent_for_child(
+        &mut self,
+        parent_task_id: TaskId,
+        child_task_id: TaskId,
+    ) -> Result<KernelReply, KernelError> {
+        let caller_slot = self
+            .task_slot(parent_task_id)
+            .ok_or(KernelError::InvalidCaller)?;
+        let mut caller = self.tasks[caller_slot].ok_or(KernelError::InvalidCaller)?;
+        caller.state = TaskState::Blocked;
+        self.tasks[caller_slot] = Some(caller);
+        self.waiting_for_child[caller_slot] = Some(child_task_id);
+        self.sleep_deadlines[caller_slot] = None;
+        self.receive_deadlines[caller_slot] = None;
+        self.receive_timeout_pending[caller_slot] = false;
+        Ok(KernelReply::TaskBlocked(parent_task_id))
+    }
+
     fn wake_waiting_parent(&mut self, child_task_id: TaskId) {
         let Some(child) = self.task_record(child_task_id) else {
             return;
@@ -1836,6 +1965,9 @@ impl Kernel {
             }
         }
         self.waiting_for_child[parent_slot] = None;
+        self.child_wait_targets[parent_slot] = None;
+        self.child_wait_deadlines[parent_slot] = None;
+        self.child_wait_timeout_pending[parent_slot] = false;
     }
 
     fn task_slot(&self, task_id: TaskId) -> Option<usize> {
@@ -4669,6 +4801,368 @@ mod tests {
         );
     }
 
+    fn spawn_wait_child(kernel: &mut Kernel, parent: TaskId) -> TaskId {
+        let reply = kernel.dispatch(
+            SyscallContext::from_kernel_current_task(parent),
+            Syscall::SpawnChildTask {
+                job_id: 1,
+                run_id: 2,
+                session_id: 3,
+            },
+        );
+        match reply {
+            Ok(KernelReply::TaskCreated(child)) => child,
+            other => panic!("unexpected spawn: {other:?}"),
+        }
+    }
+
+    fn bounded_wait(task_id: TaskId, timeout_ticks: u64) -> Syscall {
+        Syscall::WaitChildTimeout {
+            task_id,
+            timeout_ticks,
+        }
+    }
+
+    #[test]
+    fn bounded_wait_expires_once_without_touching_the_child_or_resetting_on_replay() {
+        let mut kernel = Kernel::boot();
+        let parent = create_running_root_service(&mut kernel);
+        let child = spawn_wait_child(&mut kernel, parent);
+        let ctxt = SyscallContext::from_kernel_current_task(parent);
+        let before = kernel.task_record(child).unwrap();
+        kernel.timer_tick();
+        assert_eq!(
+            kernel.dispatch(ctxt, bounded_wait(child, 3)),
+            Ok(KernelReply::TaskBlocked(parent))
+        );
+        let audit_count = kernel.audit_count();
+        assert_eq!(kernel.timer_tick(), 0);
+        assert_eq!(kernel.timer_tick(), 0);
+        assert_eq!(
+            kernel.task_record(parent).unwrap().state,
+            TaskState::Blocked
+        );
+        assert_eq!(kernel.timer_tick(), 1);
+        assert_eq!(kernel.task_record(parent).unwrap().state, TaskState::Ready);
+        assert_eq!(kernel.timer_tick(), 0);
+        assert_eq!(kernel.audit_count(), audit_count);
+        assert_eq!(kernel.timer_wakeups(), 1);
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: parent }).unwrap();
+        assert_eq!(
+            kernel.dispatch(ctxt, bounded_wait(child, 300)),
+            Ok(KernelReply::ChildWaitTimedOut(child))
+        );
+        let event = kernel.audit_record(kernel.audit_count() - 1).unwrap();
+        assert_eq!(event.operation, Operation::WaitChild);
+        assert_eq!(event.actor_task, Some(parent));
+        assert_eq!(event.target_task, Some(child));
+        assert_eq!(event.outcome, Outcome::TimedOut);
+        assert_eq!(kernel.task_record(child), Some(before));
+        assert_eq!(
+            kernel.dispatch(ctxt, Syscall::ReapChild { task_id: child }),
+            Err(KernelError::InvalidTaskState)
+        );
+        assert_eq!(
+            kernel.dispatch(ctxt, bounded_wait(child, 2)),
+            Ok(KernelReply::TaskBlocked(parent))
+        );
+        assert_eq!(kernel.timer_tick(), 0);
+        assert_eq!(kernel.timer_tick(), 1);
+    }
+
+    #[test]
+    fn bounded_wait_late_exit_preserves_status_for_a_fresh_wait() {
+        let mut kernel = Kernel::boot();
+        let parent = create_running_root_service(&mut kernel);
+        let child = spawn_wait_child(&mut kernel, parent);
+        let ctxt = SyscallContext::from_kernel_current_task(parent);
+        assert_eq!(
+            kernel.dispatch(ctxt, bounded_wait(child, 1)),
+            Ok(KernelReply::TaskBlocked(parent))
+        );
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: child }).unwrap();
+        assert_eq!(kernel.timer_tick(), 1);
+        kernel
+            .dispatch(
+                SyscallContext::from_kernel_current_task(child),
+                Syscall::ExitSelf { exit_code: -110 },
+            )
+            .unwrap();
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: parent }).unwrap();
+        assert_eq!(
+            kernel.dispatch(ctxt, bounded_wait(child, 1)),
+            Ok(KernelReply::ChildWaitTimedOut(child))
+        );
+        assert!(matches!(
+            kernel.dispatch(ctxt, bounded_wait(child, 0)),
+            Ok(KernelReply::Task(TaskRecord {
+                state: TaskState::Exited,
+                exit_code: Some(-110),
+                ..
+            }))
+        ));
+        assert_eq!(
+            kernel.dispatch(ctxt, Syscall::ReapChild { task_id: child }),
+            Ok(KernelReply::TaskReaped(child))
+        );
+        assert_eq!(
+            kernel.dispatch(ctxt, bounded_wait(child, 0)),
+            Err(KernelError::TaskNotFound)
+        );
+    }
+
+    #[test]
+    fn bounded_wait_zero_poll_checks_parent_first_and_does_not_block() {
+        let mut kernel = Kernel::boot();
+        let parent = create_running_root_service(&mut kernel);
+        let stranger = create_running_root_service(&mut kernel);
+        let child = spawn_wait_child(&mut kernel, parent);
+        let ctxt = SyscallContext::from_kernel_current_task(parent);
+        let poll = bounded_wait(child, 0);
+        assert_eq!(
+            dispatch_root(&mut kernel, poll),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(
+            kernel.dispatch(SyscallContext::from_kernel_current_task(stranger), poll),
+            Err(KernelError::PermissionDenied)
+        );
+        assert_eq!(
+            kernel.dispatch(ctxt, poll),
+            Ok(KernelReply::ChildWaitTimedOut(child))
+        );
+        assert_eq!(
+            kernel.task_record(parent).unwrap().state,
+            TaskState::Running
+        );
+        assert_eq!(kernel.timer_tick(), 0);
+        dispatch_root(
+            &mut kernel,
+            Syscall::TerminateTask {
+                task_id: child,
+                exit_code: 77,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            kernel.dispatch(ctxt, poll),
+            Ok(KernelReply::Task(TaskRecord {
+                state: TaskState::Terminated,
+                exit_code: Some(77),
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn bounded_wait_overflow_is_atomic_but_terminal_child_wins() {
+        let mut kernel = Kernel::boot();
+        let parent = create_running_root_service(&mut kernel);
+        let child = spawn_wait_child(&mut kernel, parent);
+        let ctxt = SyscallContext::from_kernel_current_task(parent);
+        kernel.timer_ticks = u64::MAX - 1;
+        let prior = kernel.task_record(parent);
+        assert_eq!(
+            kernel.dispatch(ctxt, bounded_wait(child, 2)),
+            Err(KernelError::InvalidTaskState)
+        );
+        assert_eq!(kernel.task_record(parent), prior);
+        assert_eq!(kernel.timer_tick(), 0);
+        dispatch_root(
+            &mut kernel,
+            Syscall::TerminateTask {
+                task_id: child,
+                exit_code: 5,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            kernel.dispatch(ctxt, bounded_wait(child, 2)),
+            Ok(KernelReply::Task(TaskRecord {
+                exit_code: Some(5),
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn bounded_wait_ignores_ipc_and_other_exit_but_target_fault_cancels_deadline() {
+        let mut kernel = Kernel::boot();
+        let parent = create_running_root_service(&mut kernel);
+        let child = spawn_wait_child(&mut kernel, parent);
+        let other = spawn_wait_child(&mut kernel, parent);
+        let sender = create_running_task(&mut kernel, TaskClass::Agent, 901, 902, 903);
+        let ctxt = SyscallContext::from_kernel_current_task(parent);
+        assert_eq!(
+            kernel.dispatch(ctxt, bounded_wait(child, 2)),
+            Ok(KernelReply::TaskBlocked(parent))
+        );
+        assert_eq!(kernel.timer_tick(), 0);
+        kernel
+            .dispatch(
+                SyscallContext::from_kernel_current_task(sender),
+                Syscall::SendMessage {
+                    target_task: parent,
+                    payload: 42,
+                },
+            )
+            .unwrap();
+        dispatch_root(
+            &mut kernel,
+            Syscall::TerminateTask {
+                task_id: other,
+                exit_code: 8,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            kernel.task_record(parent).unwrap().state,
+            TaskState::Blocked
+        );
+        assert_eq!(kernel.pending_message_count(parent), Some(1));
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: child }).unwrap();
+        kernel
+            .dispatch(
+                SyscallContext::from_kernel_current_task(child),
+                Syscall::FaultSelf { fault_code: 6 },
+            )
+            .unwrap();
+        assert_eq!(kernel.task_record(parent).unwrap().state, TaskState::Ready);
+        assert_eq!(kernel.timer_tick(), 0);
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: parent }).unwrap();
+        assert!(matches!(
+            kernel.dispatch(ctxt, bounded_wait(child, 2)),
+            Ok(KernelReply::Task(TaskRecord {
+                state: TaskState::Faulted,
+                exit_code: Some(6),
+                ..
+            }))
+        ));
+        assert_eq!(kernel.timer_wakeups(), 0);
+    }
+
+    #[test]
+    fn bounded_wait_timeout_does_not_apply_to_a_different_child_or_legacy_wait() {
+        let mut kernel = Kernel::boot();
+        let parent = create_running_root_service(&mut kernel);
+        let first = spawn_wait_child(&mut kernel, parent);
+        let second = spawn_wait_child(&mut kernel, parent);
+        let ctxt = SyscallContext::from_kernel_current_task(parent);
+        assert_eq!(
+            kernel.dispatch(ctxt, bounded_wait(first, 1)),
+            Ok(KernelReply::TaskBlocked(parent))
+        );
+        assert_eq!(kernel.timer_tick(), 1);
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: parent }).unwrap();
+        assert_eq!(
+            kernel.dispatch(ctxt, bounded_wait(second, 2)),
+            Ok(KernelReply::TaskBlocked(parent))
+        );
+        dispatch_root(
+            &mut kernel,
+            Syscall::TerminateTask {
+                task_id: first,
+                exit_code: 4,
+            },
+        )
+        .unwrap();
+        assert_eq!(kernel.timer_tick(), 0);
+        assert_eq!(kernel.timer_tick(), 1);
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: parent }).unwrap();
+        assert_eq!(
+            kernel.dispatch(ctxt, Syscall::WaitChild { task_id: second }),
+            Ok(KernelReply::TaskBlocked(parent))
+        );
+        assert_eq!(kernel.timer_tick(), 0);
+        dispatch_root(
+            &mut kernel,
+            Syscall::TerminateTask {
+                task_id: second,
+                exit_code: 8,
+            },
+        )
+        .unwrap();
+        assert_eq!(kernel.task_record(parent).unwrap().state, TaskState::Ready);
+    }
+
+    #[test]
+    fn bounded_wait_terminated_parent_cannot_wake_a_reused_slot() {
+        let mut kernel = Kernel::boot();
+        let parent = create_running_root_service(&mut kernel);
+        let slot = kernel.task_slot(parent);
+        let child = spawn_wait_child(&mut kernel, parent);
+        kernel
+            .dispatch(
+                SyscallContext::from_kernel_current_task(parent),
+                bounded_wait(child, 1),
+            )
+            .unwrap();
+        dispatch_root(
+            &mut kernel,
+            Syscall::TerminateTask {
+                task_id: parent,
+                exit_code: 9,
+            },
+        )
+        .unwrap();
+        dispatch_root(&mut kernel, Syscall::ReapTask { task_id: parent }).unwrap();
+        let replacement = create_running_skill(&mut kernel);
+        assert_eq!(kernel.task_slot(replacement), slot);
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(replacement),
+                Syscall::ReceiveMessage
+            ),
+            Ok(KernelReply::TaskBlocked(replacement))
+        );
+        assert_eq!(kernel.timer_tick(), 0);
+        dispatch_root(
+            &mut kernel,
+            Syscall::TerminateTask {
+                task_id: child,
+                exit_code: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            kernel.task_record(replacement).unwrap().state,
+            TaskState::Blocked
+        );
+    }
+
+    #[test]
+    fn child_exit_before_deadline_beats_timeout_and_keeps_signed_status_distinct() {
+        let mut kernel = Kernel::boot();
+        let parent = create_running_root_service(&mut kernel);
+        let child = spawn_wait_child(&mut kernel, parent);
+        let ctxt = SyscallContext::from_kernel_current_task(parent);
+        assert_eq!(
+            kernel.dispatch(ctxt, bounded_wait(child, 3)),
+            Ok(KernelReply::TaskBlocked(parent))
+        );
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: child }).unwrap();
+        kernel
+            .dispatch(
+                SyscallContext::from_kernel_current_task(child),
+                Syscall::ExitSelf { exit_code: -110 },
+            )
+            .unwrap();
+        assert_eq!(kernel.task_record(parent).unwrap().state, TaskState::Ready);
+        assert_eq!(kernel.timer_tick(), 0);
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: parent }).unwrap();
+        assert!(matches!(
+            kernel.dispatch(ctxt, bounded_wait(child, 3)),
+            Ok(KernelReply::Task(TaskRecord {
+                state: TaskState::Exited,
+                exit_code: Some(-110),
+                ..
+            }))
+        ));
+        assert_eq!(
+            kernel.dispatch(ctxt, Syscall::ReapChild { task_id: child }),
+            Ok(KernelReply::TaskReaped(child))
+        );
+    }
     #[test]
     fn child_fault_wakes_only_the_parent_waiting_for_that_child() {
         let mut kernel = Kernel::boot();

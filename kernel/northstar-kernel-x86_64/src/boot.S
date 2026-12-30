@@ -122,6 +122,12 @@ protected_mode_entry:
     cld
     rep stosl
 
+    /* Paint the low guard for the later Rust bootstrap stack. */
+    movl $0x00100000, %edi
+    movl $1024, %ecx
+    movl $0x51ac7ead, %eax
+    rep stosl
+
     /* Identity-map the first GiB with supervisor-only 2 MiB pages. */
     movl $__pdpt, %eax
     orl $0x3, %eax
@@ -197,6 +203,10 @@ long_mode_entry:
     fxsave64 (%rdx)
     addq $512, %rdx
     fxsave64 (%rdx)
+    /* The legacy 0xa0000 transition stack is too small once Kernel grows.
+       Rust gets a reserved, linker-bounded BSS stack below BIOS staging. */
+    movq $0x00140000, %rsp
+    andq $-16, %rsp
     call kernel_main
 2:
     cli
@@ -238,6 +248,7 @@ __pdpt:
 .global __pd
 __pd:
     .skip 4096
+
 
 /*
  * Common CPL3 trap frame layout, from low to high addresses:
