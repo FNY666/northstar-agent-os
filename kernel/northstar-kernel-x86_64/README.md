@@ -2,6 +2,8 @@
 
 这是独立 BIOS 启动的 Northstar 自研 OS x86_64 内核目标。QEMU 冷启动后，内核在 CPL0 建立内核级 `OsRoot` principal（ID 1）和 root 控制 task（ID 1），默认再创建继承 `OS_ROOT` 身份的 CPL3 shell task 与一个不可信用户任务。root 身份属于 Northstar OS 内核，不是 Linux 宿主 root，也不是对现有 Android/Linux 设备的替换或越狱方案。
 
+默认 shell 的 `date` 直接读取 CMOS RTC 并以 `YYYY-MM-DD HH:MM:SS UTC` 显示；UTC 是固件将硬件时钟设为 UTC 的约定，RTC 本身不携带时区。用户态只读接口 `int 0x80`、`RAX=83`、`RDI=可写输出地址`、`RSI=7`：成功返回 0，输出 7 字节，依次为小端 `u16 year` 和 `u8 month/day/hour/minute/second`；长度错误返回 -22、用户地址不可写返回 -14、RTC 无效或读取失败返回 -5。接口面向用户任务开放，但只在 FAT16 启动配置中提供。每次读取直接采样 RTC，不依赖可能被屏蔽的调度 tick；精度为秒，不提供单调时钟、时区转换、校时或 NTP。缺少有效 FADT 世纪索引时，00–69 按 2000–2069、70–99 按 1970–1999 解读。
+
 ## 构建与 QEMU 验收
 
 需要 Rust stable、`x86_64-unknown-none`、GNU binutils、GCC、Python 3 和 QEMU x86 系统模拟器：

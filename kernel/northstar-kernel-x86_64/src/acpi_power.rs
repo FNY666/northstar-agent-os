@@ -18,6 +18,7 @@ const FADT_RESET_REG: usize = 116;
 const FADT_RESET_VALUE: usize = 128;
 const FADT_DSDT: usize = 40;
 const FADT_X_DSDT: usize = 140;
+const FADT_CENTURY: usize = 108;
 const FADT_X_PM1A_CNT: usize = 172;
 const FADT_X_PM1B_CNT: usize = 184;
 const FADT_RESET_REG_SUP: u32 = 1 << 10;
@@ -737,4 +738,75 @@ pub(crate) unsafe fn discover() -> Result<PowerControls, Error> {
         .map_err(|_| Error::AcpiTableError)?;
     let s5 = parse_dsdt_s5(dsdt_bytes)?;
     Ok(PowerControls::from_fadt_and_s5(fadt, s5))
+}
+
+/// Read the optional CMOS century-register index from a unique, validated FADT.
+///
+/// A usable hint requires FADT revision 1 or newer (ACPI 1.0 defines this
+/// field), a declared length reaching byte 108, a valid checksum, and the
+/// supported baseline FADT fields. Indices
+/// 0x00..=0x0d overlap standard RTC registers; indices at or above 0x80 are not
+/// valid CMOS indices. Any missing, malformed, or duplicate FADT is treated as
+/// no hint so RTC decoding can use its documented fallback.
+///
+/// SAFETY: the boot page tables identity-map physical memory below 1 GiB.
+pub(crate) unsafe fn discover_century_register() -> Option<u8> {
+    let rsdp_address = unsafe { acpi::find_rsdp_address() }.ok()?;
+    let prefix = unsafe { acpi::physical_bytes(rsdp_address, 36) }.ok()?;
+    let revision = *prefix.get(15)?;
+    let rsdp_length = if revision < 2 {
+        20
+    } else {
+        let length = read_u32(prefix, 20)? as usize;
+        if !(36..=MAX_RSDP_BYTES).contains(&length) {
+            return None;
+        }
+        length
+    };
+    let rsdp = unsafe { acpi::physical_bytes(rsdp_address, rsdp_length) }.ok()?;
+    let root_pointer = acpi::parse_rsdp(rsdp).ok()?;
+    let root_header =
+        unsafe { acpi::physical_bytes(root_pointer.address, ACPI_HEADER_BYTES) }.ok()?;
+    let root_length = read_u32(root_header, 4)? as usize;
+    if !(ACPI_HEADER_BYTES..=MAX_ACPI_TABLE_BYTES).contains(&root_length) {
+        return None;
+    }
+    let root_bytes = unsafe { acpi::physical_bytes(root_pointer.address, root_length) }.ok()?;
+    let root = acpi::parse_root_table(root_bytes, root_pointer.entry_bytes).ok()?;
+
+    let mut fadt_bytes = None;
+    for index in 0..root.entry_count() {
+        let address = root.entry_address(index)?;
+        let header = unsafe { acpi::physical_bytes(address, ACPI_HEADER_BYTES) }.ok()?;
+        if header.get(0..4) != Some(b"FACP".as_slice()) {
+            continue;
+        }
+        if fadt_bytes.is_some() {
+            return None;
+        }
+        let length = read_u32(header, 4)? as usize;
+        if !(ACPI_HEADER_BYTES..=MAX_ACPI_TABLE_BYTES).contains(&length) {
+            return None;
+        }
+        fadt_bytes = Some(unsafe { acpi::physical_bytes(address, length) }.ok()?);
+    }
+
+    parse_century_register(fadt_bytes?)
+}
+
+/// Parse a century index only from a checksum-valid, supported revision-1+ FADT.
+/// Root-table uniqueness is enforced by `discover_century_register` before this
+/// function is called.
+pub(crate) fn parse_century_register(bytes: &[u8]) -> Option<u8> {
+    let table = checked_table(bytes, b"FACP", FADT_CENTURY + 1, Error::InvalidFadt).ok()?;
+    // The Century byte is part of the ACPI 1.0 FADT layout (revision 1).
+    // Revision 3 is the later ACPI 2.0 FADT version; requiring that here
+    // incorrectly ignores valid revision-1 firmware such as QEMU's PC machine.
+    if *table.get(8)? == 0 {
+        return None;
+    }
+    // Validate the supported baseline fields too, not just the optional byte.
+    parse_fadt(table).ok()?;
+    let register = *table.get(FADT_CENTURY)?;
+    (0x0e..0x80).contains(&register).then_some(register)
 }

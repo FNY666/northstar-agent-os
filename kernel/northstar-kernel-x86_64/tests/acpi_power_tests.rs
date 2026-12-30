@@ -4,7 +4,8 @@ mod acpi;
 mod acpi_power;
 
 use acpi_power::{
-    parse_dsdt_s5, parse_fadt, Error, FadtInfo, PowerControls, RegisterIo, ResetPort, S5Types,
+    parse_century_register, parse_dsdt_s5, parse_fadt, Error, FadtInfo, PowerControls, RegisterIo,
+    ResetPort, S5Types,
 };
 
 fn set_checksum(bytes: &mut [u8], offset: usize) {
@@ -133,6 +134,73 @@ fn falls_back_to_legacy_pm1_and_dsdt_when_extended_fields_are_absent() {
     assert_eq!(parsed.dsdt_address, 0x0008_0000);
     assert_eq!(parsed.pm1a_port, 0x0404);
     assert_eq!(parsed.pm1b_port, None);
+}
+
+#[test]
+fn century_index_accepts_revision_one_and_later_with_checksum_and_full_field() {
+    let mut revision_zero = fadt_fixture();
+    revision_zero[8] = 0;
+    revision_zero[108] = 0x32;
+    set_checksum(&mut revision_zero, 9);
+    assert_eq!(parse_century_register(&revision_zero), None);
+
+    let mut revision_one = fadt_fixture();
+    revision_one[8] = 1;
+    revision_one[108] = 0x32;
+    set_checksum(&mut revision_one, 9);
+    assert_eq!(parse_century_register(&revision_one), Some(0x32));
+
+    let mut revision_two = fadt_fixture();
+    revision_two[8] = 2;
+    revision_two[108] = 0x32;
+    set_checksum(&mut revision_two, 9);
+    assert_eq!(parse_century_register(&revision_two), Some(0x32));
+
+    let mut revision_three = fadt_fixture();
+    revision_three[108] = 0x32;
+    set_checksum(&mut revision_three, 9);
+    assert_eq!(parse_century_register(&revision_three), Some(0x32));
+
+    let mut short = acpi_table(b"FACP", 108);
+    short[8] = 2;
+    set_checksum(&mut short, 9);
+    assert_eq!(parse_century_register(&short), None);
+
+    let mut bad_checksum = revision_two;
+    bad_checksum[9] ^= 1;
+    assert_eq!(parse_century_register(&bad_checksum), None);
+}
+
+#[test]
+fn century_index_rejects_standard_rtc_registers_and_out_of_range_indices() {
+    for register in 0x00..=0x0d {
+        let mut bytes = fadt_fixture();
+        bytes[108] = register;
+        set_checksum(&mut bytes, 9);
+        assert_eq!(
+            parse_century_register(&bytes),
+            None,
+            "index {register:#04x}"
+        );
+    }
+
+    for register in [0x0e, 0x7f] {
+        let mut bytes = fadt_fixture();
+        bytes[108] = register;
+        set_checksum(&mut bytes, 9);
+        assert_eq!(parse_century_register(&bytes), Some(register));
+    }
+
+    for register in [0x80, 0xff] {
+        let mut bytes = fadt_fixture();
+        bytes[108] = register;
+        set_checksum(&mut bytes, 9);
+        assert_eq!(
+            parse_century_register(&bytes),
+            None,
+            "index {register:#04x}"
+        );
+    }
 }
 
 #[test]

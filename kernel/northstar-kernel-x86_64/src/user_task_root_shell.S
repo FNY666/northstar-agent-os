@@ -308,6 +308,93 @@ check_basic_commands:
     movq $4, %rcx
     repe cmpsb
     je show_help
+check_date_command:
+    cmpq $4, %r12
+    jb check_reboot_command
+    leaq input_buffer(%rip), %rdi
+    leaq date_literal(%rip), %rsi
+    movq $4, %rcx
+    repe cmpsb
+    jne check_reboot_command
+    cmpq $4, %r12
+    jne date_usage
+    movq $83, %rax
+    leaq date_result(%rip), %rdi
+    movq $7, %rsi
+    int $0x80
+    testq %rax, %rax
+    js date_error
+
+    movzwq date_result(%rip), %rax
+    leaq date_number_buffer+4(%rip), %rdi
+    movq $4, %rcx
+    movq $10, %r10
+date_year_digit:
+    xorq %rdx, %rdx
+    divq %r10
+    addb $'0', %dl
+    decq %rdi
+    movb %dl, (%rdi)
+    loop date_year_digit
+    leaq date_number_buffer(%rip), %rdi
+    movq $4, %rsi
+    call tty_write
+    leaq date_dash(%rip), %rdi
+    movq $1, %rsi
+    call tty_write
+    movzbl date_result+2(%rip), %eax
+    call date_write_two_digits
+    leaq date_dash(%rip), %rdi
+    movq $1, %rsi
+    call tty_write
+    movzbl date_result+3(%rip), %eax
+    call date_write_two_digits
+    leaq date_time_mark(%rip), %rdi
+    movq $1, %rsi
+    call tty_write
+    movzbl date_result+4(%rip), %eax
+    call date_write_two_digits
+    leaq date_colon(%rip), %rdi
+    movq $1, %rsi
+    call tty_write
+    movzbl date_result+5(%rip), %eax
+    call date_write_two_digits
+    leaq date_colon(%rip), %rdi
+    movq $1, %rsi
+    call tty_write
+    movzbl date_result+6(%rip), %eax
+    call date_write_two_digits
+    leaq date_utc_suffix(%rip), %rdi
+    movq $6, %rsi
+    call tty_write
+    jmp shell_prompt
+date_error:
+    cmpq $-5, %rax
+    je date_invalid_clock
+    cmpq $-14, %rax
+    je date_bad_buffer
+    cmpq $-22, %rax
+    je date_usage
+    leaq date_read_error_text(%rip), %rdi
+    movq $date_read_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+date_invalid_clock:
+    leaq date_invalid_clock_text(%rip), %rdi
+    movq $date_invalid_clock_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+date_bad_buffer:
+    leaq date_bad_buffer_text(%rip), %rdi
+    movq $date_bad_buffer_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+date_usage:
+    leaq date_usage_text(%rip), %rdi
+    movq $date_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+check_reboot_command:
     cmpq $6, %r12
     jne check_poweroff_command
     leaq input_buffer(%rip), %rdi
@@ -1918,6 +2005,9 @@ show_help:
     leaq help_text_rest_5(%rip), %rdi
     movq $help_text_rest_5_len, %rsi
     call tty_write
+    leaq help_text_rest_6(%rip), %rdi
+    movq $help_text_rest_6_len, %rsi
+    call tty_write
     jmp shell_prompt
 
 list_files:
@@ -2471,6 +2561,20 @@ tty_write:
     int $0x80
     ret
 
+date_write_two_digits:
+    movzbq %al, %rax
+    xorq %rdx, %rdx
+    movq $10, %r10
+    divq %r10
+    addb $'0', %al
+    movb %al, date_number_buffer(%rip)
+    addb $'0', %dl
+    movb %dl, date_number_buffer+1(%rip)
+    leaq date_number_buffer(%rip), %rdi
+    movq $2, %rsi
+    call tty_write
+    ret
+
 df_write_u64:
     leaq stat_number_buffer+20(%rip), %rdi
     movq $10, %r10
@@ -2496,6 +2600,8 @@ prompt_text:
 .set prompt_text_len, .-prompt_text
 help_literal:
     .ascii "help"
+date_literal:
+    .ascii "date"
 df_literal:
     .ascii "df"
 list_literal:
@@ -2600,6 +2706,29 @@ help_text_rest_5:
     .ascii "df reports allocatable FAT16 data bytes and free clusters after checking all FAT copies.\r\n"
     .ascii "run PATH.ELF [ARGS] launches an ELF; ARGS is one unparsed byte string of up to 128 bytes, passed in RDI/RSI to the child entry.\r\n"
 .set help_text_rest_5_len, .-help_text_rest_5
+help_text_rest_6:
+    .ascii "date reads the CMOS RTC and prints YYYY-MM-DD HH:MM:SS UTC; the UTC interpretation is an assumption and firmware may store local time.\r\n"
+.set help_text_rest_6_len, .-help_text_rest_6
+date_dash:
+    .ascii "-"
+date_time_mark:
+    .ascii " "
+date_colon:
+    .ascii ":"
+date_utc_suffix:
+    .ascii " UTC\r\n"
+date_usage_text:
+    .ascii "usage: date (reads RTC fields; UTC is assumed)\r\n"
+.set date_usage_text_len, .-date_usage_text
+date_invalid_clock_text:
+    .ascii "error: RTC clock invalid or unavailable\r\n"
+.set date_invalid_clock_text_len, .-date_invalid_clock_text
+date_bad_buffer_text:
+    .ascii "error: invalid or unwritable RTC output buffer\r\n"
+.set date_bad_buffer_text_len, .-date_bad_buffer_text
+date_read_error_text:
+    .ascii "error: RTC read failed\r\n"
+.set date_read_error_text_len, .-date_read_error_text
 reboot_returned_text:
     .ascii "error: reboot command returned without a reset\r\n"
 .set reboot_returned_text_len, .-reboot_returned_text
@@ -3075,6 +3204,10 @@ list_name_buffer:
     .skip 260
 stat_number_buffer:
     .skip 20
+date_result:
+    .skip 7
+date_number_buffer:
+    .skip 4
 cat_buffer:
     .skip 512
 cp_buffer:

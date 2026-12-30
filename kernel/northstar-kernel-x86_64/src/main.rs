@@ -8,6 +8,8 @@ use core::ptr::{
     addr_of, addr_of_mut, copy_nonoverlapping, read_volatile, write_bytes, write_volatile,
 };
 use core::slice::from_raw_parts;
+#[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+use core::sync::atomic::AtomicU8;
 use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(all(not(northstar_timer_preemption_test), not(northstar_user_fault_test)))]
 use northstar_kernel_core::AuditRecord;
@@ -30,6 +32,8 @@ mod keyboard;
 #[cfg(northstar_serial_shell)]
 use keyboard::{EditAction, KeyQueue, LineEditor, ScanCodeDecoder};
 mod frame_allocator;
+#[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+mod rtc;
 use frame_allocator::{
     decode_e820_entry, zero_frame, E820Header, FrameAllocator, MapError, PhysicalRange,
     E820_ENTRY_SIZE, FRAME_POOL_END, FRAME_POOL_START, MAX_E820_ENTRIES,
@@ -288,6 +292,18 @@ const SYS_FS_READDIR_UNICODE: u64 = 80;
 const SYS_ACPI_REBOOT: u64 = 81;
 #[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
 const SYS_ACPI_POWEROFF: u64 = 82;
+// RTC_READ ABI 83: RDI=user output pointer, RSI=exact capacity 7. The output
+// is year as little-endian u16 followed by month/day/hour/minute/second u8s;
+// there is no padding or terminator. Any task may read, but the whole output
+// range must be mapped writable user memory. Return 0, -14 (bad address),
+// -22 (wrong capacity), or -5 (invalid/unavailable RTC). UTC is an assumption
+// about firmware's RTC policy, not something this interface can verify. The
+// optional FADT century index is validated and cached during IRQ-disabled boot;
+// the syscall never rescans ACPI in its interrupt-disabled context.
+#[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+const SYS_RTC_READ: u64 = 83;
+#[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+const RTC_USER_ABI_BYTES: usize = 7;
 #[cfg(northstar_fat16_boot)]
 const SYS_NET_PING: u64 = 22;
 #[cfg(northstar_fat16_boot)]
@@ -554,6 +570,10 @@ const EMPTY_IDT_ENTRY: IdtEntry = IdtEntry {
 };
 
 static mut KERNEL: MaybeUninit<Kernel> = MaybeUninit::uninit();
+// CMOS index 0 is the no-hint sentinel; startup publishes this once before any
+// user task or syscall can run.
+#[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+static RTC_CENTURY_REGISTER_CACHE: AtomicU8 = AtomicU8::new(0);
 static mut IDT: [IdtEntry; 256] = [EMPTY_IDT_ENTRY; 256];
 #[cfg(northstar_e1000_test)]
 static mut E1000_TEST_IDT: [IdtEntry; 48] = [EMPTY_IDT_ENTRY; 48];
@@ -10194,6 +10214,11 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame.rax = handle_acpi_power_syscall(index, task_id, false) as u64;
             frame as *mut TrapFrame
         }
+        #[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+        SYS_RTC_READ => {
+            frame.rax = handle_rtc_read(index, frame.rdi, frame.rsi) as u64;
+            frame as *mut TrapFrame
+        }
         #[cfg(northstar_fat16_boot)]
         SYS_PROCESS_SPAWN => {
             #[cfg(northstar_fat16_process_test)]
@@ -10345,6 +10370,57 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame.rax = ABI_UNSUPPORTED as u64;
             frame as *mut TrapFrame
         }
+    }
+}
+
+#[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+fn initialize_rtc_century_register_cache() {
+    // kernel_main calls this immediately after CLI and before tasks/syscalls.
+    let century_register = unsafe { acpi_power::discover_century_register() };
+    RTC_CENTURY_REGISTER_CACHE.store(century_register.unwrap_or(0), Ordering::Release);
+    serial_write(
+        b"NORTHSTAR_RTC_CENTURY_CACHE initialized=1 source=unique_checksum_valid_fadt index=",
+    );
+    match century_register {
+        Some(index) => serial_write_u32(u32::from(index)),
+        None => serial_write(b"none"),
+    }
+    serial_write(b" syscall_rescan=0 irq_disabled=1\r\n");
+}
+
+#[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+fn handle_rtc_read(index: usize, output_address: u64, capacity: u64) -> i64 {
+    if capacity != RTC_USER_ABI_BYTES as u64 {
+        return ABI_INVALID_ARGUMENT;
+    }
+    if !user_range_is_accessible(index, output_address, RTC_USER_ABI_BYTES, true) {
+        return ABI_BAD_ADDRESS;
+    }
+
+    // The century hint was validated and cached during IRQ-disabled startup;
+    // this interrupt-disabled syscall path never scans firmware ACPI memory.
+    // RTC fields are not POSIX UTC unless firmware/platform policy has actually
+    // configured the RTC in UTC.
+    let cached_index = RTC_CENTURY_REGISTER_CACHE.load(Ordering::Acquire);
+    let century_register = (cached_index != 0).then_some(cached_index);
+    let date = match rtc::read_utc(century_register) {
+        Ok(date) => date,
+        Err(_) => return ABI_IO_ERROR,
+    };
+    let year = date.year.to_le_bytes();
+    let bytes = [
+        year[0],
+        year[1],
+        date.month,
+        date.day,
+        date.hour,
+        date.minute,
+        date.second,
+    ];
+    if copy_to_user(index, output_address, &bytes) {
+        0
+    } else {
+        ABI_BAD_ADDRESS
     }
 }
 
@@ -12302,6 +12378,9 @@ extern "C" fn kernel_main() -> ! {
         // FAT16's first sector read precedes task/TSS setup; vector 46 and IRQ14
         // must already be live before ATA IDENTIFY is issued.
         unsafe { asm!("cli", options(nomem, nostack)) };
+        // Validate the unique FADT once with interrupts disabled. RTC syscalls
+        // only consume this cached index and never rescan ACPI at syscall level.
+        initialize_rtc_century_register_cache();
         install_idt();
         initialize_pic_pit(false, false, None, true);
     }
