@@ -10,6 +10,7 @@ use core::ptr::{
     addr_of, addr_of_mut, copy_nonoverlapping, read_volatile, write_bytes, write_volatile,
 };
 use core::slice::from_raw_parts;
+use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(all(not(northstar_timer_preemption_test), not(northstar_user_fault_test)))]
 use northstar_kernel_core::AuditRecord;
 use northstar_kernel_core::{
@@ -72,7 +73,11 @@ mod fat32_user_abi;
 mod file_abi;
 #[cfg(northstar_fat16_boot)]
 use file_abi::{FileTable, TableError, MAX_OPEN_FILES, MAX_READ_BYTES, MAX_WRITE_BYTES};
-#[cfg(any(northstar_elf_page_permissions_test, northstar_kernel_smep_test))]
+#[cfg(any(
+    northstar_elf_page_permissions_test,
+    northstar_kernel_smep_test,
+    northstar_kernel_smap_test
+))]
 use page_table::NO_EXECUTE;
 
 const PAGE_SIZE: usize = ELF_PAGE_SIZE;
@@ -84,6 +89,7 @@ const PAGE_WRITABLE: u64 = 1 << 1;
 const PAGE_USER: u64 = 1 << 2;
 const PAGE_HUGE: u64 = 1 << 7;
 const CR4_SMEP: u64 = 1 << 20;
+const CR4_SMAP: u64 = 1 << 21;
 const USER_BASE: u64 = 0x4000_0000;
 const USER_CODE: u64 = USER_BASE;
 const USER_WINDOW_SIZE: u64 = 0x20_0000;
@@ -594,6 +600,7 @@ static mut VGA_ROW: usize = 0;
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 static mut VGA_COLUMN: usize = 0;
 static mut NX_ENABLED: bool = false;
+static KERNEL_SMAP_ENABLED: AtomicBool = AtomicBool::new(false);
 #[cfg(northstar_kernel_wx_test)]
 #[used]
 #[unsafe(link_section = ".rodata.northstar_kernel_wx_probe")]
@@ -624,6 +631,18 @@ static mut KERNEL_SMEP_EXPECTED_RIP: u64 = 0;
 static mut KERNEL_SMEP_EXPECTED_RESUME: u64 = 0;
 #[cfg(northstar_kernel_smep_test)]
 static mut KERNEL_SMEP_FAULT_OBSERVED: bool = false;
+#[cfg(northstar_kernel_smap_test)]
+static mut KERNEL_SMAP_EXPECTED_ADDRESS: u64 = 0;
+#[cfg(northstar_kernel_smap_test)]
+static mut KERNEL_SMAP_EXPECTED_RIP: u64 = 0;
+#[cfg(northstar_kernel_smap_test)]
+static mut KERNEL_SMAP_EXPECTED_RESUME: u64 = 0;
+#[cfg(northstar_kernel_smap_test)]
+static mut KERNEL_SMAP_EXPECTED_ERROR: u64 = 0;
+#[cfg(northstar_kernel_smap_test)]
+static mut KERNEL_SMAP_EXPECTED_KIND: u8 = 0;
+#[cfg(northstar_kernel_smap_test)]
+static mut KERNEL_SMAP_FAULT_MASK: u8 = 0;
 #[unsafe(no_mangle)]
 static mut USER_FPU_STATES: [FpuState; MAX_RUNTIME_TASKS] = [FpuState([0; 512]); MAX_RUNTIME_TASKS];
 #[unsafe(no_mangle)]
@@ -810,6 +829,24 @@ unsafe extern "C" {
     fn northstar_kernel_smep_probe_jump(address: u64);
     #[cfg(northstar_kernel_smep_test)]
     fn northstar_kernel_smep_supervisor_return();
+    #[cfg(northstar_kernel_smap_test)]
+    static northstar_kernel_smap_probe_read_fault_site: u8;
+    #[cfg(northstar_kernel_smap_test)]
+    static northstar_kernel_smap_probe_read_resume: u8;
+    #[cfg(northstar_kernel_smap_test)]
+    static northstar_kernel_smap_probe_write_fault_site: u8;
+    #[cfg(northstar_kernel_smap_test)]
+    static northstar_kernel_smap_probe_write_resume: u8;
+    #[cfg(northstar_kernel_smap_test)]
+    static northstar_kernel_smap_probe_fault_with_ac_fault_site: u8;
+    #[cfg(northstar_kernel_smap_test)]
+    static northstar_kernel_smap_probe_fault_with_ac_resume: u8;
+    #[cfg(northstar_kernel_smap_test)]
+    fn northstar_kernel_smap_probe_read(address: u64) -> u64;
+    #[cfg(northstar_kernel_smap_test)]
+    fn northstar_kernel_smap_probe_write(address: u64, value: u8);
+    #[cfg(northstar_kernel_smap_test)]
+    fn northstar_kernel_smap_probe_fault_with_ac(address: u64) -> u64;
     static user_b_image_start: u8;
     static user_b_image_end: u8;
     fn enter_user_frame(frame: *mut TrapFrame) -> !;
@@ -861,6 +898,40 @@ fn configure_smep() -> (bool, bool) {
     let observed: u64;
     unsafe { asm!("mov {}, cr4", out(reg) observed, options(nomem, nostack, preserves_flags)) };
     (supported, observed & CR4_SMEP != 0)
+}
+
+fn configure_smap() -> (bool, bool) {
+    let maximum = core::arch::x86_64::__cpuid(0).eax;
+    let supported = maximum >= 7 && core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 20) != 0;
+    if supported {
+        unsafe { asm!("clac", options(nomem, nostack)) };
+    } else {
+        unsafe {
+            asm!(
+                "pushfq",
+                "pop rax",
+                "and rax, -262145",
+                "push rax",
+                "popfq",
+                out("rax") _,
+            )
+        };
+    }
+    let current: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) current, options(nomem, nostack, preserves_flags)) };
+    let desired = if supported {
+        current | CR4_SMAP
+    } else {
+        current & !CR4_SMAP
+    };
+    if desired != current {
+        unsafe { asm!("mov cr4, {}", in(reg) desired, options(nomem, nostack, preserves_flags)) };
+    }
+    let observed: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) observed, options(nomem, nostack, preserves_flags)) };
+    let enabled = observed & CR4_SMAP != 0;
+    KERNEL_SMAP_ENABLED.store(enabled, Ordering::Relaxed);
+    (supported, enabled)
 }
 
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
@@ -1983,6 +2054,155 @@ fn verify_kernel_smep(
         serial_write(b"NORTHSTAR_SMEP_ENFORCEMENT_OK cpuid=1 enabled=1 user_page=ux cpl0_user_fetch=fault error=0x11 supervisor_fetch=pass\r\n");
     } else {
         serial_write(b"NORTHSTAR_SMEP_DISABLED_OK cpuid=0 enabled=0 user_page=ux cpl0_user_fetch=allowed supervisor_fetch=pass\r\n");
+    }
+    true
+}
+
+#[cfg(northstar_kernel_smap_test)]
+fn smap_current_ac_set() -> bool {
+    let flags: u64;
+    unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
+    flags & (1 << 18) != 0
+}
+
+#[cfg(northstar_kernel_smap_test)]
+unsafe fn arm_kernel_smap_fault(address: u64, rip: u64, resume: u64, error_code: u64, kind: u8) {
+    unsafe {
+        addr_of_mut!(KERNEL_SMAP_EXPECTED_ADDRESS).write(address);
+        addr_of_mut!(KERNEL_SMAP_EXPECTED_RIP).write(rip);
+        addr_of_mut!(KERNEL_SMAP_EXPECTED_RESUME).write(resume);
+        addr_of_mut!(KERNEL_SMAP_EXPECTED_ERROR).write(error_code);
+        addr_of_mut!(KERNEL_SMAP_EXPECTED_KIND).write(kind);
+    }
+}
+
+#[cfg(northstar_kernel_smap_test)]
+fn verify_kernel_smap(
+    task_cr3: u64,
+    page_table: *const u64,
+    supported: bool,
+    enabled: bool,
+) -> bool {
+    const UNMAPPED_FAULT_ADDRESS: u64 = 0xffff_8000_0000_0000;
+    let cr4: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
+    if supported != enabled
+        || (cr4 & CR4_SMAP != 0) != enabled
+        || KERNEL_SMAP_ENABLED.load(Ordering::Relaxed) != enabled
+        || task_cr3 == 0
+    {
+        return false;
+    }
+
+    let user_address = USER_STACK_PAGE + 64;
+    let leaf = user_page_table_entry(page_table, user_address);
+    if leaf & (PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE)
+        != (PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE)
+        || leaf & NO_EXECUTE == 0
+        || leaf & PAGE_TABLE_ADDRESS_MASK == 0
+        || leaf & PAGE_TABLE_ADDRESS_MASK >= 1 << 30
+    {
+        return false;
+    }
+    let physical_address =
+        (leaf & PAGE_TABLE_ADDRESS_MASK) | (user_address & (PAGE_SIZE as u64 - 1));
+    let physical_byte = physical_address as *mut u8;
+
+    let original_cr3: u64;
+    unsafe {
+        asm!("mov {}, cr3", out(reg) original_cr3, options(nomem, nostack, preserves_flags));
+        asm!("mov cr3, {}", in(reg) task_cr3, options(nomem, nostack, preserves_flags));
+    }
+    let original_byte = unsafe { read_volatile(physical_byte) };
+    let mut okay = true;
+    unsafe { write_volatile(physical_byte, 0x5a) };
+
+    unsafe { addr_of_mut!(KERNEL_SMAP_FAULT_MASK).write(0) };
+    if enabled {
+        unsafe {
+            arm_kernel_smap_fault(
+                user_address,
+                addr_of!(northstar_kernel_smap_probe_read_fault_site) as u64,
+                addr_of!(northstar_kernel_smap_probe_read_resume) as u64,
+                0x1,
+                0x1,
+            );
+            let _ = northstar_kernel_smap_probe_read(user_address);
+        }
+        okay &= unsafe { addr_of!(KERNEL_SMAP_FAULT_MASK).read() & 0x1 != 0 };
+        okay &= !smap_current_ac_set();
+    } else {
+        okay &= unsafe { northstar_kernel_smap_probe_read(user_address) } == 0x5a;
+    }
+
+    if enabled {
+        unsafe {
+            arm_kernel_smap_fault(
+                user_address,
+                addr_of!(northstar_kernel_smap_probe_write_fault_site) as u64,
+                addr_of!(northstar_kernel_smap_probe_write_resume) as u64,
+                0x3,
+                0x2,
+            );
+            northstar_kernel_smap_probe_write(user_address, 0xa6);
+        }
+        okay &= unsafe { addr_of!(KERNEL_SMAP_FAULT_MASK).read() & 0x2 != 0 };
+        okay &= unsafe { read_volatile(physical_byte) } == 0x5a;
+        okay &= !smap_current_ac_set();
+    } else {
+        unsafe { write_volatile(physical_byte, 0xa6) };
+        okay &= unsafe { read_volatile(physical_byte) } == 0xa6;
+    }
+
+    unsafe { write_volatile(physical_byte, 0x5a) };
+    let saved_task_index = current_index();
+    let saved_task_id = current_id();
+    let test_task_id = runtime_task(0).task_id.get();
+    unsafe {
+        addr_of_mut!(CURRENT_TASK_INDEX).write(0);
+        addr_of_mut!(CURRENT_TASK_ID).write(test_task_id);
+    }
+    let mut copied = [0u8; 1];
+    okay &= copy_from_user(0, user_address, &mut copied) && copied[0] == 0x5a;
+    okay &= !smap_current_ac_set();
+    let replacement = [0x3c];
+    okay &= copy_to_user(0, user_address, &replacement);
+    okay &= unsafe { read_volatile(physical_byte) } == replacement[0];
+    okay &= !smap_current_ac_set();
+    unsafe {
+        addr_of_mut!(CURRENT_TASK_INDEX).write(saved_task_index);
+        addr_of_mut!(CURRENT_TASK_ID).write(saved_task_id);
+    }
+
+    if enabled {
+        unsafe {
+            arm_kernel_smap_fault(
+                UNMAPPED_FAULT_ADDRESS,
+                addr_of!(northstar_kernel_smap_probe_fault_with_ac_fault_site) as u64,
+                addr_of!(northstar_kernel_smap_probe_fault_with_ac_resume) as u64,
+                0,
+                0x4,
+            );
+        }
+        let ac_restored =
+            unsafe { northstar_kernel_smap_probe_fault_with_ac(UNMAPPED_FAULT_ADDRESS) };
+        okay &= ac_restored == 1 && !smap_current_ac_set();
+        okay &= unsafe { addr_of!(KERNEL_SMAP_FAULT_MASK).read() & 0x4 != 0 };
+    } else {
+        okay &= unsafe { addr_of!(KERNEL_SMAP_FAULT_MASK).read() == 0 };
+    }
+
+    unsafe {
+        write_volatile(physical_byte, original_byte);
+        asm!("mov cr3, {}", in(reg) original_cr3, options(nomem, nostack, preserves_flags));
+    }
+    if !okay {
+        return false;
+    }
+    if enabled {
+        serial_write(b"NORTHSTAR_SMAP_ENFORCEMENT_OK cpuid=1 enabled=1 user_read=fault:0x1 user_write=fault:0x3 helper_read=pass helper_write=pass entry_ac=cleared return_ac=restored\r\n");
+    } else {
+        serial_write(b"NORTHSTAR_SMAP_DISABLED_OK cpuid=0 enabled=0 user_read=allowed user_write=allowed helper_read=pass helper_write=pass\r\n");
     }
     true
 }
@@ -3448,7 +3668,7 @@ fn prepare_fat32_user_abi_test() {
     );
 }
 
-#[cfg(northstar_fat16_boot)]
+#[cfg(any(northstar_fat16_boot, northstar_kernel_smap_test))]
 fn user_leaf_is_accessible(cr3: u64, address: u64, writable: bool) -> bool {
     const TABLE_ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
     const PRESENT_USER: u64 = 0x5;
@@ -3500,7 +3720,7 @@ fn user_leaf_is_accessible(cr3: u64, address: u64, writable: bool) -> bool {
     leaf & PRESENT_USER == PRESENT_USER && (!writable || leaf & WRITABLE != 0)
 }
 
-#[cfg(northstar_fat16_boot)]
+#[cfg(any(northstar_fat16_boot, northstar_kernel_smap_test))]
 fn user_range_is_accessible(index: usize, address: u64, length: usize, writable: bool) -> bool {
     if length == 0 {
         return true;
@@ -3535,27 +3755,41 @@ fn user_range_is_accessible(index: usize, address: u64, length: usize, writable:
     true
 }
 
-#[cfg(northstar_fat16_boot)]
+#[cfg(any(northstar_fat16_boot, northstar_kernel_smap_test))]
 fn copy_from_user(index: usize, address: u64, output: &mut [u8]) -> bool {
     if !user_range_is_accessible(index, address, output.len(), false) {
         return false;
     }
     if !output.is_empty() {
+        let smap = KERNEL_SMAP_ENABLED.load(Ordering::Relaxed);
         unsafe {
+            if smap {
+                asm!("stac", options(nostack));
+            }
             copy_nonoverlapping(address as *const u8, output.as_mut_ptr(), output.len());
+            if smap {
+                asm!("clac", options(nostack));
+            }
         }
     }
     true
 }
 
-#[cfg(northstar_fat16_boot)]
+#[cfg(any(northstar_fat16_boot, northstar_kernel_smap_test))]
 fn copy_to_user(index: usize, address: u64, input: &[u8]) -> bool {
     if !user_range_is_accessible(index, address, input.len(), true) {
         return false;
     }
     if !input.is_empty() {
+        let smap = KERNEL_SMAP_ENABLED.load(Ordering::Relaxed);
         unsafe {
+            if smap {
+                asm!("stac", options(nostack));
+            }
             copy_nonoverlapping(input.as_ptr(), address as *mut u8, input.len());
+            if smap {
+                asm!("clac", options(nostack));
+            }
         }
     }
     true
@@ -9495,6 +9729,48 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
             return frame_ptr;
         }
     }
+    #[cfg(northstar_kernel_smap_test)]
+    if cs & 3 == 0 && vector == IDT_PAGE_FAULT_VECTOR {
+        let expected_kind = unsafe { addr_of!(KERNEL_SMAP_EXPECTED_KIND).read() };
+        if expected_kind != 0 {
+            let address: u64;
+            unsafe {
+                asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags))
+            };
+            let rip = unsafe { addr_of!((*frame_ptr).rip).read() };
+            let expected_address = unsafe { addr_of!(KERNEL_SMAP_EXPECTED_ADDRESS).read() };
+            let expected_rip = unsafe { addr_of!(KERNEL_SMAP_EXPECTED_RIP).read() };
+            let expected_error = unsafe { addr_of!(KERNEL_SMAP_EXPECTED_ERROR).read() };
+            let resume = unsafe { addr_of!(KERNEL_SMAP_EXPECTED_RESUME).read() };
+            if error_code != expected_error
+                || address != expected_address
+                || rip != expected_rip
+                || resume == 0
+                || smap_current_ac_set()
+            {
+                serial_write(
+                    b"NORTHSTAR_KERNEL_FAIL smap_probe_fault_mismatch cpl=0 vector=14 error=",
+                );
+                serial_write_hex(error_code);
+                serial_write(b" cr2=");
+                serial_write_hex(address);
+                serial_write(b" rip=");
+                serial_write_hex(rip);
+                serial_write(b" ac=");
+                serial_write_byte(if smap_current_ac_set() { b'1' } else { b'0' });
+                serial_write(b"\r\n");
+                exit_qemu(0x11);
+            }
+            unsafe {
+                addr_of_mut!((*frame_ptr).rip).write(resume);
+                let mask = addr_of!(KERNEL_SMAP_FAULT_MASK).read();
+                addr_of_mut!(KERNEL_SMAP_FAULT_MASK).write(mask | expected_kind);
+                addr_of_mut!(KERNEL_SMAP_EXPECTED_KIND).write(0);
+                addr_of_mut!(KERNEL_SMAP_EXPECTED_ADDRESS).write(0);
+            }
+            return frame_ptr;
+        }
+    }
     if cs & 3 != 3 {
         serial_write(b"NORTHSTAR_KERNEL_EXCEPTION cpl=");
         serial_write_u32((cs & 3) as u32);
@@ -11071,12 +11347,24 @@ extern "C" fn kernel_main() -> ! {
         serial_write(b"NORTHSTAR_KERNEL_FAIL smep_enable_readback\r\n");
         exit_qemu(0x11);
     }
+    let (smap_supported, smap_enabled) = configure_smap();
+    if smap_supported != smap_enabled {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL smap_enable_readback\r\n");
+        exit_qemu(0x11);
+    }
     let cr4: u64;
     unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
     serial_write(b"NORTHSTAR_KERNEL_SMEP_STATE cpuid=");
     serial_write_byte(if smep_supported { b'1' } else { b'0' });
     serial_write(b" enabled=");
     serial_write_byte(if smep_enabled { b'1' } else { b'0' });
+    serial_write(b" cr4=");
+    serial_write_hex(cr4);
+    serial_write(b"\r\n");
+    serial_write(b"NORTHSTAR_KERNEL_SMAP_STATE cpuid=");
+    serial_write_byte(if smap_supported { b'1' } else { b'0' });
+    serial_write(b" enabled=");
+    serial_write_byte(if smap_enabled { b'1' } else { b'0' });
     serial_write(b" cr4=");
     serial_write_hex(cr4);
     serial_write(b"\r\n");
@@ -11091,6 +11379,19 @@ extern "C" fn kernel_main() -> ! {
             smep_enabled,
         ) {
             serial_write(b"NORTHSTAR_KERNEL_FAIL kernel_smep_enforcement\r\n");
+            exit_qemu(0x11);
+        }
+    }
+    #[cfg(northstar_kernel_smap_test)]
+    {
+        let task = runtime_task(0);
+        if !verify_kernel_smap(
+            task.cr3,
+            task.owned_frames.addresses[3] as *const u64,
+            smap_supported,
+            smap_enabled,
+        ) {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL kernel_smap_enforcement\r\n");
             exit_qemu(0x11);
         }
     }

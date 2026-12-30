@@ -289,7 +289,49 @@ northstar_kernel_smep_supervisor_return:
     ret
 .size northstar_kernel_smep_supervisor_return, .-northstar_kernel_smep_supervisor_return
 
-.section .text,"ax"
+.section .text.northstar_smap_probe,"ax",@progbits
+.code64
+.global northstar_kernel_smap_probe_read
+.type northstar_kernel_smap_probe_read,@function
+northstar_kernel_smap_probe_read:
+.global northstar_kernel_smap_probe_read_fault_site
+northstar_kernel_smap_probe_read_fault_site:
+    movb (%rdi), %al
+.global northstar_kernel_smap_probe_read_resume
+northstar_kernel_smap_probe_read_resume:
+    movzbl %al, %eax
+    ret
+.size northstar_kernel_smap_probe_read, .-northstar_kernel_smap_probe_read
+
+.global northstar_kernel_smap_probe_write
+.type northstar_kernel_smap_probe_write,@function
+northstar_kernel_smap_probe_write:
+.global northstar_kernel_smap_probe_write_fault_site
+northstar_kernel_smap_probe_write_fault_site:
+    movb %sil, (%rdi)
+.global northstar_kernel_smap_probe_write_resume
+northstar_kernel_smap_probe_write_resume:
+    ret
+.size northstar_kernel_smap_probe_write, .-northstar_kernel_smap_probe_write
+
+.global northstar_kernel_smap_probe_fault_with_ac
+.type northstar_kernel_smap_probe_fault_with_ac,@function
+northstar_kernel_smap_probe_fault_with_ac:
+    stac
+.global northstar_kernel_smap_probe_fault_with_ac_fault_site
+northstar_kernel_smap_probe_fault_with_ac_fault_site:
+    movb (%rdi), %al
+.global northstar_kernel_smap_probe_fault_with_ac_resume
+northstar_kernel_smap_probe_fault_with_ac_resume:
+    pushfq
+    popq %rax
+    andq $0x40000, %rax
+    shrq $18, %rax
+    clac
+    ret
+.size northstar_kernel_smap_probe_fault_with_ac, .-northstar_kernel_smap_probe_fault_with_ac
+
+.section .text
 .macro ISR_NOERR number
     .globl isr_\number
     .type isr_\number,@function
@@ -379,6 +421,9 @@ isr_spurious:
 
 isr_common:
     cld
+    pushfq
+    andq $-262145, (%rsp)       /* Do not carry AC into supervisor trap handling. */
+    popfq
     pushq %rax
     pushq %rbx
     pushq %rcx
@@ -482,6 +527,9 @@ restore_trap_frame:
 .type isr_e1000_test,@function
 isr_e1000_test:
     cld
+    pushfq
+    andq $-262145, (%rsp)       /* Keep the special test IRQ path SMAP-safe too. */
+    popfq
     pushq %rax
     pushq %rbx
     pushq %rcx

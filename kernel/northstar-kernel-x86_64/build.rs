@@ -44,9 +44,15 @@ fn main() {
         env::var("NORTHSTAR_KERNEL_EXCEPTION_TEST").ok().as_deref() == Some("1");
     let kernel_wx_test = env::var("NORTHSTAR_KERNEL_WX_TEST").ok().as_deref() == Some("1");
     let kernel_smep_test = env::var("NORTHSTAR_KERNEL_SMEP_TEST").ok().as_deref() == Some("1");
+    let kernel_smap_test = env::var("NORTHSTAR_KERNEL_SMAP_TEST").ok().as_deref() == Some("1");
     if let Ok(value) = env::var("NORTHSTAR_KERNEL_SMEP_TEST") {
         if !matches!(value.as_str(), "0" | "1") {
             panic!("NORTHSTAR_KERNEL_SMEP_TEST must be 0 or 1");
+        }
+    }
+    if let Ok(value) = env::var("NORTHSTAR_KERNEL_SMAP_TEST") {
+        if !matches!(value.as_str(), "0" | "1") {
+            panic!("NORTHSTAR_KERNEL_SMAP_TEST must be 0 or 1");
         }
     }
     let frame_allocator_test =
@@ -134,6 +140,7 @@ fn main() {
         || kernel_exception_test
         || kernel_wx_test
         || kernel_smep_test
+        || kernel_smap_test
         || frame_allocator_test
         || high_frame_test
         || demand_paging_test
@@ -218,6 +225,7 @@ fn main() {
         kernel_exception_test,
         kernel_wx_test,
         kernel_smep_test,
+        kernel_smap_test,
         frame_allocator_test,
         demand_paging_test,
         brk_test,
@@ -325,6 +333,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_EXCEPTION_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_WX_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_SMEP_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_KERNEL_SMAP_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FRAME_ALLOCATOR_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_HIGH_FRAME_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_DEMAND_PAGING_TEST");
@@ -354,6 +363,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_kernel_exception_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_kernel_wx_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_kernel_smep_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_kernel_smap_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_frame_allocator_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_high_frame_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_demand_paging_test)");
@@ -401,6 +411,9 @@ fn main() {
     }
     if kernel_smep_test {
         println!("cargo:rustc-cfg=northstar_kernel_smep_test");
+    }
+    if kernel_smap_test {
+        println!("cargo:rustc-cfg=northstar_kernel_smap_test");
     }
     if frame_allocator_test {
         println!("cargo:rustc-cfg=northstar_frame_allocator_test");
