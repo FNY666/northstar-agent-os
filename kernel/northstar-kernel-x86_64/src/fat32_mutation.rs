@@ -1829,7 +1829,10 @@ impl Volume {
                 return Err(error);
             }
             let mut linked = false;
-            for index in 0..requested {
+            // Build from the new chain's tail. Each durable prefix is either free
+            // or already EOC-terminated, so a crash cannot leave an allocated
+            // cluster pointing at a still-free successor.
+            for index in (0..requested).rev() {
                 let value = if index + 1 < requested {
                     free.clusters[index + 1]
                 } else {

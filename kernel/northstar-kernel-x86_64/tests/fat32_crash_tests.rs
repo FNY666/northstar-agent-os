@@ -1,0 +1,1094 @@
+#![allow(dead_code)]
+#[path = "../src/fat16.rs"]
+mod fat16;
+
+use fat16::fat32::Volume;
+use fat16::{Error, SectorDevice, SECTOR_SIZE};
+use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+const RESERVED: u32 = 32;
+const FAT_SECTORS: u32 = 513;
+const FAT_COUNT: u32 = 2;
+const DATA_START: u32 = RESERVED + FAT_SECTORS * FAT_COUNT;
+const CLUSTERS: u32 = 65_525;
+const TOTAL_SECTORS: u32 = DATA_START + CLUSTERS;
+const MAX_CLUSTER: u32 = CLUSTERS + 1;
+const ROOT_CLUSTER: u32 = 2;
+const FSINFO_LEAD: u32 = 0x4161_5252;
+const FSINFO_STRUCT: u32 = 0x6141_7272;
+const FSINFO_TRAIL: u32 = 0xaa55_0000;
+const EOC: u32 = 0x0fff_fff8;
+const EOC_MIN: u32 = 0x0fff_fff8;
+const EOC_MAX: u32 = 0x0fff_ffff;
+const BAD_CLUSTER: u32 = 0x0fff_fff7;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DiskError {
+    OutOfRange,
+    ReportedDroppedWrite,
+}
+#[derive(Debug)]
+struct PowerCut;
+fn cut_power() -> ! {
+    std::panic::resume_unwind(Box::new(PowerCut))
+}
+
+#[derive(Clone, Default)]
+struct Disk {
+    sectors: BTreeMap<u32, [u8; SECTOR_SIZE]>,
+}
+impl Disk {
+    fn sector(&self, lba: u32) -> [u8; SECTOR_SIZE] {
+        self.sectors.get(&lba).copied().unwrap_or([0; SECTOR_SIZE])
+    }
+    fn set_sector(&mut self, lba: u32, data: [u8; SECTOR_SIZE]) {
+        self.sectors.insert(lba, data);
+    }
+    fn set_fat(&mut self, copy: u32, cluster: u32, value: u32) {
+        let byte_offset = cluster as usize * 4;
+        let lba = RESERVED + copy * FAT_SECTORS + (byte_offset / SECTOR_SIZE) as u32;
+        let offset = byte_offset % SECTOR_SIZE;
+        let mut sector = self.sector(lba);
+        sector[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        self.set_sector(lba, sector);
+    }
+    fn cluster_lba(cluster: u32) -> u32 {
+        DATA_START + cluster - 2
+    }
+}
+impl SectorDevice for Disk {
+    type Error = DiskError;
+    fn sector_count(&self) -> u32 {
+        TOTAL_SECTORS
+    }
+    fn read_sector(&mut self, lba: u32, sector: &mut [u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
+        if lba >= TOTAL_SECTORS {
+            return Err(DiskError::OutOfRange);
+        }
+        *sector = self.sector(lba);
+        Ok(())
+    }
+    fn write_sector(&mut self, lba: u32, sector: &[u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
+        if lba >= TOTAL_SECTORS {
+            return Err(DiskError::OutOfRange);
+        }
+        self.set_sector(lba, *sector);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Injection {
+    None,
+    CrashAfter(usize),
+    TearAfter { write: usize, prefix_bytes: usize },
+    ReportDrop(usize),
+    SilentDrop(usize),
+}
+struct InjectedDisk {
+    disk: Disk,
+    injection: Injection,
+    writes: usize,
+    fired: bool,
+}
+impl InjectedDisk {
+    fn new(disk: Disk, injection: Injection) -> Self {
+        Self {
+            disk,
+            injection,
+            writes: 0,
+            fired: false,
+        }
+    }
+}
+impl SectorDevice for InjectedDisk {
+    type Error = DiskError;
+    fn sector_count(&self) -> u32 {
+        self.disk.sector_count()
+    }
+    fn read_sector(&mut self, lba: u32, sector: &mut [u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
+        self.disk.read_sector(lba, sector)
+    }
+    fn write_sector(&mut self, lba: u32, sector: &[u8; SECTOR_SIZE]) -> Result<(), Self::Error> {
+        self.writes += 1;
+        if !self.fired && matches!(self.injection, Injection::ReportDrop(n) if n == self.writes) {
+            self.fired = true;
+            return Err(DiskError::ReportedDroppedWrite);
+        }
+        if !self.fired && matches!(self.injection, Injection::SilentDrop(n) if n == self.writes) {
+            self.fired = true;
+            return Ok(());
+        }
+        if !self.fired
+            && matches!(self.injection, Injection::TearAfter { write, .. } if write == self.writes)
+        {
+            let Injection::TearAfter { prefix_bytes, .. } = self.injection else {
+                unreachable!()
+            };
+            let mut torn = self.disk.sector(lba);
+            let prefix = prefix_bytes.min(SECTOR_SIZE);
+            torn[..prefix].copy_from_slice(&sector[..prefix]);
+            self.disk.set_sector(lba, torn);
+            self.fired = true;
+            cut_power();
+        }
+        self.disk.write_sector(lba, sector)?;
+        if !self.fired && matches!(self.injection, Injection::CrashAfter(n) if n == self.writes) {
+            self.fired = true;
+            cut_power();
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Operation {
+    Create,
+    CreateLongName,
+    Write,
+    Copy,
+    Unlink,
+    Rmdir,
+    RemoveTree,
+    Rename,
+}
+impl Operation {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::CreateLongName => "create-lfn",
+            Self::Write => "write",
+            Self::Copy => "cp-syscall-sequence",
+            Self::Unlink => "unlink",
+            Self::Rmdir => "rmdir",
+            Self::RemoveTree => "remove-tree",
+            Self::Rename => "rename",
+        }
+    }
+}
+
+fn put_fsinfo(disk: &mut Disk, lba: u32, free: u32, next: u32) {
+    let mut sector = [0u8; SECTOR_SIZE];
+    sector[0..4].copy_from_slice(&FSINFO_LEAD.to_le_bytes());
+    sector[484..488].copy_from_slice(&FSINFO_STRUCT.to_le_bytes());
+    sector[488..492].copy_from_slice(&free.to_le_bytes());
+    sector[492..496].copy_from_slice(&next.to_le_bytes());
+    sector[508..512].copy_from_slice(&FSINFO_TRAIL.to_le_bytes());
+    disk.set_sector(lba, sector);
+}
+fn format_disk() -> Disk {
+    let mut disk = Disk::default();
+    let mut boot = [0u8; SECTOR_SIZE];
+    boot[0..3].copy_from_slice(&[0xeb, 0x58, 0x90]);
+    boot[3..11].copy_from_slice(b"NORTHSTR");
+    boot[11..13].copy_from_slice(&(SECTOR_SIZE as u16).to_le_bytes());
+    boot[13] = 1;
+    boot[14..16].copy_from_slice(&(RESERVED as u16).to_le_bytes());
+    boot[16] = FAT_COUNT as u8;
+    boot[28..32].copy_from_slice(&0u32.to_le_bytes());
+    boot[32..36].copy_from_slice(&TOTAL_SECTORS.to_le_bytes());
+    boot[36..40].copy_from_slice(&FAT_SECTORS.to_le_bytes());
+    boot[44..48].copy_from_slice(&ROOT_CLUSTER.to_le_bytes());
+    boot[48..50].copy_from_slice(&1u16.to_le_bytes());
+    boot[50..52].copy_from_slice(&6u16.to_le_bytes());
+    boot[510..512].copy_from_slice(&[0x55, 0xaa]);
+    disk.set_sector(0, boot);
+    disk.set_fat(0, 0, 0x0fff_fff8);
+    disk.set_fat(0, 1, 0x0fff_ffff);
+    disk.set_fat(0, ROOT_CLUSTER, EOC_MAX);
+    disk.set_fat(1, 0, 0x0fff_fff8);
+    disk.set_fat(1, 1, 0x0fff_ffff);
+    disk.set_fat(1, ROOT_CLUSTER, EOC_MAX);
+    put_fsinfo(&mut disk, 1, CLUSTERS - 1, 3);
+    put_fsinfo(&mut disk, 7, CLUSTERS - 1, 3);
+    disk
+}
+fn prepare(operation: Operation) -> Disk {
+    let mut disk = format_disk();
+    let volume = Volume::mount(&mut disk).expect("mount formatted FAT32 fixture");
+    match operation {
+        Operation::Create | Operation::CreateLongName => {}
+        Operation::Write => {
+            volume.create_file(&mut disk, "WRITE.BIN").unwrap();
+            let mut old = [0xd7; SECTOR_SIZE];
+            old[0..4].copy_from_slice(b"old!");
+            disk.set_sector(Disk::cluster_lba(3), old);
+        }
+        Operation::Copy => {
+            volume.create_file(&mut disk, "SOURCE.BIN").unwrap();
+            let content = payload(700);
+            assert_eq!(
+                volume.write_file_at(&mut disk, "SOURCE.BIN", 0, &content),
+                Ok(content.len())
+            );
+        }
+        Operation::Unlink => {
+            volume.create_file(&mut disk, "DELETE.BIN").unwrap();
+            let content = payload(700);
+            assert_eq!(
+                volume.write_file_at(&mut disk, "DELETE.BIN", 0, &content),
+                Ok(content.len())
+            );
+        }
+        Operation::Rmdir => {
+            volume.create_directories(&mut disk, "EMPTY").unwrap();
+        }
+        Operation::RemoveTree => {
+            volume.create_directories(&mut disk, "TREE/SUB").unwrap();
+            volume.create_file(&mut disk, "TREE/FILE.BIN").unwrap();
+            let content = payload(700);
+            assert_eq!(
+                volume.write_file_at(&mut disk, "TREE/FILE.BIN", 0, &content),
+                Ok(content.len())
+            );
+            volume.create_file(&mut disk, "TREE/SUB/NOTE.BIN").unwrap();
+            assert_eq!(
+                volume.write_file_at(&mut disk, "TREE/SUB/NOTE.BIN", 0, b"note"),
+                Ok(4)
+            );
+        }
+        Operation::Rename => {
+            volume.create_file(&mut disk, "OLD.BIN").unwrap();
+            assert_eq!(
+                volume.write_file_at(&mut disk, "OLD.BIN", 0, b"rename payload"),
+                Ok(14)
+            );
+        }
+    }
+    disk
+}
+fn payload(length: usize) -> Vec<u8> {
+    (0..length)
+        .map(|index| ((index * 37 + 11) & 0xff) as u8)
+        .collect()
+}
+fn assert_file_data<D: SectorDevice>(
+    volume: &Volume,
+    disk: &mut D,
+    path: &str,
+    expected: &[u8],
+    allowed_sizes: &[usize],
+) where
+    D::Error: core::fmt::Debug + PartialEq,
+{
+    let stat = volume
+        .stat_path(disk, path)
+        .expect("expected file to be visible");
+    let size = stat.size as usize;
+    assert!(
+        allowed_sizes.contains(&size),
+        "{path} has unexpected visible size {size}"
+    );
+    let mut actual = vec![0; size];
+    assert_eq!(volume.read_file(disk, path, &mut actual), Ok(size));
+    assert_eq!(actual, expected[..size], "{path} exposed unexpected data");
+}
+fn perform<D: SectorDevice>(
+    operation: Operation,
+    volume: &Volume,
+    disk: &mut D,
+) -> Result<(), Error<D::Error>> {
+    match operation {
+        Operation::Create => volume.create_file(disk, "NEW.BIN"),
+        Operation::CreateLongName => volume.create_file(disk, "Long New Name.txt"),
+        Operation::Write => volume
+            .write_file_at(disk, "WRITE.BIN", 0, &payload(700))
+            .map(|_| ()),
+        Operation::Copy => {
+            let stat = volume.stat_path(disk, "SOURCE.BIN")?;
+            let mut content = vec![0; stat.size as usize];
+            volume.read_file(disk, "SOURCE.BIN", &mut content)?;
+            volume.create_file(disk, "COPY.BIN")?;
+            volume
+                .write_file_at(disk, "COPY.BIN", 0, &content)
+                .map(|_| ())
+        }
+        Operation::Unlink => volume.unlink_file(disk, "DELETE.BIN"),
+        Operation::Rmdir => volume.remove_directory(disk, "EMPTY"),
+        Operation::RemoveTree => volume.remove_tree(disk, "TREE"),
+        Operation::Rename => volume.rename_path(disk, "OLD.BIN", "NEW.BIN"),
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+enum Violation {
+    FatMirrorMismatch {
+        sector: u32,
+    },
+    InvalidFatValue {
+        copy: usize,
+        cluster: u32,
+        value: u32,
+    },
+    BrokenChain {
+        copy: usize,
+        path: String,
+    },
+    CrossLink {
+        copy: usize,
+        first: String,
+        second: String,
+    },
+    InvalidDirectoryRecord {
+        copy: usize,
+        path: String,
+    },
+    InvalidShortName {
+        copy: usize,
+        path: String,
+    },
+    OrphanOrMalformedLfn {
+        copy: usize,
+        path: String,
+    },
+    InvalidDotEntries {
+        copy: usize,
+        path: String,
+    },
+    InvalidFsInfo {
+        lba: u32,
+    },
+}
+#[derive(Default, Debug)]
+struct Audit {
+    violations: BTreeSet<Violation>,
+    differing_fat_sectors: usize,
+    differing_fsinfo: bool,
+}
+fn read_fat(disk: &Disk, copy: usize) -> Vec<u32> {
+    let entries = (FAT_SECTORS as usize * SECTOR_SIZE) / 4;
+    let mut fat = vec![0; entries];
+    for sector_index in 0..FAT_SECTORS {
+        let lba = RESERVED + copy as u32 * FAT_SECTORS + sector_index;
+        let bytes = disk.sector(lba);
+        let first = sector_index as usize * (SECTOR_SIZE / 4);
+        for index in 0..(SECTOR_SIZE / 4) {
+            let offset = index * 4;
+            fat[first + index] =
+                u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) & 0x0fff_ffff;
+        }
+    }
+    fat
+}
+fn fat_next(fat: &[u32], cluster: u32) -> Option<u32> {
+    fat.get(cluster as usize).copied()
+}
+fn chain(
+    fat: &[u32],
+    start: u32,
+    minimum: usize,
+    copy: usize,
+    path: &str,
+    violations: &mut BTreeSet<Violation>,
+) -> Vec<u32> {
+    if !(2..=MAX_CLUSTER).contains(&start) {
+        violations.insert(Violation::BrokenChain {
+            copy,
+            path: path.to_owned(),
+        });
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut current = start;
+    loop {
+        if !(2..=MAX_CLUSTER).contains(&current) || !seen.insert(current) {
+            violations.insert(Violation::BrokenChain {
+                copy,
+                path: path.to_owned(),
+            });
+            break;
+        }
+        result.push(current);
+        let Some(next) = fat_next(fat, current) else {
+            violations.insert(Violation::BrokenChain {
+                copy,
+                path: path.to_owned(),
+            });
+            break;
+        };
+        if (EOC_MIN..=EOC_MAX).contains(&next) {
+            break;
+        }
+        if !(2..=MAX_CLUSTER).contains(&next) {
+            violations.insert(Violation::BrokenChain {
+                copy,
+                path: path.to_owned(),
+            });
+            break;
+        }
+        current = next;
+        if result.len() > CLUSTERS as usize {
+            violations.insert(Violation::BrokenChain {
+                copy,
+                path: path.to_owned(),
+            });
+            break;
+        }
+    }
+    if result.len() < minimum {
+        violations.insert(Violation::BrokenChain {
+            copy,
+            path: path.to_owned(),
+        });
+    }
+    result
+}
+fn lfn_checksum(alias: &[u8]) -> u8 {
+    alias
+        .iter()
+        .fold(0u8, |sum, byte| sum.rotate_right(1).wrapping_add(*byte))
+}
+fn audit_one_fat(disk: &Disk, fat: &[u32], copy: usize, violations: &mut BTreeSet<Violation>) {
+    for cluster in 2..=MAX_CLUSTER {
+        let value = fat[cluster as usize];
+        if value != 0
+            && value != BAD_CLUSTER
+            && !(2..=MAX_CLUSTER).contains(&value)
+            && !(EOC_MIN..=EOC_MAX).contains(&value)
+        {
+            violations.insert(Violation::InvalidFatValue {
+                copy,
+                cluster,
+                value,
+            });
+        }
+    }
+    let mut state = vec![0u8; fat.len()];
+    for start in 2..=MAX_CLUSTER {
+        if fat[start as usize] == 0
+            || fat[start as usize] == BAD_CLUSTER
+            || state[start as usize] == 2
+        {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut current = start;
+        let mut broken = false;
+        loop {
+            if !(2..=MAX_CLUSTER).contains(&current) || state[current as usize] == 1 {
+                broken = true;
+                break;
+            }
+            if state[current as usize] == 2 {
+                break;
+            }
+            if fat[current as usize] == BAD_CLUSTER {
+                broken = true;
+                break;
+            }
+            state[current as usize] = 1;
+            path.push(current);
+            let next = fat[current as usize];
+            if (EOC_MIN..=EOC_MAX).contains(&next) {
+                break;
+            }
+            if next == 0 || next == BAD_CLUSTER || !(2..=MAX_CLUSTER).contains(&next) {
+                broken = true;
+                break;
+            }
+            current = next;
+        }
+        if broken {
+            violations.insert(Violation::BrokenChain {
+                copy,
+                path: format!("orphan@{start}"),
+            });
+        }
+        for cluster in path {
+            state[cluster as usize] = 2;
+        }
+    }
+    let mut owner = BTreeMap::<u32, String>::new();
+    let mut pending_dirs = vec![(ROOT_CLUSTER, 0u32, String::from("/"), 0usize)];
+    let mut visited_dirs = BTreeSet::new();
+    while let Some((dir_cluster, parent_cluster, path, depth)) = pending_dirs.pop() {
+        if depth > 16 || !visited_dirs.insert(dir_cluster) {
+            violations.insert(Violation::InvalidDirectoryRecord { copy, path });
+            continue;
+        }
+        let dir_chain = chain(fat, dir_cluster, 1, copy, &path, violations);
+        for cluster in &dir_chain {
+            if let Some(first) = owner.insert(*cluster, path.clone()) {
+                if first != path {
+                    violations.insert(Violation::CrossLink {
+                        copy,
+                        first,
+                        second: path.clone(),
+                    });
+                }
+            }
+        }
+        let mut lfn_entries: Vec<[u8; 32]> = Vec::new();
+        let mut saw_end = false;
+        let mut saw_dot = dir_cluster == ROOT_CLUSTER;
+        let mut saw_dotdot = dir_cluster == ROOT_CLUSTER;
+        let mut children = Vec::new();
+        'sectors: for cluster in &dir_chain {
+            let lba = Disk::cluster_lba(*cluster);
+            let sector = disk.sector(lba);
+            for (slot, raw) in sector.chunks_exact(32).enumerate() {
+                let record: &[u8; 32] = raw.try_into().unwrap();
+                if record[0] == 0 {
+                    if !lfn_entries.is_empty() {
+                        violations.insert(Violation::OrphanOrMalformedLfn {
+                            copy,
+                            path: path.clone(),
+                        });
+                        lfn_entries.clear();
+                    }
+                    saw_end = true;
+                    break 'sectors;
+                }
+                if record[0] == 0xe5 {
+                    lfn_entries.clear();
+                    continue;
+                }
+                if record[11] == 0x0f {
+                    lfn_entries.push(*record);
+                    if lfn_entries.len() > 20 {
+                        violations.insert(Violation::OrphanOrMalformedLfn {
+                            copy,
+                            path: path.clone(),
+                        });
+                        lfn_entries.clear();
+                    }
+                    continue;
+                }
+                let alias = &record[..11];
+                if !lfn_entries.is_empty() {
+                    let n = lfn_entries.len();
+                    let checksum = lfn_checksum(alias);
+                    let coherent = lfn_entries.iter().enumerate().all(|(index, lfn)| {
+                        let expected_ord = (n - index) as u8 | if index == 0 { 0x40 } else { 0 };
+                        lfn[0] == expected_ord
+                            && lfn[11] == 0x0f
+                            && lfn[12] == 0
+                            && lfn[13] == checksum
+                            && lfn[26] == 0
+                            && lfn[27] == 0
+                    });
+                    if !coherent {
+                        violations.insert(Violation::OrphanOrMalformedLfn {
+                            copy,
+                            path: path.clone(),
+                        });
+                    }
+                    lfn_entries.clear();
+                }
+                if alias.iter().any(|byte| *byte == 0) {
+                    violations.insert(Violation::InvalidShortName {
+                        copy,
+                        path: path.clone(),
+                    });
+                }
+                if record[11] & 0x08 != 0 {
+                    continue;
+                }
+                let cluster = (u32::from(u16::from_le_bytes([record[20], record[21]])) << 16)
+                    | u32::from(u16::from_le_bytes([record[26], record[27]]));
+                let is_directory = record[11] & 0x10 != 0;
+                let name = String::from_utf8_lossy(alias).trim().to_owned();
+                if alias == b".          " {
+                    saw_dot = is_directory && cluster == dir_cluster;
+                    continue;
+                }
+                if alias == b"..         " {
+                    saw_dotdot = is_directory
+                        && (cluster == parent_cluster
+                            || (parent_cluster == ROOT_CLUSTER && cluster == 0));
+                    continue;
+                }
+                let child_path = if path == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{path}/{name}")
+                };
+                let size = u32::from_le_bytes(record[28..32].try_into().unwrap()) as usize;
+                if is_directory {
+                    if cluster < 2 || cluster > MAX_CLUSTER || size != 0 {
+                        violations.insert(Violation::InvalidDirectoryRecord {
+                            copy,
+                            path: child_path.clone(),
+                        });
+                    } else {
+                        children.push((cluster, dir_cluster, child_path, depth + 1));
+                    }
+                } else if size != 0 {
+                    let required = size.div_ceil(SECTOR_SIZE);
+                    let file_chain = chain(fat, cluster, required, copy, &child_path, violations);
+                    for data_cluster in file_chain {
+                        if let Some(first) = owner.insert(data_cluster, child_path.clone()) {
+                            if first != child_path {
+                                violations.insert(Violation::CrossLink {
+                                    copy,
+                                    first,
+                                    second: child_path.clone(),
+                                });
+                            }
+                        }
+                    }
+                } else if cluster != 0 {
+                    let file_chain = chain(fat, cluster, 1, copy, &child_path, violations);
+                    for data_cluster in file_chain {
+                        if let Some(first) = owner.insert(data_cluster, child_path.clone()) {
+                            if first != child_path {
+                                violations.insert(Violation::CrossLink {
+                                    copy,
+                                    first,
+                                    second: child_path.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                let _ = slot;
+            }
+        }
+        if !lfn_entries.is_empty() && !saw_end {
+            violations.insert(Violation::OrphanOrMalformedLfn {
+                copy,
+                path: path.clone(),
+            });
+        }
+        if dir_cluster != ROOT_CLUSTER && (!saw_dot || !saw_dotdot) {
+            violations.insert(Violation::InvalidDotEntries {
+                copy,
+                path: path.clone(),
+            });
+        }
+        pending_dirs.extend(children);
+    }
+}
+fn audit(disk: &Disk) -> Audit {
+    let mut report = Audit::default();
+    let mut fats = Vec::new();
+    for copy in 0..FAT_COUNT as usize {
+        fats.push(read_fat(disk, copy));
+    }
+    for sector in 0..FAT_SECTORS as usize {
+        let first = &fats[0][sector * (SECTOR_SIZE / 4)..(sector + 1) * (SECTOR_SIZE / 4)];
+        let second = &fats[1][sector * (SECTOR_SIZE / 4)..(sector + 1) * (SECTOR_SIZE / 4)];
+        if first != second {
+            report.differing_fat_sectors += 1;
+            report.violations.insert(Violation::FatMirrorMismatch {
+                sector: sector as u32,
+            });
+        }
+    }
+    for (copy, fat) in fats.iter().enumerate() {
+        audit_one_fat(disk, fat, copy, &mut report.violations);
+    }
+    let primary = disk.sector(1);
+    let backup = disk.sector(7);
+    for (lba, sector) in [(1, primary), (7, backup)] {
+        let lead = u32::from_le_bytes(sector[0..4].try_into().unwrap());
+        let structure = u32::from_le_bytes(sector[484..488].try_into().unwrap());
+        let free = u32::from_le_bytes(sector[488..492].try_into().unwrap());
+        let next = u32::from_le_bytes(sector[492..496].try_into().unwrap());
+        let trail = u32::from_le_bytes(sector[508..512].try_into().unwrap());
+        if lead != FSINFO_LEAD
+            || structure != FSINFO_STRUCT
+            || trail != FSINFO_TRAIL
+            || (free != u32::MAX && free > CLUSTERS)
+            || (next != u32::MAX && !(2..=MAX_CLUSTER).contains(&next))
+        {
+            report.violations.insert(Violation::InvalidFsInfo { lba });
+        }
+    }
+    report.differing_fsinfo = primary[488..496] != backup[488..496];
+    report
+}
+fn remount_and_audit(disk: &Disk) -> (Volume, Disk, Audit) {
+    let mut independently_loaded = disk.clone();
+    let volume = Volume::mount(&mut independently_loaded).expect("crash snapshot must remount");
+    let report = audit(&independently_loaded);
+    (volume, independently_loaded, report)
+}
+fn crash_snapshot(operation: Operation, base: &Disk, after_write: usize) -> (Disk, usize) {
+    let mut device = InjectedDisk::new(base.clone(), Injection::CrashAfter(after_write));
+    let volume = Volume::mount(&mut device).unwrap();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        perform(operation, &volume, &mut device)
+    }));
+    assert!(
+        result.is_err(),
+        "{} write {after_write} did not cut power",
+        operation.label()
+    );
+    (device.disk, device.writes)
+}
+
+#[test]
+fn crash_cut_matrix_remounts_and_audits_every_mutation_write() {
+    let operations = [
+        Operation::Create,
+        Operation::Write,
+        Operation::Copy,
+        Operation::Unlink,
+        Operation::Rmdir,
+        Operation::RemoveTree,
+        Operation::Rename,
+    ];
+    let mut cuts = 0usize;
+    let mut mirror_divergence_cuts = 0usize;
+    let mut rename_both_cuts = 0usize;
+    let mut fsinfo_mismatch_cuts = 0usize;
+    for operation in operations {
+        let base = prepare(operation);
+        let mut successful = InjectedDisk::new(base.clone(), Injection::None);
+        let volume = Volume::mount(&mut successful).unwrap();
+        perform(operation, &volume, &mut successful).unwrap();
+        let write_count = successful.writes;
+        assert!(
+            write_count > 0,
+            "{} should issue sector writes",
+            operation.label()
+        );
+        for cut in 1..=write_count {
+            let (snapshot, observed) = crash_snapshot(operation, &base, cut);
+            assert_eq!(observed, cut);
+            let (volume, mut disk, report) = remount_and_audit(&snapshot);
+            cuts += 1;
+            if report.differing_fat_sectors > 0 {
+                mirror_divergence_cuts += 1;
+                assert!(
+                    report.differing_fat_sectors <= 1,
+                    "{} cut {cut}: more than one FAT sector diverged: {report:?}",
+                    operation.label()
+                );
+            }
+            if report.differing_fsinfo {
+                fsinfo_mismatch_cuts += 1;
+            }
+            if operation == Operation::Rename {
+                let old = volume.stat_path(&mut disk, "OLD.BIN").is_ok();
+                let new = volume.stat_path(&mut disk, "NEW.BIN").is_ok();
+                if old && new {
+                    rename_both_cuts += 1;
+                    assert!(
+                        report
+                            .violations
+                            .iter()
+                            .all(|issue| matches!(issue, Violation::CrossLink { .. })),
+                        "rename cut {cut} had unexpected structural damage: {report:?}"
+                    );
+                    assert_file_data(&volume, &mut disk, "OLD.BIN", b"rename payload", &[14]);
+                    assert_file_data(&volume, &mut disk, "NEW.BIN", b"rename payload", &[14]);
+                    continue;
+                }
+                assert_ne!(
+                    old, new,
+                    "rename cut {cut} exposed neither name: {report:?}"
+                );
+            }
+            if report.differing_fat_sectors > 0 {
+                assert_eq!(
+                    report.violations.len(),
+                    report.differing_fat_sectors,
+                    "{} cut {cut} has violations beyond the mirrored-FAT window: {report:?}",
+                    operation.label()
+                );
+                assert!(
+                    report
+                        .violations
+                        .iter()
+                        .all(|issue| matches!(issue, Violation::FatMirrorMismatch { .. })),
+                    "{} cut {cut} has non-mirror structural damage: {report:?}",
+                    operation.label()
+                );
+            } else {
+                assert!(
+                    report.violations.is_empty(),
+                    "{} cut {cut} violated a structural invariant: {report:?}",
+                    operation.label()
+                );
+            }
+            match operation {
+                Operation::Create => match volume.stat_path(&mut disk, "NEW.BIN") {
+                    Ok(stat) => {
+                        assert_eq!(stat.size, 0, "create exposed a non-empty file at cut {cut}")
+                    }
+                    Err(Error::FileNotFound) => {}
+                    other => {
+                        panic!("create cut {cut} returned unexpected lookup result: {other:?}")
+                    }
+                },
+                Operation::Write => {
+                    assert_file_data(&volume, &mut disk, "WRITE.BIN", &payload(700), &[0, 700]);
+                }
+                Operation::Copy => {
+                    let expected = payload(700);
+                    assert_file_data(&volume, &mut disk, "SOURCE.BIN", &expected, &[700]);
+                    assert_file_data(&volume, &mut disk, "COPY.BIN", &expected, &[0, 700]);
+                }
+                Operation::Unlink => match volume.stat_path(&mut disk, "DELETE.BIN") {
+                    Ok(_) => {
+                        assert_file_data(&volume, &mut disk, "DELETE.BIN", &payload(700), &[700])
+                    }
+                    Err(Error::FileNotFound) => {}
+                    other => {
+                        panic!("unlink cut {cut} returned unexpected lookup result: {other:?}")
+                    }
+                },
+                Operation::Rmdir => match volume.stat_path(&mut disk, "EMPTY") {
+                    Ok(_) => {}
+                    Err(Error::FileNotFound) => {}
+                    other => panic!("rmdir cut {cut} returned unexpected lookup result: {other:?}"),
+                },
+                Operation::RemoveTree => match volume.stat_path(&mut disk, "TREE") {
+                    Ok(_) => {
+                        assert_file_data(
+                            &volume,
+                            &mut disk,
+                            "TREE/FILE.BIN",
+                            &payload(700),
+                            &[700],
+                        );
+                        assert_file_data(&volume, &mut disk, "TREE/SUB/NOTE.BIN", b"note", &[4]);
+                    }
+                    Err(Error::FileNotFound) => {}
+                    other => {
+                        panic!("remove-tree cut {cut} returned unexpected lookup result: {other:?}")
+                    }
+                },
+                Operation::Rename => {
+                    let path = if volume.stat_path(&mut disk, "OLD.BIN").is_ok() {
+                        "OLD.BIN"
+                    } else {
+                        "NEW.BIN"
+                    };
+                    assert_file_data(&volume, &mut disk, path, b"rename payload", &[14]);
+                }
+                Operation::CreateLongName => unreachable!(),
+            }
+        }
+    }
+    assert!(
+        mirror_divergence_cuts > 0,
+        "fault cuts must exercise and expose the non-atomic mirrored-FAT window"
+    );
+    assert!(
+        rename_both_cuts > 0,
+        "the current rename sequence has a documented destination-before-source window"
+    );
+    println!("NORTHSTAR_FAT32_CRASH_MATRIX operations=7 sector_cutpoints={cuts} fat_mirror_divergence_cutpoints={mirror_divergence_cuts} fsinfo_primary_backup_mismatch_cutpoints={fsinfo_mismatch_cuts} rename_both_names_cutpoints={rename_both_cuts} cp_syscall_sequence=covered structural_invariants=checked");
+}
+
+#[test]
+fn long_name_creation_crash_is_detected_as_an_orphan_vfat_sequence() {
+    let operation = Operation::CreateLongName;
+    let base = prepare(operation);
+    let mut full = base.clone();
+    let setup_volume = Volume::mount(&mut full).unwrap();
+    for index in 0..14 {
+        let name = format!("F{index:02}.BIN");
+        setup_volume.create_file(&mut full, &name).unwrap();
+    }
+    full.set_fat(0, ROOT_CLUSTER, 3);
+    full.set_fat(1, ROOT_CLUSTER, 3);
+    full.set_fat(0, 3, EOC_MAX);
+    full.set_fat(1, 3, EOC_MAX);
+    put_fsinfo(&mut full, 1, CLUSTERS - 2, 4);
+    put_fsinfo(&mut full, 7, CLUSTERS - 2, 4);
+    let mut successful = InjectedDisk::new(full.clone(), Injection::None);
+    let volume = Volume::mount(&mut successful).unwrap();
+    perform(operation, &volume, &mut successful).unwrap();
+    let mut orphan_cuts = 0usize;
+    for cut in 1..=successful.writes {
+        let (snapshot, writes) = crash_snapshot(operation, &full, cut);
+        assert_eq!(writes, cut);
+        let (_, _, report) = remount_and_audit(&snapshot);
+        assert!(
+            report.differing_fat_sectors <= 1,
+            "long-name create cut {cut} diverged more than one FAT sector: {report:?}"
+        );
+        assert!(
+            report.violations.iter().all(|issue| matches!(
+                issue,
+                Violation::FatMirrorMismatch { .. } | Violation::OrphanOrMalformedLfn { .. }
+            )),
+            "long-name create cut {cut} had unrelated structural damage: {report:?}"
+        );
+        assert_eq!(
+            report
+                .violations
+                .iter()
+                .filter(|issue| matches!(issue, Violation::FatMirrorMismatch { .. }))
+                .count(),
+            report.differing_fat_sectors,
+            "long-name create cut {cut} had unreported mirror state: {report:?}"
+        );
+        if report
+            .violations
+            .iter()
+            .any(|issue| matches!(issue, Violation::OrphanOrMalformedLfn { .. }))
+        {
+            orphan_cuts += 1;
+            assert!(
+                report
+                    .violations
+                    .iter()
+                    .all(|issue| matches!(issue, Violation::OrphanOrMalformedLfn { .. })),
+                "the LFN crash window must not hide unrelated structural damage: {report:?}"
+            );
+        }
+    }
+    assert!(
+        orphan_cuts > 0,
+        "cross-cluster LFN publication should expose an orphan-record cutpoint"
+    );
+    println!("NORTHSTAR_FAT32_CRASH_KNOWN_LIMITATION operation=create-lfn cross-cluster_orphan_vfat_cutpoints={orphan_cuts}");
+}
+
+#[test]
+fn torn_sector_is_preserved_across_remount_and_strict_audit_detects_it() {
+    let base = prepare(Operation::Create);
+    let mut device = InjectedDisk::new(
+        base,
+        Injection::TearAfter {
+            write: 1,
+            prefix_bytes: 6,
+        },
+    );
+    let volume = Volume::mount(&mut device).unwrap();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        perform(Operation::Create, &volume, &mut device)
+    }));
+    assert!(result.is_err());
+    let (_, _, report) = remount_and_audit(&device.disk);
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|issue| matches!(issue, Violation::InvalidShortName { .. })),
+        "torn short-name bytes must be diagnosed: {report:?}"
+    );
+    println!("NORTHSTAR_FAT32_CRASH_TEAR prefix_bytes=6 detected=invalid-short-name");
+}
+
+#[test]
+fn reported_dropped_write_returns_error_and_rolls_back_create() {
+    let base = prepare(Operation::Create);
+    let mut device = InjectedDisk::new(base, Injection::ReportDrop(1));
+    let volume = Volume::mount(&mut device).unwrap();
+    assert!(perform(Operation::Create, &volume, &mut device).is_err());
+    let (_, mut remounted, report) = remount_and_audit(&device.disk);
+    assert!(
+        report.violations.is_empty(),
+        "reported dropped write must leave a coherent volume: {report:?}"
+    );
+    assert_eq!(
+        volume.stat_path(&mut remounted, "NEW.BIN"),
+        Err(Error::FileNotFound)
+    );
+}
+
+#[test]
+fn silently_dropped_write_is_not_detected_by_the_current_mutation_api() {
+    let base = prepare(Operation::Create);
+    let mut device = InjectedDisk::new(base, Injection::SilentDrop(1));
+    let volume = Volume::mount(&mut device).unwrap();
+    assert_eq!(perform(Operation::Create, &volume, &mut device), Ok(()));
+    let (_, mut remounted, report) = remount_and_audit(&device.disk);
+    assert!(
+        report.violations.is_empty(),
+        "silent drop should preserve structural invariants: {report:?}"
+    );
+    assert_eq!(
+        volume.stat_path(&mut remounted, "NEW.BIN"),
+        Err(Error::FileNotFound)
+    );
+    println!("NORTHSTAR_FAT32_CRASH_KNOWN_LIMITATION operation=create silent_drop=success_returned_but_entry_absent");
+}
+
+#[test]
+fn reported_drop_matrix_rolls_back_every_mutation_sector_write() {
+    let operations = [
+        Operation::Create,
+        Operation::Write,
+        Operation::Copy,
+        Operation::Unlink,
+        Operation::Rmdir,
+        Operation::RemoveTree,
+        Operation::Rename,
+    ];
+    let mut failures = 0usize;
+    for operation in operations {
+        let base = prepare(operation);
+        let mut successful = InjectedDisk::new(base.clone(), Injection::None);
+        let volume = Volume::mount(&mut successful).unwrap();
+        perform(operation, &volume, &mut successful).unwrap();
+        let write_count = successful.writes;
+        for write in 1..=write_count {
+            let mut device = InjectedDisk::new(base.clone(), Injection::ReportDrop(write));
+            let volume = Volume::mount(&mut device).unwrap();
+            assert!(
+                perform(operation, &volume, &mut device).is_err(),
+                "{} reported drop at write {write} must surface an error",
+                operation.label()
+            );
+            let (_, mut disk, report) = remount_and_audit(&device.disk);
+            assert!(
+                report.violations.is_empty(),
+                "{} reported drop at write {write}: {report:?}",
+                operation.label()
+            );
+            assert_eq!(
+                report.differing_fat_sectors,
+                0,
+                "{} reported drop at write {write} left FAT copies different",
+                operation.label()
+            );
+            assert!(
+                !report.differing_fsinfo,
+                "{} reported drop at write {write} left primary/backup FSInfo different",
+                operation.label()
+            );
+            if operation == Operation::Rename {
+                assert!(volume.stat_path(&mut disk, "OLD.BIN").is_ok());
+                assert_eq!(
+                    volume.stat_path(&mut disk, "NEW.BIN"),
+                    Err(Error::FileNotFound)
+                );
+            }
+            failures += 1;
+        }
+    }
+    println!(
+        "NORTHSTAR_FAT32_REPORTED_DROP_MATRIX checked_writes={failures} result=error_and_rollback"
+    );
+}
+
+#[test]
+fn strict_auditor_rejects_a_mismatched_fat_mirror_and_invalid_fsinfo() {
+    let mut disk = format_disk();
+    disk.set_fat(1, 3, EOC);
+    let mut fsinfo = disk.sector(7);
+    fsinfo[488..492].copy_from_slice(&(CLUSTERS + 1).to_le_bytes());
+    disk.set_sector(7, fsinfo);
+    let report = audit(&disk);
+    assert_eq!(report.differing_fat_sectors, 1);
+    assert!(report
+        .violations
+        .contains(&Violation::FatMirrorMismatch { sector: 0 }));
+    assert!(report
+        .violations
+        .contains(&Violation::InvalidFsInfo { lba: 7 }));
+}
+
+#[test]
+fn fat32_reserved_high_bits_do_not_create_a_false_mirror_violation() {
+    let mut disk = format_disk();
+    let lba = RESERVED + FAT_SECTORS;
+    let mut sector = disk.sector(lba);
+    sector[8..12].copy_from_slice(&0xafff_ffffu32.to_le_bytes());
+    disk.set_sector(lba, sector);
+    let report = audit(&disk);
+    assert_eq!(report.differing_fat_sectors, 0);
+    assert!(!report
+        .violations
+        .iter()
+        .any(|issue| matches!(issue, Violation::FatMirrorMismatch { .. })));
+}

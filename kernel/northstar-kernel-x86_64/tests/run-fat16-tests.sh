@@ -8,3 +8,4 @@ trap 'rm -f "$BIN"' EXIT HUP INT TERM
 cd "$ROOT"
 rustc --edition=2021 --test tests/fat16_tests.rs -o "$BIN"
 "$BIN"
+sh "$ROOT/tests/run-fat32-crash-tests.sh"
