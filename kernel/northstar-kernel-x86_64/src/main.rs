@@ -6,7 +6,9 @@ use core::mem::{size_of, MaybeUninit};
 use core::panic::PanicInfo;
 #[cfg(northstar_bios_large_kernel_test)]
 use core::ptr::read_volatile;
-use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, write_bytes};
+use core::ptr::{
+    addr_of, addr_of_mut, copy_nonoverlapping, read_volatile, write_bytes, write_volatile,
+};
 use core::slice::from_raw_parts;
 #[cfg(all(not(northstar_timer_preemption_test), not(northstar_user_fault_test)))]
 use northstar_kernel_core::AuditRecord;
@@ -18,6 +20,8 @@ use northstar_kernel_core::{
 use northstar_kernel_core::{Operation, Outcome};
 mod trap_frame;
 use trap_frame::{normalized_error_slot_valid, TrapFrame};
+#[cfg(not(northstar_e1000_test))]
+mod acpi;
 #[allow(dead_code)]
 mod keyboard;
 #[cfg(northstar_serial_shell)]
@@ -132,6 +136,7 @@ const TSS_SELECTOR: u16 = 0x30;
 const IDT_TIMER_VECTOR: u64 = 32;
 const IDT_PIC_IRQ_VECTOR_START: u64 = 34;
 const IDT_PIC_IRQ_VECTOR_END: u64 = 47;
+const IDT_APIC_SPURIOUS_VECTOR: u64 = 255;
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 const IDT_KEYBOARD_VECTOR: u64 = 33;
 const IDT_SYSCALL_VECTOR: u64 = 128;
@@ -140,6 +145,30 @@ const IDT_GENERAL_PROTECTION_VECTOR: u64 = 13;
 const IDT_PAGE_FAULT_VECTOR: u64 = 14;
 const PIT_INPUT_HZ: u32 = 1_193_182;
 const PIT_TARGET_HZ: u32 = 100;
+#[cfg(not(northstar_e1000_test))]
+const LAPIC_BASE_MSR: u32 = 0x1b;
+#[cfg(not(northstar_e1000_test))]
+const LAPIC_TIMER_VECTOR: u32 = IDT_TIMER_VECTOR as u32;
+#[cfg(not(northstar_e1000_test))]
+const LAPIC_SPURIOUS_VECTOR: u32 = 0xff;
+#[cfg(not(northstar_e1000_test))]
+const LAPIC_EOI_OFFSET: usize = 0x0b0;
+#[cfg(not(northstar_e1000_test))]
+const LAPIC_SVR_OFFSET: usize = 0x0f0;
+#[cfg(not(northstar_e1000_test))]
+const LAPIC_LVT_TIMER_OFFSET: usize = 0x320;
+#[cfg(not(northstar_e1000_test))]
+const LAPIC_INITIAL_COUNT_OFFSET: usize = 0x380;
+#[cfg(not(northstar_e1000_test))]
+const LAPIC_CURRENT_COUNT_OFFSET: usize = 0x390;
+#[cfg(not(northstar_e1000_test))]
+const LAPIC_DIVIDE_CONFIG_OFFSET: usize = 0x3e0;
+#[cfg(not(northstar_e1000_test))]
+const PIT2_CALIBRATION_EDGES: usize = 32;
+#[cfg(not(northstar_e1000_test))]
+const MAX_PIT_EDGE_POLLS: usize = 5_000_000;
+#[cfg(not(northstar_e1000_test))]
+const LAPIC_TIMER_DIVIDE_BY_16: u32 = 0x3;
 
 const SYS_REPORT: u64 = 1;
 const SYS_YIELD: u64 = 2;
@@ -576,6 +605,9 @@ static mut OBSERVED_TIMER_TICKS: u32 = 0;
 static mut OBSERVED_TIMER_PREEMPTIONS: u32 = 0;
 static mut OBSERVED_TIMER_A_DONE: bool = false;
 static mut OBSERVED_TIMER_B_DONE: bool = false;
+#[cfg(not(northstar_e1000_test))]
+static mut LAPIC_MMIO_BASE: u64 = 0;
+static mut LAPIC_TIMER_ACTIVE: bool = false;
 static mut OBSERVED_FPU_A_OK: bool = false;
 static mut OBSERVED_FPU_B_OK: bool = false;
 static mut OBSERVED_IPC_SEND: bool = false;
@@ -710,6 +742,7 @@ static PROCESS_CHILD_ELF: &[u8] = include_bytes!(env!("NORTHSTAR_PROCESS_CHILD_E
 unsafe extern "C" {
     static isr_stub_table: [u64; 256];
     fn isr_e1000_test();
+    fn isr_spurious();
     static mut gdt_tss_low: u64;
     static mut gdt_tss_high: u64;
     static __kernel_start: u8;
@@ -735,7 +768,6 @@ fn port_out(port: u16, value: u8) {
     }
 }
 
-#[cfg(northstar_fat16_boot)]
 fn port_in(port: u16) -> u8 {
     let value: u8;
     unsafe {
@@ -813,6 +845,143 @@ fn initialize_ps2_keyboard() -> bool {
     ps2_wait_output() == Some(0xfa)
 }
 
+#[derive(Clone, Copy)]
+#[cfg(not(northstar_e1000_test))]
+struct LapicTimerCalibration {
+    base: u64,
+    processors: u8,
+    io_apics: u8,
+    initial_count: u32,
+}
+
+#[cfg(not(northstar_e1000_test))]
+fn read_msr(index: u32) -> u64 {
+    let low: u32;
+    let high: u32;
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") index,
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    ((high as u64) << 32) | low as u64
+}
+
+#[cfg(not(northstar_e1000_test))]
+fn write_msr(index: u32, value: u64) {
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") index,
+            in("eax") value as u32,
+            in("edx") (value >> 32) as u32,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+#[cfg(not(northstar_e1000_test))]
+fn lapic_read(offset: usize) -> u32 {
+    let base = unsafe { addr_of!(LAPIC_MMIO_BASE).read() } as *const u32;
+    unsafe { read_volatile(base.add(offset / size_of::<u32>())) }
+}
+
+#[cfg(not(northstar_e1000_test))]
+fn lapic_write(offset: usize, value: u32) {
+    let base = unsafe { addr_of!(LAPIC_MMIO_BASE).read() } as *mut u32;
+    unsafe { write_volatile(base.add(offset / size_of::<u32>()), value) };
+}
+
+#[cfg(not(northstar_e1000_test))]
+fn calibrate_lapic_timer_with_pit2() -> Option<u32> {
+    let original_port_61 = port_in(0x61);
+    port_out(0x61, original_port_61 & !0x03);
+    port_out(0x43, 0xb6); // Channel 2, low/high byte, mode 3, binary.
+    let pit_divisor = (PIT_INPUT_HZ / PIT_TARGET_HZ) as u16;
+    port_out(0x42, pit_divisor as u8);
+    port_out(0x42, (pit_divisor >> 8) as u8);
+    port_out(0x61, (original_port_61 & !0x02) | 0x01); // Gate on; speaker off.
+
+    lapic_write(LAPIC_DIVIDE_CONFIG_OFFSET, LAPIC_TIMER_DIVIDE_BY_16);
+    lapic_write(LAPIC_LVT_TIMER_OFFSET, (1 << 16) | LAPIC_TIMER_VECTOR);
+    lapic_write(LAPIC_INITIAL_COUNT_OFFSET, u32::MAX);
+    let mut previous_output = port_in(0x61) & 0x20;
+    let mut edges = 0usize;
+    while edges < PIT2_CALIBRATION_EDGES {
+        let mut edge_seen = false;
+        for _ in 0..MAX_PIT_EDGE_POLLS {
+            let output = port_in(0x61) & 0x20;
+            if output != previous_output {
+                previous_output = output;
+                edges += 1;
+                edge_seen = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !edge_seen {
+            port_out(0x61, original_port_61);
+            return None;
+        }
+    }
+    let elapsed_counts = u32::MAX.wrapping_sub(lapic_read(LAPIC_CURRENT_COUNT_OFFSET));
+    port_out(0x61, original_port_61);
+    let periods = (PIT2_CALIBRATION_EDGES / 2) as u32;
+    let initial_count = elapsed_counts / periods;
+    (initial_count != 0).then_some(initial_count)
+}
+
+#[cfg(not(northstar_e1000_test))]
+fn initialize_local_apic_timer() -> Result<LapicTimerCalibration, &'static str> {
+    let cpuid = core::arch::x86_64::__cpuid(1);
+    if cpuid.edx & (1 << 9) == 0 {
+        return Err("cpu_apic_feature_missing");
+    }
+    let madt = unsafe { acpi::discover_madt() }.map_err(acpi::Error::as_str)?;
+    if !map_pci_mmio(madt.local_apic_address, 4096) {
+        return Err("lapic_mmio_mapping_failed");
+    }
+
+    let apic_address_mask = 0x0000_000f_ffff_f000u64;
+    let mut apic_base = read_msr(LAPIC_BASE_MSR);
+    if apic_base & (1 << 10) != 0 {
+        return Err("x2apic_mode_active");
+    }
+    apic_base = (apic_base & !apic_address_mask) | madt.local_apic_address | (1 << 11);
+    write_msr(LAPIC_BASE_MSR, apic_base);
+    let verified_base = read_msr(LAPIC_BASE_MSR);
+    if verified_base & (1 << 11) == 0
+        || verified_base & (1 << 10) != 0
+        || verified_base & apic_address_mask != madt.local_apic_address
+    {
+        return Err("lapic_base_msr_rejected");
+    }
+    unsafe { addr_of_mut!(LAPIC_MMIO_BASE).write(madt.local_apic_address) };
+
+    lapic_write(0x080, 0); // Accept all external vectors at the local APIC.
+    lapic_write(LAPIC_SVR_OFFSET, (1 << 8) | LAPIC_SPURIOUS_VECTOR);
+    lapic_write(LAPIC_LVT_TIMER_OFFSET, (1 << 16) | LAPIC_TIMER_VECTOR);
+    let Some(initial_count) = calibrate_lapic_timer_with_pit2() else {
+        return Err("pit2_calibration_timeout");
+    };
+    lapic_write(LAPIC_EOI_OFFSET, 0);
+    lapic_write(
+        LAPIC_LVT_TIMER_OFFSET,
+        (1 << 17) | LAPIC_TIMER_VECTOR, // Unmasked periodic mode at the calibrated rate.
+    );
+    lapic_write(LAPIC_INITIAL_COUNT_OFFSET, initial_count);
+    unsafe { addr_of_mut!(LAPIC_TIMER_ACTIVE).write(true) };
+    Ok(LapicTimerCalibration {
+        base: madt.local_apic_address,
+        processors: madt.enabled_processors,
+        io_apics: madt.io_apics,
+        initial_count,
+    })
+}
+
 fn initialize_pic_pit(
     timer_enabled: bool,
     keyboard_enabled: bool,
@@ -831,16 +1000,52 @@ fn initialize_pic_pit(
     port_out(0x21, 0x01);
     port_out(0xa1, 0x01);
 
-    // Program PIT channel 0 in square-wave mode at a bounded 100 Hz rate.
+    // PIT channel 0 remains the explicit legacy fallback. Channel 2 is used
+    // independently to calibrate a local APIC timer when ACPI MADT is present.
     let divisor = (PIT_INPUT_HZ / PIT_TARGET_HZ) as u16;
     port_out(0x43, 0x36);
     port_out(0x40, divisor as u8);
     port_out(0x40, (divisor >> 8) as u8);
 
+    #[cfg(not(northstar_e1000_test))]
+    let lapic_timer = if timer_enabled {
+        match initialize_local_apic_timer() {
+            Ok(calibration) => {
+                serial_write(b"NORTHSTAR_APIC_TIMER_READY base=");
+                serial_write_hex(calibration.base);
+                serial_write(b" processors=");
+                serial_write_u32(calibration.processors as u32);
+                serial_write(b" io_apics=");
+                serial_write_u32(calibration.io_apics as u32);
+                serial_write(b" pit2_count=");
+                serial_write_u32(calibration.initial_count);
+                serial_write(b" divider=16\r\n");
+                true
+            }
+            Err(reason) => {
+                serial_write(b"NORTHSTAR_APIC_TIMER_UNAVAILABLE reason=");
+                serial_write(reason.as_bytes());
+                serial_write(b" fallback=pic_irq0\r\n");
+                false
+            }
+        }
+    } else {
+        unsafe { addr_of_mut!(LAPIC_TIMER_ACTIVE).write(false) };
+        false
+    };
+    #[cfg(northstar_e1000_test)]
+    let lapic_timer = {
+        // The dedicated e1000 IRQ harness masks all timer sources and does not
+        // include timekeeping coverage; omit APIC setup to preserve its BIOS
+        // staging-window headroom.
+        unsafe { addr_of_mut!(LAPIC_TIMER_ACTIVE).write(false) };
+        false
+    };
+
     // Keep test IRQ policy intact while enabling only explicitly requested devices.
     let mut master_mask = 0xffu8;
     let mut slave_mask = 0xffu8;
-    if timer_enabled {
+    if timer_enabled && !lapic_timer {
         master_mask &= !0x01;
     }
     #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
@@ -869,7 +1074,13 @@ fn initialize_pic_pit(
         serial_write(b"NORTHSTAR_ATA_IRQ_ROUTE_READY irq=14 vector=46 pic=8259\r\n");
     }
     if timer_enabled {
-        serial_write(b"NORTHSTAR_TIMER_READY hz=100 vector=32\r\n");
+        if lapic_timer {
+            serial_write(
+                b"NORTHSTAR_TIMER_READY hz=100 vector=32 source=local_apic calibration=pit2\r\n",
+            );
+        } else {
+            serial_write(b"NORTHSTAR_TIMER_READY hz=100 vector=32 source=pic_irq0\r\n");
+        }
     } else {
         serial_write(b"NORTHSTAR_TIMER_MASKED reason=deterministic_ipc_block\r\n");
     }
@@ -5841,7 +6052,11 @@ fn install_idt() {
         let idt_ptr = addr_of_mut!(IDT).cast::<IdtEntry>();
         let stubs = addr_of!(isr_stub_table).cast::<u64>();
         for vector in 0..256usize {
-            let handler = stubs.add(vector).read() as u64;
+            let handler = if vector as u64 == IDT_APIC_SPURIOUS_VECTOR {
+                isr_spurious as *const () as usize as u64
+            } else {
+                stubs.add(vector).read() as u64
+            };
             let attributes = if vector as u64 == IDT_SYSCALL_VECTOR {
                 0xee
             } else {
@@ -6831,8 +7046,15 @@ fn handle_pic_irq_interrupt(frame_ptr: *mut TrapFrame, vector: u64) -> *mut Trap
 }
 
 fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
-    // Acknowledge IRQ0 before any context switch so the master PIC can deliver
-    // later ticks while this user task is running.
+    // Vector 32 is shared by the APIC timer and legacy PIC IRQ0 fallback. EOI
+    // the controller that actually owns the active timer route before switching.
+    #[cfg(not(northstar_e1000_test))]
+    if unsafe { addr_of!(LAPIC_TIMER_ACTIVE).read() } {
+        lapic_write(LAPIC_EOI_OFFSET, 0);
+    } else {
+        port_out(0x20, 0x20);
+    }
+    #[cfg(northstar_e1000_test)]
     port_out(0x20, 0x20);
     let ticks = unsafe {
         let value = addr_of!(OBSERVED_TIMER_TICKS).read().saturating_add(1);
@@ -6848,7 +7070,7 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     if unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() } {
         if !unsafe { addr_of!(OBSERVED_IDLE_TICK).read() } {
             unsafe { addr_of_mut!(OBSERVED_IDLE_TICK).write(true) };
-            serial_write(b"NORTHSTAR_IDLE_PIT_TICK tick=");
+            serial_write(b"NORTHSTAR_IDLE_TIMER_TICK tick=");
             serial_write_u32(ticks);
             serial_write(b" woken=");
             serial_write_u32(woken as u32);
@@ -6870,7 +7092,7 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
             let runtime = runtime_task(index);
             if woken != 0 {
                 unsafe { addr_of_mut!(OBSERVED_IDLE_WAKE).write(true) };
-                serial_write(b"NORTHSTAR_IDLE_WAKE_EVENT source=PIT task=");
+                serial_write(b"NORTHSTAR_IDLE_WAKE_EVENT source=timer task=");
                 serial_write_u32(runtime.task_id.get());
                 serial_write(b" tick=");
                 serial_write_u32(ticks);
@@ -6884,8 +7106,13 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         }
         return frame_ptr;
     }
+    // Kernel-mode timer IRQs can arrive while an interruptible device wait is
+    // in progress. They update deadlines but must never preempt a kernel frame.
+    if unsafe { (*frame_ptr).cs } & 3 == 0 {
+        return frame_ptr;
+    }
 
-    // In DHCP-enabled OS_ROOT builds PIT is needed for idle wakeups, not to
+    // In DHCP-enabled OS_ROOT builds the timer is needed for idle wakeups, not to
     // change the existing cooperative scheduling policy for running tasks.
     if !cfg!(northstar_timer_preemption_test) {
         return frame_ptr;
@@ -8674,6 +8901,11 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         serial_write(b"\r\n");
         exit_qemu(0x11);
     }
+    // APIC spurious interrupts are not in-service and must not receive EOI.
+    // The interrupted context may be either CPL0 or CPL3.
+    if vector == IDT_APIC_SPURIOUS_VECTOR {
+        return frame_ptr;
+    }
     if (IDT_PIC_IRQ_VECTOR_START..=IDT_PIC_IRQ_VECTOR_END).contains(&vector) {
         return handle_pic_irq_interrupt(frame_ptr, vector);
     }
@@ -8682,8 +8914,7 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         handle_keyboard_interrupt();
         return frame_ptr;
     }
-    if cs & 3 == 0 && vector == IDT_TIMER_VECTOR && unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() }
-    {
+    if cs & 3 == 0 && vector == IDT_TIMER_VECTOR {
         return handle_timer_interrupt(frame_ptr);
     }
     if cs & 3 != 3 {
@@ -9503,7 +9734,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && unsafe { addr_of!(OBSERVED_PRIVATE_WRITE).read() };
     if all_observed {
         serial_write(
-            b"NORTHSTAR_IDLE_SCHEDULER_EVIDENCE all_user_tasks_blocked=1 idle=sti_hlt pit_wakeups=",
+            b"NORTHSTAR_IDLE_SCHEDULER_EVIDENCE all_user_tasks_blocked=1 idle=sti_hlt timer_wakeups=",
         );
         serial_write_u32(kernel.timer_wakeups().min(u32::MAX as u64) as u32);
         serial_write(b" resumed_cpl3=1 ipc_blocking=1 ipc_wakeup=1\r\n");
@@ -10231,7 +10462,7 @@ extern "C" fn kernel_main() -> ! {
         exit_qemu(0x11);
     }
     install_tss_and_idt();
-    // Keep DHCP lifecycle work moving while every CPL3 task is blocked. PIT IRQs
+    // Keep DHCP lifecycle work moving while every CPL3 task is blocked. Timer IRQs
     // only wake/schedule; the idle loop performs network I/O with IRQs disabled.
     initialize_pic_pit(
         cfg!(northstar_timer_preemption_test)

@@ -333,6 +333,13 @@ isr_unexpected:
     pushq $255
     jmp isr_common
 
+.globl isr_spurious
+.type isr_spurious,@function
+isr_spurious:
+    pushq $0
+    pushq $255
+    jmp isr_common
+
 isr_common:
     cld
     pushq %rax
@@ -493,6 +500,7 @@ isr_stub_table:
     .quad isr_unexpected
     .endr
     .quad isr_syscall
-    .rept 127
+    .rept 126
     .quad isr_unexpected
     .endr
+    .quad isr_spurious

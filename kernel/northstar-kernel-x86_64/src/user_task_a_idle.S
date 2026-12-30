@@ -1,6 +1,6 @@
 /*
  * Idle-task QEMU workload. Task B starts first and blocks in IPC receive;
- * task A then sleeps until a PIT deadline, forcing the scheduler through its
+ * task A then sleeps until a hardware timer deadline, forcing the scheduler through its
  * real CPL0 sti/hlt idle context before A resumes in CPL3.
  */
 .section .text.entry,"ax",@progbits
@@ -12,7 +12,7 @@ user_entry:
     movq $1, %rdi
     int $0x80
 
-    /* Block for five hardware PIT ticks; a sibling remains IPC-blocked. */
+    /* Block for five hardware timer ticks; a sibling remains IPC-blocked. */
     movq $7, %rax
     movq $5, %rdi
     int $0x80

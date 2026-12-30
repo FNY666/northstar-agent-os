@@ -206,7 +206,7 @@ def main() -> None:
         server_cursor = shell.wait_shell(server[0], server[2])
         shell.type_text(server[1], f"tcp-serve {SERVER_PORT} 1\n")
         server_cursor, server_output = shell.wait_for(
-            server[0], server[2], b"NORTHSTAR_NET_TCP_LISTEN", server_cursor, 20,
+            server[0], server[2], b"max_stream=512", server_cursor, 20,
         )
         contains(server_output, b"max_stream=512", "real 512-byte server receive capacity")
 

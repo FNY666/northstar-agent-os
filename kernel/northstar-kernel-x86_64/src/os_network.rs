@@ -480,11 +480,11 @@ pub fn initialize(result: &Result<Option<DeviceInfo>, e1000::Error>) {
     }
 }
 
-/// Use the same 100 Hz PIT interrupt count that drives kernel scheduling. TSC
+/// Use the same 100 Hz timer interrupt count that drives kernel scheduling. TSC
 /// calibration is unreliable under QEMU TCG, where emulated cycles can advance
 /// much faster than wall-clock time and expire leases before renewal completes.
 pub fn initialize_monotonic_clock() -> bool {
-    crate::serial_write(b"NORTHSTAR_NET_DHCP_CLOCK_READY source=pit_irq hz=100\r\n");
+    crate::serial_write(b"NORTHSTAR_NET_DHCP_CLOCK_READY source=timer_irq hz=100\r\n");
     true
 }
 
