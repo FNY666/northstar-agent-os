@@ -814,8 +814,6 @@ class DispatchTests(RuntimeTestCase):
         self.assertEqual(report.tool_calls[0].execution_status, "not_started")
 
     def test_mcp_dry_run_alias_is_refused_before_pretooluse_or_permission(self):
-        from hooks import HookRegistry
-
         effects = []
         hook_calls = []
         gate_calls = []
@@ -868,8 +866,6 @@ class DispatchTests(RuntimeTestCase):
         self.assertIn("dry_run", provider.sent_tool_results()[0]["content"])
 
     def test_hook_rewrite_is_schema_checked_before_permission_or_side_effects(self):
-        from hooks import HookRegistry, HookResult
-
         effects = []
         gate_calls = []
         hooks = HookRegistry()
