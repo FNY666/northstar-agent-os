@@ -3840,6 +3840,7 @@ fn handle_fat32_stat(index: usize, path_address: u64, output_address: u64) -> i6
     let mut device = AtaFatDisk { sector_count };
     let volume = match fat16::fat32::Volume::mount(&mut device) {
         Ok(volume) => volume,
+        Err(fat16::Error::NotFat32) => return ABI_FILE_NOT_FOUND,
         Err(error) => return fat16_error_code(error),
     };
     let metadata = match volume.stat_path(&mut device, path) {

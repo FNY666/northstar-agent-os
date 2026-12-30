@@ -481,10 +481,10 @@ try:
         raise RuntimeError(f"df did not restore free capacity after unlink: {initial_df!r} -> {restored_df!r}")
 
     type_text("cp\n")
-    cursor, _ = wait_for(b"usage: cp SRC DST | cp -r SRC DST (8.3 file or ASCII LFN/8.3 tree paths; new destination only)", cursor)
+    cursor, _ = wait_for(b"usage: cp SRC DST | cp -r SRC DST (new destination only; cp -r supports FAT16 trees only)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("cp -r\n")
-    cursor, _ = wait_for(b"usage: cp SRC DST | cp -r SRC DST (8.3 file or ASCII LFN/8.3 tree paths; new destination only)", cursor)
+    cursor, _ = wait_for(b"usage: cp SRC DST | cp -r SRC DST (new destination only; cp -r supports FAT16 trees only)", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
 
     type_text("append\n")
@@ -1428,7 +1428,7 @@ try:
     if b"NORTHSTAR_KERNEL_FAIL" in empty_output or b"NORTHSTAR_KERNEL_PANIC" in empty_output:
         raise RuntimeError("kernel failure appeared during the disk-full shell test")
     type_text("cp CHILD.ELF PARTIAL1.TXT\n")
-    cursor, _ = wait_for(b"error: copy failed because the disk is full; partial destination removed", cursor)
+    cursor, _ = wait_for(b"error: file copy failed because the disk is full", cursor)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("cat PARTIAL1.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)

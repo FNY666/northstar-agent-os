@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the OS_ROOT FAT32 rename command in real BIOS/QEMU boots."""
+"""Exercise OS_ROOT FAT32 shell operations in real BIOS/QEMU boots."""
 
 from __future__ import annotations
 
@@ -37,6 +37,8 @@ LONG_SOURCE_DATA = b"long-source-data\n"
 TAKEN_DATA = b"source-not-overwritten\n"
 RELATIVE_DATA = b"cwd-relative-data\n"
 NESTED_DATA = b"nested-directory-data\n"
+FRAGMENTED_DATA = bytes((index * 37 + 11) & 0xFF for index in range(8193))
+OVERSIZED_DATA = bytes((index * 29 + 7) & 0xFF for index in range(61441))
 
 
 def short_entry(alias: bytes, attributes: int, cluster: int, size: int = 0) -> bytes:
@@ -151,6 +153,14 @@ def build_hybrid_disk(fat16_root: Path, destination: Path) -> None:
     clusters = (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16, 19, 20, 22)
     for cluster in clusters:
         set_fat(cluster, EOC)
+    fragmented_clusters = [21, 23, *range(25, 55, 2)]
+    for index, cluster in enumerate(fragmented_clusters):
+        next_cluster = fragmented_clusters[index + 1] if index + 1 < len(fragmented_clusters) else EOC
+        set_fat(cluster, next_cluster)
+    oversized_clusters = list(range(100, 221))
+    for index, cluster in enumerate(oversized_clusters):
+        next_cluster = oversized_clusters[index + 1] if index + 1 < len(oversized_clusters) else EOC
+        set_fat(cluster, next_cluster)
 
     boot = fat32_boot_sector()
     # FAT32 mounts this sector as a superfloppy. FAT16's existing boot path
@@ -191,6 +201,8 @@ def build_hybrid_disk(fat16_root: Path, destination: Path) -> None:
         ("文档 空 😀.TXT", b"DOCSPA~1TXT", 0x20, 4, len(UNICODE_DATA)),
         (None, b"LONG-SRCTXT", 0x20, 20, len(LONG_SOURCE_DATA)),
         (None, b"TAKEN   TXT", 0x20, 19, len(TAKEN_DATA)),
+        (None, b"FRAGGED BIN", 0x20, fragmented_clusters[0], len(FRAGMENTED_DATA)),
+        (None, b"OVERSIZEBIN", 0x20, oversized_clusters[0], len(OVERSIZED_DATA)),
     ]))
     write_cluster(6, directory_bytes([
         (None, b".          ", 0x10, 6, 0),
@@ -230,6 +242,12 @@ def build_hybrid_disk(fat16_root: Path, destination: Path) -> None:
     }
     for cluster, data in contents.items():
         write_cluster(cluster, data)
+    for index, cluster in enumerate(fragmented_clusters):
+        start = index * SECTOR
+        write_cluster(cluster, FRAGMENTED_DATA[start:start + SECTOR])
+    for index, cluster in enumerate(oversized_clusters):
+        start = index * SECTOR
+        write_cluster(cluster, OVERSIZED_DATA[start:start + SECTOR])
 
     fat16_image = bytearray(fat16_root.read_bytes())
     struct.pack_into("<I", fat16_image, 28, FAT16_START)
@@ -382,7 +400,12 @@ def fat32_geometry(image: bytes) -> tuple[int, int, int, int, int]:
 def fat32_fat(image: bytes, reserved: int, sectors_per_fat: int) -> bytes:
     start = reserved * SECTOR
     length = sectors_per_fat * SECTOR
-    return image[start:start + length]
+    first = image[start:start + length]
+    second_start = start + length
+    second = image[second_start:second_start + length]
+    if first != second:
+        raise SystemExit("FAT32 allocation copies are not mirrored")
+    return first
 
 
 def fat_entry(image: bytes, cluster: int) -> int:
@@ -514,12 +537,12 @@ def expect_file(image: bytes, path: str, cluster: int, expected: bytes) -> None:
         raise SystemExit(f"{path}: expected cluster/data {cluster}/{expected!r}, got {actual_cluster}/{data!r}")
 
 
-def verify_first_boot(disk: Path, fat_before: bytes) -> None:
+def verify_first_boot(disk: Path, fat_after_copy: bytes) -> None:
     image = disk.read_bytes()
     bps, reserved, fats, sectors_per_fat, _ = fat32_geometry(image)
     if bps != SECTOR or fats != 2:
         raise SystemExit("FAT32 boot geometry changed")
-    if fat32_fat(image, reserved, sectors_per_fat) != fat_before:
+    if fat32_fat(image, reserved, sectors_per_fat) != fat_after_copy:
         raise SystemExit("a rename changed FAT32 allocation chains")
 
     expect_file(image, "SAME2.TXT", 3, SAME_DATA)
@@ -529,6 +552,13 @@ def verify_first_boot(disk: Path, fat_before: bytes) -> None:
     expect_file(image, "SRC/TAKEN.TXT", 19, TAKEN_DATA)
     expect_file(image, "SHARED/相对 文件 😀.TXT", 22, RELATIVE_DATA)
     expect_file(image, "DEST/移動 目录 😀/CHILD/KEEP.TXT", 12, NESTED_DATA)
+
+    source_cluster, source_data = read_file(image, "SRC/FRAGGED.BIN")
+    copy_cluster, copied_data = read_file(image, "DEST/FRAGCOPY.BIN")
+    if source_data != FRAGMENTED_DATA or copied_data != FRAGMENTED_DATA:
+        raise SystemExit("FAT32 cp did not preserve the full fragmented file contents")
+    if set(cluster_chain(image, source_cluster)) & set(cluster_chain(image, copy_cluster)):
+        raise SystemExit("FAT32 cp reused source clusters instead of creating an independent copy")
 
     existing_alias = resolve(image, "DEST/LONGNA~1.TXT")
     if int(existing_alias["cluster"]) != 15:
@@ -552,6 +582,25 @@ def run_first_boot(qemu: str, floppy: Path, disk: Path, work_dir: Path) -> bytes
         help_output = shell.command("help", b"Commands: help", "root-shell help")
         if b"rename SRC DST" not in help_output:
             raise SystemExit(f"root-shell help omitted the rename command: {help_output!r}")
+        if b"FAT32 cp streams in 512-byte chunks" not in help_output:
+            raise SystemExit(f"root-shell help omitted FAT32 cp details: {help_output!r}")
+        shell.command("cp", b"usage: cp SRC DST", "cp usage")
+        shell.command("cp SRC/FRAGGED.BIN DEST/FRAGCOPY.BIN", b"file copied",
+                      "fragmented multi-chunk FAT32 file copy")
+        shell.command("cp SRC/FRAGGED.BIN DEST/EXISTS.TXT", b"destination already exists",
+                      "FAT32 cp no-overwrite rejection")
+        shell.command("cp SRC/PARENT DEST/PARENT-COPY", b"cp requires a regular file",
+                      "FAT32 cp directory rejection")
+        shell.command("cp SRC/MISSING.TXT DEST/MISSING.TXT", b"file not found",
+                      "missing FAT32 cp source")
+        shell.command("cp SRC/OVERSIZE.BIN DEST/TOOLARGE.BIN",
+                      b"file exceeds the 61440-byte copy limit", "oversized FAT32 cp source")
+        if any(str(entry["alias"]).casefold() == "toolarge.bin"
+               for entry in directory_records(disk.read_bytes(), 6)):
+            raise SystemExit("FAT32 cp created a destination for an oversized source")
+        copied_fat = fat32_fat(disk.read_bytes(), reserved, sectors_per_fat)
+        if copied_fat == initial_fat:
+            raise SystemExit("FAT32 cp did not allocate a separate destination chain")
         shell.command("rename", b"usage: rename SRC DST", "rename usage")
         shell.command("mkdir SHARED", b"directory created", "prepare FAT16 cwd")
         shell.command("cd SHARED", None, "enter shared cwd")
@@ -575,8 +624,8 @@ def run_first_boot(qemu: str, floppy: Path, disk: Path, work_dir: Path) -> bytes
         shell.command("rename SAME2.TXT ..", b"root and dot entries cannot be moved", "root destination rejection")
         shell.command('rename "SRC/LONG-SRC.TXT" "DEST/Unused.txt" extra',
                       b"usage: rename SRC DST", "extra-argument parser rejection")
-    verify_first_boot(disk, initial_fat)
-    return initial_fat
+    verify_first_boot(disk, copied_fat)
+    return copied_fat
 
 
 def run_cold_boot(qemu: str, floppy: Path, disk: Path, work_dir: Path,
@@ -591,6 +640,9 @@ def run_cold_boot(qemu: str, floppy: Path, disk: Path, work_dir: Path,
         raise SystemExit("cold-boot rename changed FAT32 allocation chains")
     expect_file(image, "DEST/冷启动 😀.TXT", 4, UNICODE_DATA)
     expect_file(image, "DEST/Long Name.txt", 20, LONG_SOURCE_DATA)
+    copied_cluster, copied_data = read_file(image, "DEST/FRAGCOPY.BIN")
+    if copied_cluster == 0 or copied_data != FRAGMENTED_DATA:
+        raise SystemExit("FAT32 copied file did not persist across cold boot")
     expect_file(image, "DEST/EXISTS.TXT", 16, EXISTS_DATA)
     expect_file(image, "SRC/TAKEN.TXT", 19, TAKEN_DATA)
     expect_file(image, "DEST/移動 目录 😀/CHILD/KEEP.TXT", 12, NESTED_DATA)
@@ -610,7 +662,7 @@ def main() -> None:
     build_hybrid_disk(args.fat16_root, disk)
     initial_fat = run_first_boot(args.qemu, args.floppy, disk, args.work_dir)
     run_cold_boot(args.qemu, args.floppy, disk, args.work_dir, initial_fat)
-    print("BIOS/QEMU FAT32 root-shell syscall-68 checks passed: UTF-8 LFN/8.3, quoted paths, cwd-relative rename, same/cross-directory file and directory moves, alias/no-overwrite/root/dot/descendant rejection, cluster/data preservation, '..' update, and cold-boot persistence")
+    print("BIOS/QEMU FAT32 root-shell checks passed: FAT32 multi-chunk fragmented file copy, oversized-source rejection without creating a destination, no-overwrite and directory rejection, UTF-8 LFN/8.3 rename, cwd-relative rename, same/cross-directory file and directory moves, alias/root/dot/descendant rejection, mirrored FATs, cluster/data preservation, '..' update, and cold-boot persistence")
 
 
 if __name__ == "__main__":

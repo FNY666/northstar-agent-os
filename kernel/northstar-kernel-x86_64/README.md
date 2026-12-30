@@ -61,6 +61,8 @@ rustup target add x86_64-unknown-none
 
 OS_ROOT shell 的 `run NAME.ELF [ARGS]` 把文件名之后整段文本作为单个、不拆词的参数字节串传给新建 CPL3 子进程入口：`RDI` 指向子进程用户栈中的副本，`RSI` 是字节长度。参数最多 128 字节；超长输入在启动前拒绝。该接口不提供 shell 引号解析或 Unix `argv` 数组。
 
+`cp SRC DST` 保持 FAT16 源文件优先；只有 FAT16 `open` 返回 `ENOENT` 时才尝试 FAT32 路径查询。FAT32 目录源与超过 61,440 字节的文件会被拒绝；有效文件使用 FAT32 `create` 建立不覆盖的独立目标，再以 512-byte `pread`/`pwrite` 分块复制，读写失败后尝试以 `unlink` 清理部分目标。`cp -r` 仍只处理 FAT16 树。`tests/run-fat32-root-shell-qemu.sh` 在真实 BIOS/QEMU 中验证跨多个非连续 cluster 的 8,193-byte FAT32 文件逐字节复制、61,441-byte 源文件在拒绝时不创建目标、已有目标拒绝、目录/缺失源错误、源目标簇链独立、FAT 镜像一致，以及冷启动后的数据持久性。
+
 `tests/run-ata-pio-qemu.sh` 把 BIOS 启动 floppy 与独立 16 MiB primary-master IDE raw 镜像连接到同一 QEMU。内核以 IRQ14/vector 46 等待 IDENTIFY 与 READ 数据请求，并在 WRITE 数据传输后、FLUSH CACHE 后等待命令完成 IRQ；WRITE 的初始 DRQ readiness 保留有界状态检查。实测 LBA 42 的 256-word PIO 写入、flush 与读回后，再启动全新的 QEMU 进程只读同一镜像验证冷启动持久性。串口断言逐阶段核对 IRQ 进入、等待/成功/错误/timeout 计数；其他阶段检查无盘时零 IRQ、invalid-command 的 ATA ERR/错误寄存器 IRQ、以及容量边界和 LBA28 上界在发出硬件命令前被拒绝。`tests/run-ata-pio-tests.sh` 覆盖状态解析、IRQ completion/error 分类、LBA28 范围及有界 polling/IRQ timeout。
 
 `src/fat16.rs` 实现有界 FAT16 superfloppy 与单个 MBR 主分区读写：只接受 512-byte sectors 和合法 FAT16 簇数；只读 `open` 支持 UTF-8 VFAT 长名与 8.3 短名路径，最多 4 个组件、每个目录最多扫描 4,096 项，单文件上限 61,440 字节。文件可在固定根目录或既有子目录中独占创建并顺序追加；目录创建限于在已存在父目录下创建单个 VFAT 长名或 8.3 子目录，不递归创建父路径；嵌套目录满时自动追加簇，固定根目录不扩展；顺序文件写入仅追加；有界定位写入可覆盖已有数据或从 EOF 连续扩展，不生成空洞；校验 BPB/容量/元数据区、文件长度、FAT 簇链、路径与每个 LBA。`tests/run-fat16-tests.sh` 使用稀疏内存块设备覆盖坏 BPB、非法/重复名称、子目录链、路径穿越/深度限制、簇链环/坏簇、跨簇读写、满盘及数据/FAT/目录/设备写错误。`tests/run-fat16-qemu.sh` 创建独立 16 MiB FAT16 主盘镜像，检查文件字节 CRC 与镜像中的 ELF 一致、ELF loader 接受该文件且任务实际进入 CPL3，并验证坏卷、路径穿越、缺失文件、声明容量越界和无设备时 fail-closed。

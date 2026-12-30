@@ -152,6 +152,89 @@ cp_recursive_failed:
     call tty_write
     jmp shell_prompt
 cp_source_open_failed:
+    movq %rax, %r15
+    cmpq $-2, %rax
+    jne cp_fat16_source_error
+    movq $59, %rax
+    movq %r13, %rdi
+    leaq cp_fat32_metadata(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jns cp_fat32_source_found
+    movq %rax, %r15
+    jmp cp_fat16_source_error
+cp_fat32_source_found:
+    testb $0x10, cp_fat32_metadata+11(%rip)
+    jnz cp_fat32_is_directory
+    movl cp_fat32_metadata+12(%rip), %r14d
+    cmpq $61440, %r14
+    ja cp_too_large
+    movq $62, %rax
+    movq %rbx, %rdi
+    int $0x80
+    testq %rax, %rax
+    js cp_fat32_create_failed
+    xorq %r15, %r15
+cp_fat32_read_loop:
+    testq %r14, %r14
+    jz cp_fat32_success
+    movq %r14, %r12
+    cmpq $512, %r12
+    jbe cp_fat32_read_chunk_ready
+    movq $512, %r12
+cp_fat32_read_chunk_ready:
+    movq $60, %rax
+    movq %r13, %rdi
+    movq %r15, %rsi
+    leaq cp_buffer(%rip), %rdx
+    movq %r12, %rcx
+    int $0x80
+    cmpq %r12, %rax
+    jne cp_fat32_copy_failed
+    movq $63, %rax
+    movq %rbx, %rdi
+    movq %r15, %rsi
+    leaq cp_buffer(%rip), %rdx
+    movq %r12, %rcx
+    int $0x80
+    cmpq %r12, %rax
+    jne cp_fat32_copy_failed
+    addq %r12, %r15
+    subq %r12, %r14
+    jmp cp_fat32_read_loop
+cp_fat32_success:
+    leaq cp_success_text(%rip), %rdi
+    movq $cp_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cp_fat32_copy_failed:
+    movq %rax, %r12
+    movq $64, %rax
+    movq %rbx, %rdi
+    int $0x80
+    testq %rax, %rax
+    js cp_cleanup_failed
+    movq %r12, %rax
+    cmpq $-28, %rax
+    je cp_disk_full
+    cmpq $-27, %rax
+    je cp_too_large
+    jmp cp_io_failed
+cp_fat32_create_failed:
+    cmpq $-17, %rax
+    je cp_destination_exists
+    cmpq $-28, %rax
+    je cp_disk_full
+    cmpq $-27, %rax
+    je cp_too_large
+    jmp cp_io_failed
+cp_fat32_is_directory:
+    leaq cp_fat32_directory_text(%rip), %rdi
+    movq $cp_fat32_directory_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+cp_fat16_source_error:
+    movq %r15, %rax
     jmp fileop_failed
 cp_target_open_failed:
     movq %rax, %r15
@@ -2465,8 +2548,9 @@ help_text_rest_3:
     .ascii "chmod +w/-w toggles the FAT16 read-only flag on a closed regular file without changing its data or other metadata.\r\n"
 .set help_text_rest_3_len, .-help_text_rest_3
 help_text_rest_4:
-    .ascii "cp copies FAT16 files up to 61440 bytes; cp -r copies up to 256 tree entries and uses four ASCII LFN/8.3 path components. Destinations must be new; a full nested destination parent may grow to the 4096-entry scan limit.\r\n"
+    .ascii "cp copies new FAT16 or FAT32 regular-file destinations up to 61440 bytes; cp -r copies FAT16 trees up to 256 entries. FAT32 cp streams in 512-byte chunks and tries to remove a partial destination after a failed copy.\r\n"
     .ascii "mkdir PATH creates one directory; mkdir -p PATH creates or reuses ASCII LFN/8.3 directories (up to four components).\r\n"
+    .ascii "a full nested destination parent may grow to the 4096-entry scan limit.\r\n"
 .set help_text_rest_4_len, .-help_text_rest_4
 help_text_rest_5:
     .ascii "rm -r, rmdir and mv accept ASCII LFN/8.3 directory paths up to four components; rm removes files, rm -r removes up to 256-entry trees, rmdir removes empty directories, and mv moves closed files or directories without overwriting.\r\n"
@@ -2565,7 +2649,7 @@ cp_tree_success_text:
     .ascii "directory tree copied\r\n"
 .set cp_tree_success_text_len, .-cp_tree_success_text
 cp_usage_text:
-    .ascii "usage: cp SRC DST | cp -r SRC DST (8.3 file or ASCII LFN/8.3 tree paths; new destination only)\r\n"
+    .ascii "usage: cp SRC DST | cp -r SRC DST (new destination only; cp -r supports FAT16 trees only)\r\n"
 .set cp_usage_text_len, .-cp_usage_text
 cp_tree_error_text:
     .ascii "error: recursive copy failed; partial destination may remain after a media-write failure\r\n"
@@ -2574,20 +2658,23 @@ cp_exists_text:
     .ascii "error: destination already exists; it was not changed\r\n"
 .set cp_exists_text_len, .-cp_exists_text
 cp_disk_full_text:
-    .ascii "error: copy failed because the disk is full; partial destination removed\r\n"
+    .ascii "error: file copy failed because the disk is full\r\n"
 .set cp_disk_full_text_len, .-cp_disk_full_text
 cp_tree_disk_full_text:
     .ascii "error: recursive copy failed because the disk is full; no destination was created\r\n"
 .set cp_tree_disk_full_text_len, .-cp_tree_disk_full_text
 cp_too_large_text:
-    .ascii "error: file exceeds the FAT16 copy limit; partial destination removed\r\n"
+    .ascii "error: file exceeds the 61440-byte copy limit\r\n"
 .set cp_too_large_text_len, .-cp_too_large_text
 cp_io_error_text:
-    .ascii "error: FAT16 copy failed; partial destination removed\r\n"
+    .ascii "error: file copy failed\r\n"
 .set cp_io_error_text_len, .-cp_io_error_text
 cp_cleanup_error_text:
-    .ascii "error: FAT16 copy failed and its partial destination could not be removed\r\n"
+    .ascii "error: file copy failed and its partial destination could not be removed\r\n"
 .set cp_cleanup_error_text_len, .-cp_cleanup_error_text
+cp_fat32_directory_text:
+    .ascii "error: cp requires a regular file; FAT32 directory copy is not supported yet\r\n"
+.set cp_fat32_directory_text_len, .-cp_fat32_directory_text
 write_success_text:
     .ascii "file created and text written\r\n"
 .set write_success_text_len, .-write_success_text
@@ -2942,6 +3029,8 @@ cat_buffer:
     .skip 512
 cp_buffer:
     .skip 512
+cp_fat32_metadata:
+    .skip 16
 udp_receive_buffer:
     .skip 512
 status_buffer:
