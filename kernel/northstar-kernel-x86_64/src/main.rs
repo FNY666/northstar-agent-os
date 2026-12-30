@@ -3770,6 +3770,33 @@ unsafe fn make_initial_frame(index: usize, user_rip: u64) -> *mut TrapFrame {
     }
 }
 
+#[cfg(northstar_fat16_user_abi_test)]
+#[inline(never)]
+fn verify_fat16_file(path: &str, expected_size: usize) -> Option<u16> {
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    let mut device = AtaFatDisk { sector_count };
+    let _guard = FatFsGuard::acquire();
+    let Ok(volume) = fat16::Volume::mount(&mut device) else {
+        return None;
+    };
+    let Ok(file) = volume.open_file(&mut device, path) else {
+        return None;
+    };
+    (file.len() == expected_size).then_some(file.start_cluster())
+}
+
+#[cfg(northstar_fat16_user_abi_test)]
+#[inline(never)]
+fn verify_fat16_cross_cluster_reuse() -> bool {
+    let Some(new_cluster) = verify_fat16_file("NEW.TXT", 17) else {
+        return false;
+    };
+    let Some(reuse_cluster) = verify_fat16_file("REUSE.TXT", 512) else {
+        return false;
+    };
+    new_cluster.checked_add(1) == Some(reuse_cluster)
+}
+
 fn emit_marker(task_index: usize, marker: u64) -> i64 {
     match (task_index, marker) {
         (0, 1) => {
@@ -3883,6 +3910,12 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
+        (0, 66) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_LIST).write(true) };
+            serial_write(b"NORTHSTAR_FS_LIST_OK task=2 entries=4 init=1 probe=1 new=1 reuse=1 bad_address=1 oversized=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
         (0, 61) => {
             unsafe { addr_of_mut!(OBSERVED_FS_OPEN_WRITABLE).write(true) };
             serial_write(b"NORTHSTAR_FS_OPEN_WRITABLE_OK task=2 fd=1 writable=1 persisted=1 bad_address=1 invalid_path=1\r\n");
@@ -3912,7 +3945,17 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
                 addr_of_mut!(OBSERVED_FS_COLD_BOOT_READBACK).write(true);
                 addr_of_mut!(OBSERVED_FS_TRUNCATE).write(true);
             }
-            serial_write(b"NORTHSTAR_FS_TRUNCATE_COLD_OK task=2 file=NEW.TXT size=17 exact=1 released_tail_clusters_persisted=0\r\n");
+            serial_write(b"NORTHSTAR_FS_TRUNCATE_COLD_OK task=2 file=NEW.TXT size=17 exact=1 released_tail_clusters_persisted=1 reuse_persisted=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 74) => {
+            if !verify_fat16_cross_cluster_reuse() {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL fat16_cross_cluster_chain_reuse\r\n");
+                return -1;
+            }
+            unsafe { addr_of_mut!(OBSERVED_FS_TRUNCATE).write(true) };
+            serial_write(b"NORTHSTAR_FS_TRUNCATE_CROSS_CLUSTER_OK task=2 old_size=557 new_size=17 released_tail_clusters=1 fat_eoc=1 reused_cluster=1 persisted=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]

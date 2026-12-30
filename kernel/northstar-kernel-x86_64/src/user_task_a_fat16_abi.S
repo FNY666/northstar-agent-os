@@ -24,6 +24,8 @@ user_entry:
     cmpq $2, %rax
     je user_a_list_count_ok
     cmpq $3, %rax
+    je user_a_list_count_ok
+    cmpq $4, %rax
     jne user_a_unexpected_return
 user_a_list_count_ok:
     leaq user_list(%rip), %rdi
@@ -53,11 +55,17 @@ user_a_list_count_ok:
     movq $1, %rax
     cmpq $2, %r12
     je user_a_list_initial_marker
+    cmpq $4, %r12
+    je user_a_list_cold_marker
     movq $60, %rdi
     int $0x80
     jmp user_a_list_marker_done
 user_a_list_initial_marker:
     movq $59, %rdi
+    int $0x80
+    jmp user_a_list_marker_done
+user_a_list_cold_marker:
+    movq $66, %rdi
     int $0x80
 user_a_list_marker_done:
 
@@ -392,6 +400,13 @@ user_a_list_marker_done:
     int $0x80
     cmpq $1, %rax
     jne user_a_unexpected_return
+    movq $18, %rax
+    movq $1, %rdi
+    leaq cluster_fill(%rip), %rsi
+    movq $cluster_fill_len, %rdx
+    int $0x80
+    cmpq $cluster_fill_len, %rax
+    jne user_a_unexpected_return
     movq $1, %rax
     movq $62, %rdi
     int $0x80
@@ -429,6 +444,29 @@ user_a_list_marker_done:
     jne user_a_unexpected_return
     movq $12, %rax
     movq $1, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $19, %rax
+    leaq reuse_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $33, %rax
+    movq $1, %rdi
+    leaq cluster_fill(%rip), %rsi
+    movq $cluster_fill_len, %rdx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $cluster_fill_len, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq $1, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $74, %rdi
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
@@ -480,6 +518,25 @@ user_a_cold_boot_readback:
     movq $truncate_text_len, %rcx
     cld
     repe cmpsb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq $1, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq reuse_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $11, %rax
+    movq $1, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $1, %rdx
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    cmpb $0x52, user_buffer(%rip)
     jne user_a_unexpected_return
     movq $12, %rax
     movq $1, %rdi
@@ -592,6 +649,8 @@ missing_path:
     .asciz "MISSING.TXT"
 write_path:
     .asciz "NEW.TXT"
+reuse_path:
+    .asciz "REUSE.TXT"
 probe_text:
     .ascii "Northstar FAT16 read-only ABI probe v1.\n"
 write_text:
@@ -602,6 +661,11 @@ append_text:
 truncate_text:
     .ascii "Northstar ATA wri"
 .set truncate_text_len, .-truncate_text
+cluster_fill:
+    .rept 512
+    .byte 0x52
+    .endr
+.set cluster_fill_len, .-cluster_fill
 
 .section .data.probe,"aw",@progbits
 .align 8

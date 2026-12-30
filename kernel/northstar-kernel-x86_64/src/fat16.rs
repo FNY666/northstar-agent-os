@@ -425,6 +425,10 @@ pub struct File {
 }
 
 impl File {
+    pub const fn start_cluster(self) -> u16 {
+        self.start_cluster
+    }
+
     pub const fn len(self) -> usize {
         self.size as usize
     }
