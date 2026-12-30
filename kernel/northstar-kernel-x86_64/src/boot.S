@@ -122,8 +122,8 @@ protected_mode_entry:
     cld
     rep stosl
 
-    /* Do not touch the bootstrap stack until E820 proves its entire range
-       is enabled usable RAM. Handoff: magic/status/count/stride at 0x700. */
+    /* Verify continuous enabled-RAM coverage before any high-stack write.
+       Merge adjacent E820 ranges in repeated passes, independent of order. */
     cmpl $0x30323845, 0x0700
     jne .Lboot_stack_e820_reject
     cmpl $0, 0x0704
@@ -135,52 +135,64 @@ protected_mode_entry:
     jz .Lboot_stack_e820_reject
     cmpl $32, %ecx
     ja .Lboot_stack_e820_reject
+
+    movl $0x00100000, %ebp         /* contiguous covered end so far */
+    xorl %edi, %edi                /* bounded interval-merge passes */
+.Lboot_stack_e820_pass:
+    xorl %ebx, %ebx                /* did this pass extend coverage? */
+    movl 0x0708, %ecx
     movl $0x1000, %esi
-    xorl %ebp, %ebp               /* found one full enabled RAM interval */
-.Lboot_stack_e820_next:
-    movl 4(%esi), %eax            /* base high */
+.Lboot_stack_e820_scan:
+    movl 4(%esi), %eax             /* base high: above 4 GiB cannot overlap */
     testl %eax, %eax
     jnz .Lboot_stack_e820_advance
-    movl 0(%esi), %eax            /* base low */
+    movl 0(%esi), %eax             /* base low */
     cmpl $0x00140000, %eax
     jae .Lboot_stack_e820_advance
-    movl 12(%esi), %edx           /* length high */
+    movl 12(%esi), %edx            /* length high */
     testl %edx, %edx
     jnz .Lboot_stack_e820_overlap
-    movl 8(%esi), %edx            /* length low */
+    movl 8(%esi), %edx             /* length low */
     addl %eax, %edx
     jc .Lboot_stack_e820_overlap
     cmpl $0x00100000, %edx
     jbe .Lboot_stack_e820_advance
 .Lboot_stack_e820_overlap:
-    cmpl $1, 16(%esi)             /* E820 type: usable RAM */
+    /* Every overlapping record must itself be enabled usable RAM. */
+    cmpl $1, 16(%esi)
     jne .Lboot_stack_e820_reject
-    testl $1, 20(%esi)            /* extended attributes: enabled */
+    testl $1, 20(%esi)
     jz .Lboot_stack_e820_reject
-    cmpl $0x00100000, %eax
+    /* Extend through adjacent/overlapping usable ranges in any table order. */
+    cmpl %ebp, %eax
     ja .Lboot_stack_e820_advance
     movl 12(%esi), %edx
     testl %edx, %edx
-    jnz .Lboot_stack_e820_covered
+    jnz .Lboot_stack_e820_cover_to_end
     movl 8(%esi), %edx
     addl %eax, %edx
-    jc .Lboot_stack_e820_covered
+    jc .Lboot_stack_e820_cover_to_end
+    cmpl %ebp, %edx
+    jbe .Lboot_stack_e820_advance
     cmpl $0x00140000, %edx
-    jb .Lboot_stack_e820_advance
-.Lboot_stack_e820_covered:
-    movl $1, %ebp
+    jae .Lboot_stack_e820_cover_to_end
+    movl %edx, %ebp
+    movl $1, %ebx
+    jmp .Lboot_stack_e820_advance
+.Lboot_stack_e820_cover_to_end:
+    movl $0x00140000, %ebp
+    movl $1, %ebx
 .Lboot_stack_e820_advance:
     addl $24, %esi
-    loop .Lboot_stack_e820_next
-    testl %ebp, %ebp
+    loop .Lboot_stack_e820_scan
+    cmpl $0x00140000, %ebp
+    jae .Lboot_stack_e820_ok
+    testl %ebx, %ebx
     jz .Lboot_stack_e820_reject
-
-    /* E820 validated [0x100000,0x140000); paint its 4-KiB low canary. */
-    movl $0x00100000, %edi
-    movl $1024, %ecx
-    movl $0x51ac7ead, %eax
-    rep stosl
-    jmp .Lboot_stack_e820_ok
+    incl %edi
+    cmpl $32, %edi
+    ja .Lboot_stack_e820_reject
+    jmp .Lboot_stack_e820_pass
 .Lboot_stack_e820_reject:
     movw $0x00e9, %dx
     movl $.Lboot_stack_e820_reject_text, %esi
@@ -195,6 +207,11 @@ protected_mode_entry:
     hlt
     jmp .Lboot_stack_e820_halt
 .Lboot_stack_e820_ok:
+    /* The full stack interval is now validated; paint the 4-KiB low canary. */
+    movl $0x00100000, %edi
+    movl $1024, %ecx
+    movl $0x51ac7ead, %eax
+    rep stosl
 
     /* Identity-map the first GiB with supervisor-only 2 MiB pages. */
     movl $__pdpt, %eax
