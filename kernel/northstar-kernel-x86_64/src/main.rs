@@ -127,7 +127,11 @@ const PROCESS_KERNEL_STACK_PAGES: usize = 16;
 const FAT16_CHILD_KERNEL_STACK_PAGES: usize = PROCESS_KERNEL_STACK_PAGES;
 #[cfg(northstar_fat16_boot)]
 const MAX_OWNED_KERNEL_STACK_PAGES: usize = PROCESS_KERNEL_STACK_PAGES;
-#[cfg(not(northstar_fat16_boot))]
+#[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
+const USER_FAULT_TEST_KERNEL_STACK_PAGES: usize = 16;
+#[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
+const MAX_OWNED_KERNEL_STACK_PAGES: usize = USER_FAULT_TEST_KERNEL_STACK_PAGES;
+#[cfg(all(not(northstar_fat16_boot), not(northstar_user_fault_test)))]
 const MAX_OWNED_KERNEL_STACK_PAGES: usize = 1;
 // Keep full fixed capacity for page tables, user pages, kernel stacks, and
 // the separate anonymous-mmap page table at each supported task limit.
@@ -3324,7 +3328,7 @@ fn allocate_owned_frame(owned: &mut OwnedFrames) -> Option<u64> {
     Some(physical_address)
 }
 
-#[cfg(northstar_fat16_boot)]
+#[cfg(any(northstar_fat16_boot, northstar_user_fault_test))]
 fn allocate_owned_contiguous_frames(owned: &mut OwnedFrames, count: usize) -> bool {
     if count == 0 || owned.count.saturating_add(count) > MAX_TASK_OWNED_FRAMES {
         return false;
@@ -6254,13 +6258,20 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
         } else {
             1
         };
-    #[cfg(not(northstar_fat16_boot))]
+    #[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
+    let a_frame_count = PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1;
+    #[cfg(all(not(northstar_fat16_boot), not(northstar_user_fault_test)))]
     let a_frame_count = PAGE_TABLE_FRAME_COUNT + loaded.page_count + 2;
     if allocate_owned_frames(&mut a_frames, a_frame_count).is_err() {
         return false;
     }
     #[cfg(northstar_fat16_boot)]
     if !allocate_owned_contiguous_frames(&mut a_frames, PROCESS_KERNEL_STACK_PAGES) {
+        let _ = release_owned_frames(&mut a_frames);
+        return false;
+    }
+    #[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
+    if !allocate_owned_contiguous_frames(&mut a_frames, USER_FAULT_TEST_KERNEL_STACK_PAGES) {
         let _ = release_owned_frames(&mut a_frames);
         return false;
     }
@@ -6346,7 +6357,10 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     #[cfg(northstar_fat16_boot)]
     let a_kernel_stack_top =
         a_frames.addresses[a_kernel_stack_index] + (PROCESS_KERNEL_STACK_PAGES * PAGE_SIZE) as u64;
-    #[cfg(not(northstar_fat16_boot))]
+    #[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
+    let a_kernel_stack_top = a_frames.addresses[a_kernel_stack_index]
+        + (USER_FAULT_TEST_KERNEL_STACK_PAGES * PAGE_SIZE) as u64;
+    #[cfg(all(not(northstar_fat16_boot), not(northstar_user_fault_test)))]
     let a_kernel_stack_top = a_frames.addresses[a_kernel_stack_index] + PAGE_SIZE as u64;
 
     #[cfg(any(
@@ -6359,10 +6373,18 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     let mut b_frames = EMPTY_OWNED_FRAMES;
     #[cfg(northstar_fat16_boot)]
     let b_frame_count = PAGE_TABLE_FRAME_COUNT + 3;
-    #[cfg(not(northstar_fat16_boot))]
+    #[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
+    let b_frame_count = PAGE_TABLE_FRAME_COUNT + 3;
+    #[cfg(all(not(northstar_fat16_boot), not(northstar_user_fault_test)))]
     let b_frame_count = PAGE_TABLE_FRAME_COUNT + 4;
     if allocate_owned_frames(&mut b_frames, b_frame_count).is_err() {
         release_owned_frames(&mut a_frames);
+        return false;
+    }
+    #[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
+    if !allocate_owned_contiguous_frames(&mut b_frames, USER_FAULT_TEST_KERNEL_STACK_PAGES) {
+        let _ = release_owned_frames(&mut b_frames);
+        let _ = release_owned_frames(&mut a_frames);
         return false;
     }
     #[cfg(northstar_fat16_boot)]
@@ -6424,7 +6446,10 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     #[cfg(northstar_fat16_boot)]
     let b_kernel_stack_top = b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 3]
         + (PROCESS_KERNEL_STACK_PAGES * PAGE_SIZE) as u64;
-    #[cfg(not(northstar_fat16_boot))]
+    #[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
+    let b_kernel_stack_top = b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 3]
+        + (USER_FAULT_TEST_KERNEL_STACK_PAGES * PAGE_SIZE) as u64;
+    #[cfg(all(not(northstar_fat16_boot), not(northstar_user_fault_test)))]
     let b_kernel_stack_top = b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 3] + PAGE_SIZE as u64;
     let Some(a_code_index) = loaded.mappings[..loaded.page_count]
         .iter()

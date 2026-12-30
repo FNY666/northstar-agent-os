@@ -374,7 +374,7 @@ impl FrameAllocator {
     ///
     /// The run is reserved only after a complete candidate has been found, so
     /// failure leaves the bitmap and free count unchanged.
-    #[cfg(any(northstar_fat16_boot, test))]
+    #[cfg(any(northstar_fat16_boot, northstar_user_fault_test, test))]
     pub fn allocate_contiguous(&mut self, count: usize) -> Option<usize> {
         if count == 0 || count > self.free_count {
             return None;
