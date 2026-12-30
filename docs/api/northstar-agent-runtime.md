@@ -15143,6 +15143,10 @@ The tool arguments or the declared schema do not satisfy this contract.
 
 Raise with a bounded, value-free message when input violates schema.
 
+#### `reject_undeclared_dry_run_options(value: Any, schema: Any)`
+
+Reject preview flags an MCP tool does not explicitly declare.
+
 #### `validate_json_schema_instance(value: Any, schema: Any)`
 
 Validate any JSON value against a validated local-reference schema.

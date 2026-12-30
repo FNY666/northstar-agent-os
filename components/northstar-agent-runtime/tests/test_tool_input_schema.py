@@ -79,6 +79,40 @@ class ToolInputSchemaTests(unittest.TestCase):
             with self.subTest(payload=payload), self.assertRaises(ToolInputSchemaError):
                 validate_tool_input(payload, schema)
 
+    def test_undeclared_dry_run_options_are_rejected_without_closing_other_extras(self):
+        edit_schema = {
+            "type": "object",
+            "properties": {"dryRun": {"type": "boolean"}},
+        }
+        with self.assertRaisesRegex(ToolInputSchemaError, "dry_run.*dryRun"):
+            tool_input_schema.reject_undeclared_dry_run_options({"dry_run": True}, edit_schema)
+        tool_input_schema.reject_undeclared_dry_run_options({"dryRun": True}, edit_schema)
+
+        write_schema = {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+        }
+        for spelling in ("dryRun", "dry_run"):
+            with self.subTest(spelling=spelling), self.assertRaisesRegex(
+                ToolInputSchemaError, "does not declare dry-run preview support"
+            ):
+                tool_input_schema.reject_undeclared_dry_run_options(
+                    {spelling: True}, write_schema
+                )
+        # The new guard does not close unrelated extension fields.
+        tool_input_schema.reject_undeclared_dry_run_options(
+            {"path": "note.txt", "vendor_flag": True}, write_schema
+        )
+
+    def test_open_object_without_properties_does_not_advertise_preview(self):
+        for schema in ({}, {"type": "object"}, {"type": "object", "properties": {}}):
+            tool_input_schema.reject_undeclared_dry_run_options({"vendor_flag": True}, schema)
+            for spelling in ("dryRun", "dry_run"):
+                with self.subTest(schema=schema, spelling=spelling), self.assertRaisesRegex(
+                    ToolInputSchemaError, "does not declare dry-run preview support"
+                ):
+                    tool_input_schema.reject_undeclared_dry_run_options({spelling: True}, schema)
+
     def test_nested_array_and_enum_contracts(self):
         schema = {
             "type": "object",

@@ -1810,6 +1810,17 @@ class McpStdioClient:
             remote_tool = self.tool(tool_name)  # raises McpError for an unknown tool
         except McpError as error:
             return ToolResult.error(f"mcp {self.name}/{tool_name}: {error}")
+        try:
+            from tool_input_schema import (
+                ToolInputSchemaError,
+                reject_undeclared_dry_run_options,
+            )
+
+            reject_undeclared_dry_run_options(arguments, remote_tool.input_schema)
+        except ToolInputSchemaError as error:
+            return ToolResult.error(
+                f"mcp {self.name}/{tool_name}: invalid arguments: {error}"
+            )
         params: dict[str, Any] = {"name": tool_name, "arguments": dict(arguments)}
         if idempotency_key:
             if not self.modern:
