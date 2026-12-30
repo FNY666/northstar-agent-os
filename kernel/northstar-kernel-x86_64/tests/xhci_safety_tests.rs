@@ -4,7 +4,8 @@ mod xhci_safety;
 use std::cell::RefCell;
 use xhci_safety::{
     event_port_id, portsc_acknowledgement_value, stop_controller_sequence, ConnectionState,
-    ControllerStopStatus, DeviceConnection, PORTSC_CCS, PORTSC_CHANGE_MASK, PORTSC_PED,
+    ControllerStopStatus, DeviceConnection, ReconnectGate, ReconnectState, RootPortTopology,
+    PORTSC_CCS, PORTSC_CHANGE_MASK, PORTSC_PED,
 };
 
 #[test]
@@ -17,6 +18,21 @@ fn first_detach_latches_disconnected_and_rejects_future_io() {
     assert!(!device.observe_port_connected(false));
     assert!(!device.observe_port_connected(true));
     assert_eq!(device.state(), ConnectionState::Disconnected);
+}
+
+#[test]
+fn reconnect_topology_accepts_only_the_original_single_root_port() {
+    let mut topology = RootPortTopology::empty();
+    assert!(!topology.is_single(5));
+    topology.observe_connected(5);
+    assert!(topology.is_single(5));
+    assert!(!topology.is_single(6));
+
+    topology.observe_connected(6);
+    assert_eq!(topology, RootPortTopology::Multiple);
+    assert!(!topology.is_single(5));
+    topology.observe_connected(5);
+    assert_eq!(topology, RootPortTopology::Multiple);
 }
 
 #[test]
@@ -134,4 +150,60 @@ fn pci_readback_failure_does_not_claim_bus_master_was_disabled() {
     let status = stop_controller_sequence(|| {}, || true, || false);
     assert!(status.halted);
     assert!(!status.bus_master_disabled);
+}
+
+#[test]
+fn reconnect_requires_both_halt_and_bus_master_readback() {
+    for status in [
+        ControllerStopStatus {
+            halted: false,
+            bus_master_disabled: false,
+        },
+        ControllerStopStatus {
+            halted: true,
+            bus_master_disabled: false,
+        },
+        ControllerStopStatus {
+            halted: false,
+            bus_master_disabled: true,
+        },
+    ] {
+        let mut gate = ReconnectGate::disabled();
+        assert!(!gate.arm(status));
+        assert_eq!(gate.state(), ReconnectState::Blocked);
+        assert!(!gate.may_reinitialize());
+        assert!(!gate.begin_scan());
+    }
+
+    let mut gate = ReconnectGate::disabled();
+    assert!(gate.arm(ControllerStopStatus {
+        halted: true,
+        bus_master_disabled: true,
+    }));
+    assert_eq!(gate.state(), ReconnectState::Waiting);
+    assert!(gate.begin_scan());
+}
+
+#[test]
+fn reconnect_scan_backoff_is_bounded_and_never_opens_blocked_gate() {
+    let mut gate = ReconnectGate::disabled();
+    assert!(gate.arm(ControllerStopStatus {
+        halted: true,
+        bus_master_disabled: true,
+    }));
+
+    let mut scans = 0;
+    for _ in 0..20_000 {
+        if gate.begin_scan() {
+            scans += 1;
+            gate.defer_scan();
+        }
+    }
+    assert!(scans > 1, "bounded backoff must eventually rescan");
+
+    gate.block();
+    for _ in 0..1_000 {
+        assert!(!gate.begin_scan());
+    }
+    assert_eq!(gate.state(), ReconnectState::Blocked);
 }

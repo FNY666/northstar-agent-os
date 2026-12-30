@@ -40,6 +40,30 @@ impl DeviceConnection {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RootPortTopology {
+    Empty,
+    Single(u8),
+    Multiple,
+}
+
+impl RootPortTopology {
+    pub const fn empty() -> Self {
+        Self::Empty
+    }
+
+    pub fn observe_connected(&mut self, port: u8) {
+        *self = match *self {
+            Self::Empty => Self::Single(port),
+            Self::Single(_) | Self::Multiple => Self::Multiple,
+        };
+    }
+
+    pub const fn is_single(self, expected_port: u8) -> bool {
+        matches!(self, Self::Single(port) if port == expected_port)
+    }
+}
+
 pub const PORTSC_CCS: u32 = 1 << 0;
 #[cfg(test)]
 pub const PORTSC_PED: u32 = 1 << 1;
@@ -76,6 +100,80 @@ pub const fn event_port_id(
 pub struct ControllerStopStatus {
     pub halted: bool,
     pub bus_master_disabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReconnectState {
+    Disabled,
+    Waiting,
+    Blocked,
+}
+
+/// Gates xHCI DMA reuse on a positively verified halt and PCI BME readback.
+/// Backoff is measured in caller poll ticks and is capped to keep each scan bounded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReconnectGate {
+    state: ReconnectState,
+    countdown: u16,
+    next_delay: u16,
+}
+
+impl ReconnectGate {
+    const MAX_DELAY: u16 = 128;
+
+    pub const fn disabled() -> Self {
+        Self {
+            state: ReconnectState::Disabled,
+            countdown: 0,
+            next_delay: 1,
+        }
+    }
+
+    pub fn arm(&mut self, status: ControllerStopStatus) -> bool {
+        if status.halted && status.bus_master_disabled {
+            self.state = ReconnectState::Waiting;
+            self.countdown = 0;
+            self.next_delay = 1;
+            true
+        } else {
+            self.block();
+            false
+        }
+    }
+
+    pub const fn may_reinitialize(self) -> bool {
+        matches!(self.state, ReconnectState::Waiting)
+    }
+
+    #[cfg(test)]
+    pub const fn state(self) -> ReconnectState {
+        self.state
+    }
+
+    /// Returns true only when a root-port scan is due.
+    pub fn begin_scan(&mut self) -> bool {
+        if !self.may_reinitialize() {
+            return false;
+        }
+        if self.countdown != 0 {
+            self.countdown -= 1;
+            return false;
+        }
+        true
+    }
+
+    pub fn defer_scan(&mut self) {
+        if !self.may_reinitialize() {
+            return;
+        }
+        self.countdown = self.next_delay;
+        self.next_delay = self.next_delay.saturating_mul(2).min(Self::MAX_DELAY);
+    }
+
+    pub fn block(&mut self) {
+        self.state = ReconnectState::Blocked;
+        self.countdown = 0;
+    }
 }
 
 /// Enforce the only safe ordering: request stop, observe HCH, then clear BME.

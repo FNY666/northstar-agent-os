@@ -473,11 +473,101 @@ def run_disconnect_case(label: str, topology: tuple[str, ...], msi: bool):
         stop_case(case)
 
 
+def run_reconnect_case():
+    case = None
+    try:
+        case = start_case(
+            "reconnect-usb-keyboard-delayed", "default", ("xhci", "keyboard")
+        )
+        proc, client, serial = case
+        cursor, output = wait_for(
+            proc, serial, b"transport=polling interrupts=off dma=static\r\n"
+        )
+        ready = re.search(
+            rb"NORTHSTAR_XHCI_KEYBOARD_READY port=(\d+) slot=\d+ endpoint=\d+ "
+            rb"transport=polling interrupts=off dma=static\r\n",
+            output,
+        )
+        if not ready:
+            raise RuntimeError(f"reconnect: initial keyboard lacked a complete ready record: {output[-1800:]!r}")
+        port = int(ready.group(1))
+        cursor = wait_shell(case)
+
+        type_text(client, "help\n")
+        cursor, output = wait_for(
+            proc, serial,
+            b"NORTHSTAR_KEYBOARD_INPUT_SOURCE source=xhci irq1=0 queue=bounded\r\n",
+            cursor,
+        )
+        cursor, output = wait_for(proc, serial, HELP_LINE, cursor)
+        cursor, output = wait_for(proc, serial, b"northstar# ", cursor)
+
+        qmp_call(client, "device_del", {"id": "northstar-kbd"})
+        cursor, output = wait_for(proc, serial, b"dma=retained\r\n", cursor, seconds=20)
+        if output.count(b"NORTHSTAR_XHCI_DEVICE_DISCONNECTED") != 1:
+            raise RuntimeError(f"reconnect: missing unique safe disconnect record: {output[-1800:]!r}")
+
+        # Leave the original root port empty long enough to prove scans do not
+        # claim a keyboard before a device has returned.
+        time.sleep(0.8)
+        transcript = serial_bytes(serial)
+        if b"NORTHSTAR_XHCI_KEYBOARD_RECONNECTED" in transcript:
+            raise RuntimeError(f"reconnect: reported ready while port {port} was empty: {transcript[-1800:]!r}")
+        if proc.poll() is not None or qmp_call(client, "query-status").get("status") != "running":
+            raise RuntimeError(f"reconnect: guest did not remain live during the empty-port window: {transcript[-1800:]!r}")
+
+        qmp_call(client, "device_add", {
+            "driver": "usb-kbd",
+            "id": "northstar-kbd-replug",
+            "bus": "xhci.0",
+            # QEMU's xHCI USB2 bus logical port 1 maps to controller PORTSC 5.
+            "port": "1",
+        })
+        reconnect_marker = f"NORTHSTAR_XHCI_KEYBOARD_RECONNECTED port={port} slot=".encode()
+        cursor, output = wait_for(
+            proc, serial,
+            reconnect_marker,
+            cursor,
+            seconds=25,
+        )
+        if not re.search(
+            rb"NORTHSTAR_XHCI_KEYBOARD_RECONNECTED port=" + str(port).encode()
+            + rb" slot=\d+ endpoint=\d+ transport=polling interrupts=off dma=static\r\n",
+            output,
+        ):
+            raise RuntimeError(f"reconnect: malformed or incomplete ready record: {output[-1800:]!r}")
+
+        type_text(client, "help\n")
+        cursor, output = wait_for(
+            proc, serial,
+            b"NORTHSTAR_KEYBOARD_INPUT_SOURCE source=xhci irq1=0 queue=bounded\r\n",
+            cursor,
+        )
+        cursor, output = wait_for(proc, serial, HELP_LINE, cursor)
+        cursor, output = wait_for(proc, serial, b"northstar# ", cursor)
+        transcript = serial_bytes(serial)
+        if transcript.count(b"NORTHSTAR_XHCI_DEVICE_DISCONNECTED") != 1:
+            raise RuntimeError(f"reconnect: disconnect report was not unique: {transcript[-2200:]!r}")
+        if transcript.count(b"NORTHSTAR_XHCI_KEYBOARD_RECONNECTED") != 1:
+            raise RuntimeError(f"reconnect: expected exactly one ready report: {transcript[-2200:]!r}")
+        if transcript.count(HELP_LINE) != 2 or transcript.count(b"NORTHSTAR_KEYBOARD_INPUT_SOURCE") != 2:
+            raise RuntimeError(f"reconnect: expected two independently accepted help commands: {transcript[-2200:]!r}")
+        if b"PANIC" in transcript or b"NORTHSTAR_BOOT_FAIL" in transcript:
+            raise RuntimeError(f"reconnect: panic/boot failure after replug: {transcript[-2200:]!r}")
+        print(
+            "PASS: delayed same-port QMP replug kept the empty port unready, then produced exactly one "
+            "polling keyboard reconnect and accepted a second exact `help` command"
+        )
+    finally:
+        stop_case(case)
+
+
 def main():
     run_positive()
     run_msi_positive()
     run_disconnect_case("disconnect-usb-keyboard", ("xhci", "keyboard"), False)
     run_disconnect_case("disconnect-usb-keyboard-msi", ("xhci-msi", "keyboard"), True)
+    run_reconnect_case()
     run_boot_assertion(
         "no-controller", "default", (),
         b"NORTHSTAR_XHCI_KEYBOARD_UNAVAILABLE reason=no_controller fallback=ps2\r\n",
@@ -498,7 +588,7 @@ def main():
         "transfer-timeout", "transfer-timeout", ("xhci", "keyboard"),
         b"NORTHSTAR_XHCI_KEYBOARD_UNAVAILABLE reason=transfer_timeout fallback=ps2\r\n",
     )
-    print("NORTHSTAR_XHCI_KEYBOARD_QEMU_OK bios=1 polling=1 msi=1 disconnect_polling=1 disconnect_msi=1 i8042_off=1 shift=1 ordinary_keys=1 backspace=1 enter=1 exact_help=1 handler=1 event_ring=1 lapic_eoi=1 no_controller=1 empty_port=1 mouse_only=1 controller_timeout=1 transfer_timeout=1")
+    print("NORTHSTAR_XHCI_KEYBOARD_QEMU_OK bios=1 polling=1 msi=1 disconnect_polling=1 disconnect_msi=1 reconnect_polling=1 delayed_reinsert=1 no_early_ready=1 i8042_off=1 shift=1 ordinary_keys=1 backspace=1 enter=1 exact_help=1 handler=1 event_ring=1 lapic_eoi=1 no_controller=1 empty_port=1 mouse_only=1 controller_timeout=1 transfer_timeout=1")
 
 
 if __name__ == "__main__":

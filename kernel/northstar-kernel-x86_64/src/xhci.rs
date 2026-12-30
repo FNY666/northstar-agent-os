@@ -2,11 +2,12 @@
 //!
 //! Controller setup and MSC BOT commands use polling. The keyboard path may use
 //! one xAPIC MSI after the IDT and Local APIC are ready; unsupported MSI keeps
-//! the existing TTY polling path. The DMA arena is static kernel BSS,
-//! identity-mapped, and retained for the controller's lifetime. This slice
-//! supports fail-closed detach of the active device but excludes reconnection,
-//! hubs, general HID descriptors, MSC writes/UAS/multiple LUNs, MSI-X, SMP,
-//! and x2APIC.
+//! the existing TTY polling path. A directly attached polling Boot keyboard may
+//! reconnect only after the old controller is observed Halted and PCI BME is
+//! read back disabled. The DMA arena is static kernel BSS, identity-mapped, and
+//! retained for the controller's lifetime. Hubs, general HID descriptors, MSC
+//! reconnect/writes/UAS/multiple LUNs, MSI reconnect, MSI-X, SMP, and x2APIC are
+//! excluded.
 
 use core::mem::{size_of, MaybeUninit};
 use core::ptr::{
@@ -19,7 +20,7 @@ use crate::usb_hid::{self, BootKeyboardDecoder, DescriptorError, KeyboardEndpoin
 use crate::usb_msc::{self, BotError, BulkEndpoints, Cbw, CswStatus};
 use crate::xhci_safety::{
     event_port_id, portsc_acknowledgement_value, stop_controller_sequence, ControllerStopStatus,
-    DeviceConnection, PORTSC_CCS, PORTSC_CHANGE_MASK,
+    DeviceConnection, ReconnectGate, RootPortTopology, PORTSC_CCS, PORTSC_CHANGE_MASK,
 };
 
 const XHCI_CLASS_CODE: u32 = 0x0c_0330;
@@ -246,6 +247,28 @@ pub struct DisconnectReport {
     pub bus_master_disabled: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReconnectReport {
+    pub port: u8,
+    pub slot: u8,
+    pub endpoint: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReconnectIssue {
+    pub port: u8,
+    pub reason: &'static [u8],
+}
+
+#[derive(Clone, Copy)]
+struct ReconnectContext {
+    device: PciDevice,
+    port: u8,
+    port_count: u8,
+    operational: u64,
+    gate: ReconnectGate,
+}
+
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 struct Trb {
@@ -325,6 +348,7 @@ impl RingCursor {
 }
 
 struct Driver {
+    device: PciDevice,
     pci: PciAddress,
     bar_base: u64,
     operational: u64,
@@ -371,6 +395,10 @@ enum DeviceMode {
 static mut DRIVER: MaybeUninit<Driver> = MaybeUninit::uninit();
 static mut DRIVER_READY: bool = false;
 static mut DISCONNECT_REPORT: Option<DisconnectReport> = None;
+static mut RECONNECT_REPORT: Option<ReconnectReport> = None;
+static mut RECONNECT_ISSUE: Option<ReconnectIssue> = None;
+static mut RECONNECT: Option<ReconnectContext> = None;
+static mut MMIO_MAPPER: Option<fn(u64, u32) -> bool> = None;
 
 #[derive(Clone, Copy)]
 enum MassStorageProbeStatus {
@@ -403,7 +431,7 @@ pub unsafe fn discover_and_initialize(
     let Some(device) = selected else {
         return Ok(None);
     };
-    let driver = match unsafe { initialize_device(device, map_mmio) } {
+    let driver = match unsafe { initialize_device(device, map_mmio, true) } {
         Ok(driver) => driver,
         Err(error) => {
             if matches!(
@@ -438,6 +466,7 @@ pub unsafe fn discover_and_initialize(
     unsafe {
         addr_of_mut!(DRIVER).write(MaybeUninit::new(driver));
         addr_of_mut!(DRIVER_READY).write(true);
+        addr_of_mut!(MMIO_MAPPER).write(Some(map_mmio));
     }
     Ok(Some(info))
 }
@@ -450,6 +479,18 @@ pub fn take_disconnect_report() -> Option<DisconnectReport> {
     let report = unsafe { addr_of!(DISCONNECT_REPORT).read() };
     unsafe { addr_of_mut!(DISCONNECT_REPORT).write(None) };
     report
+}
+
+pub fn take_reconnect_report() -> Option<ReconnectReport> {
+    let report = unsafe { addr_of!(RECONNECT_REPORT).read() };
+    unsafe { addr_of_mut!(RECONNECT_REPORT).write(None) };
+    report
+}
+
+pub fn take_reconnect_issue() -> Option<ReconnectIssue> {
+    let issue = unsafe { addr_of!(RECONNECT_ISSUE).read() };
+    unsafe { addr_of_mut!(RECONNECT_ISSUE).write(None) };
+    issue
 }
 
 pub fn keyboard_ready() -> bool {
@@ -683,7 +724,11 @@ pub fn interrupt_stats() -> InterruptStats {
 
 /// Poll one xHCI event and append newly pressed keyboard bytes to `output`.
 pub fn poll(output: &mut [u8]) -> usize {
-    if !unsafe { addr_of!(DRIVER_READY).read() } || output.is_empty() {
+    if output.is_empty() {
+        return 0;
+    }
+    if !unsafe { addr_of!(DRIVER_READY).read() } {
+        poll_reconnect();
         return 0;
     }
     let Some(driver) = (unsafe { addr_of_mut!(DRIVER).cast::<Driver>().as_mut() }) else {
@@ -696,6 +741,158 @@ pub fn poll(output: &mut [u8]) -> usize {
         return 0;
     }
     consume_events(driver, output, true).0
+}
+
+fn poll_reconnect() {
+    let Some(mut context) = (unsafe { addr_of!(RECONNECT).read() }) else {
+        return;
+    };
+    if !context.gate.begin_scan() {
+        unsafe { addr_of_mut!(RECONNECT).write(Some(context)) };
+        return;
+    }
+    if let Some(reason) = controller_dma_unsafe_reason(context.device.address, context.operational)
+    {
+        record_reconnect_issue(context.port, reason);
+        context.gate.block();
+        unsafe { addr_of_mut!(RECONNECT).write(Some(context)) };
+        return;
+    }
+
+    let topology = match scan_root_ports(context.operational, context.port_count) {
+        Ok(topology) => topology,
+        Err(()) => {
+            record_reconnect_issue(context.port, b"port_register_unavailable");
+            context.gate.block();
+            unsafe { addr_of_mut!(RECONNECT).write(Some(context)) };
+            return;
+        }
+    };
+    if !topology.is_single(context.port) {
+        context.gate.defer_scan();
+        unsafe { addr_of_mut!(RECONNECT).write(Some(context)) };
+        return;
+    }
+    if let Some(reason) = controller_dma_unsafe_reason(context.device.address, context.operational)
+    {
+        record_reconnect_issue(context.port, reason);
+        context.gate.block();
+        unsafe { addr_of_mut!(RECONNECT).write(Some(context)) };
+        return;
+    }
+    let Some(map_mmio) = (unsafe { addr_of!(MMIO_MAPPER).read() }) else {
+        record_reconnect_issue(context.port, b"mmio_mapper_unavailable");
+        context.gate.block();
+        unsafe { addr_of_mut!(RECONNECT).write(Some(context)) };
+        return;
+    };
+
+    unsafe { addr_of_mut!(MASS_STORAGE_PROBE).write(MassStorageProbeStatus::Unknown) };
+    match unsafe { initialize_device(context.device, map_mmio, false) } {
+        Ok(driver) if driver.mode == DeviceMode::Keyboard && driver.port == context.port => {
+            let topology = scan_root_ports(context.operational, context.port_count);
+            if !matches!(topology, Ok(topology) if topology.is_single(context.port)) {
+                record_reconnect_issue(context.port, b"topology_recheck_failed");
+                let mut driver = driver;
+                let _ = stop_driver(&mut driver, Error::UnsupportedDeviceClass);
+                return;
+            }
+            let report = ReconnectReport {
+                port: driver.port,
+                slot: driver.slot,
+                endpoint: driver.endpoint,
+            };
+            unsafe {
+                addr_of_mut!(DRIVER).write(MaybeUninit::new(driver));
+                addr_of_mut!(DRIVER_READY).write(true);
+                addr_of_mut!(RECONNECT).write(None);
+                addr_of_mut!(RECONNECT_REPORT).write(Some(report));
+                addr_of_mut!(RECONNECT_ISSUE).write(None);
+            }
+        }
+        Ok(mut driver) => {
+            record_reconnect_issue(context.port, Error::UnsupportedDeviceClass.name());
+            let status = stop_driver(&mut driver, Error::UnsupportedDeviceClass);
+            if controller_dma_unsafe_reason(context.device.address, context.operational).is_none()
+                && status.halted
+                && status.bus_master_disabled
+            {
+                context.gate.defer_scan();
+            } else {
+                if let Some(reason) =
+                    controller_dma_unsafe_reason(context.device.address, context.operational)
+                {
+                    record_reconnect_issue(context.port, reason);
+                }
+                context.gate.block();
+            }
+            unsafe { addr_of_mut!(RECONNECT).write(Some(context)) };
+        }
+        Err(error) => {
+            record_reconnect_issue(context.port, error.name());
+            if controller_dma_unsafe_reason(context.device.address, context.operational).is_none() {
+                context.gate.defer_scan();
+            } else {
+                if let Some(reason) =
+                    controller_dma_unsafe_reason(context.device.address, context.operational)
+                {
+                    record_reconnect_issue(context.port, reason);
+                }
+                context.gate.block();
+            }
+            unsafe { addr_of_mut!(RECONNECT).write(Some(context)) };
+        }
+    }
+}
+
+fn scan_root_ports(operational: u64, port_count: u8) -> Result<RootPortTopology, ()> {
+    let mut topology = RootPortTopology::empty();
+    for port in 1..=port_count {
+        let offset = OP_PORTSC_BASE + (port as u32 - 1) * OP_PORTSC_STRIDE;
+        let portsc = mmio_read32(operational, offset);
+        if portsc == u32::MAX {
+            return Err(());
+        }
+        if portsc & PORTSC_CCS != 0 {
+            topology.observe_connected(port);
+        }
+    }
+    Ok(topology)
+}
+
+fn record_reconnect_issue(port: u8, reason: &'static [u8]) {
+    unsafe {
+        if addr_of!(RECONNECT_ISSUE).read().is_none() {
+            addr_of_mut!(RECONNECT_ISSUE).write(Some(ReconnectIssue { port, reason }));
+        }
+    }
+}
+
+fn controller_dma_unsafe_reason(address: PciAddress, operational: u64) -> Option<&'static [u8]> {
+    let Ok(command) = (unsafe { pci::read_config(address, PCI_COMMAND) }) else {
+        return Some(b"pci_command_read_failed");
+    };
+    if command as u16 & PCI_COMMAND_BUS_MASTER != 0 {
+        return Some(b"pci_bus_master_enabled");
+    }
+    if command as u16 & PCI_COMMAND_MEMORY == 0 {
+        return Some(b"pci_memory_decode_disabled");
+    }
+    let status = mmio_read32(operational, OP_USBSTS);
+    if status == u32::MAX {
+        return Some(b"usb_status_unavailable");
+    }
+    if status & USBSTS_HCH == 0 {
+        return Some(b"controller_not_halted");
+    }
+    let command = mmio_read32(operational, OP_USBCMD);
+    if command == u32::MAX {
+        return Some(b"usb_command_unavailable");
+    }
+    if command & USBCMD_RUN != 0 {
+        return Some(b"controller_run_bit_set");
+    }
+    None
 }
 
 /// Handle one xHCI MSI and drain the primary Event Ring into `output`.
@@ -796,6 +993,7 @@ fn consume_events(
 unsafe fn initialize_device(
     device: PciDevice,
     map_mmio: fn(u64, u32) -> bool,
+    allow_mass_storage: bool,
 ) -> Result<Driver, Error> {
     let (bar_base, bar_size, original_command) = unsafe { probe_bar0(device.address)? };
     if !map_mmio(bar_base, bar_size) {
@@ -824,7 +1022,8 @@ unsafe fn initialize_device(
         return Err(Error::PciConfig);
     }
 
-    let result = unsafe { initialize_mapped_controller(device.address, bar_base, bar_size) };
+    let result =
+        unsafe { initialize_mapped_controller(device, bar_base, bar_size, allow_mass_storage) };
     match result {
         Err(error) => {
             unsafe { deactivate_controller(device.address, bar_base, bar_size, original_command) };
@@ -838,10 +1037,12 @@ unsafe fn initialize_device(
 }
 
 unsafe fn initialize_mapped_controller(
-    pci_address: PciAddress,
+    device: PciDevice,
     bar_base: u64,
     bar_size: u32,
+    allow_mass_storage: bool,
 ) -> Result<Driver, Error> {
+    let pci_address = device.address;
     if !dma_arena_valid() {
         return Err(Error::DmaAddressOutOfRange);
     }
@@ -930,6 +1131,7 @@ unsafe fn initialize_mapped_controller(
     }
 
     let mut driver = Driver {
+        device,
         pci: pci_address,
         bar_base,
         operational,
@@ -1125,6 +1327,9 @@ unsafe fn initialize_mapped_controller(
             }
         }
         Err(DescriptorError::NoBootKeyboard) => {
+            if !allow_mass_storage && configuration_has_mass_storage_class(descriptor_bytes) {
+                return Err(Error::UnsupportedDeviceClass);
+            }
             let endpoints = match usb_msc::find_bot_endpoints(descriptor_bytes, speed) {
                 Ok(endpoints) => endpoints,
                 Err(usb_msc::DescriptorError::NoBotInterface)
@@ -2156,11 +2361,13 @@ unsafe fn deactivate_controller(
                     let _ = unsafe { pci::disable_message_signaled_interrupts(address) };
                     restore_command(
                         address,
-                        original_command & !(PCI_COMMAND_BUS_MASTER | PCI_COMMAND_MEMORY),
+                        (original_command | PCI_COMMAND_MEMORY) & !PCI_COMMAND_BUS_MASTER,
                     );
                     matches!(
                         unsafe { pci::read_config(address, PCI_COMMAND) },
-                        Ok(value) if value as u16 & PCI_COMMAND_BUS_MASTER == 0
+                        Ok(value)
+                            if value as u16 & PCI_COMMAND_BUS_MASTER == 0
+                                && value as u16 & PCI_COMMAND_MEMORY != 0
                     )
                 },
             );
@@ -2221,6 +2428,27 @@ fn stop_driver(driver: &mut Driver, reason: Error) -> ControllerStopStatus {
         addr_of_mut!(DRIVER_READY).write(false);
         if driver.mode == DeviceMode::MassStorage {
             addr_of_mut!(MASS_STORAGE_PROBE).write(MassStorageProbeStatus::Failed(reason));
+        }
+        let mapper_available = addr_of!(MMIO_MAPPER).read().is_some();
+        if reason == Error::DeviceDisconnected
+            && driver.mode == DeviceMode::Keyboard
+            && !driver.msi_enabled
+            && status.halted
+            && status.bus_master_disabled
+            && mapper_available
+        {
+            let mut gate = ReconnectGate::disabled();
+            if gate.arm(status) {
+                addr_of_mut!(RECONNECT).write(Some(ReconnectContext {
+                    device: driver.device,
+                    port: driver.port,
+                    port_count: driver.port_count,
+                    operational: driver.operational,
+                    gate,
+                }));
+            }
+        } else {
+            addr_of_mut!(RECONNECT).write(None);
         }
         status
     }

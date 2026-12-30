@@ -2006,6 +2006,23 @@ fn handle_tty_read_line(index: usize, address: u64, capacity: u64) -> i64 {
         }
         serial_write(b" dma=retained\r\n");
     }
+    if let Some(report) = xhci::take_reconnect_report() {
+        serial_write(b"NORTHSTAR_XHCI_KEYBOARD_RECONNECTED port=");
+        serial_write_u32(report.port as u32);
+        serial_write(b" slot=");
+        serial_write_u32(report.slot as u32);
+        serial_write(b" endpoint=");
+        serial_write_u32(report.endpoint as u32);
+        serial_write(b" transport=polling interrupts=off dma=static\r\n");
+        unsafe { addr_of_mut!(KEYBOARD_INPUT_REPORTED).write(false) };
+    }
+    if let Some(issue) = xhci::take_reconnect_issue() {
+        serial_write(b"NORTHSTAR_XHCI_RECONNECT_RETRY port=");
+        serial_write_u32(issue.port as u32);
+        serial_write(b" reason=");
+        serial_write(issue.reason);
+        serial_write(b"\r\n");
+    }
     if usb_count != 0 {
         for byte in &usb_bytes[..usb_count] {
             queue.push(*byte);
