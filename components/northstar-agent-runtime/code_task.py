@@ -243,7 +243,7 @@ def _ensure_git_safety_support_cached(
     match = _GIT_VERSION_RE.fullmatch(process.stdout)
     if process.returncode != 0 or match is None:
         raise CodeTaskError("cannot verify Git safety-feature support")
-    version = (
+    version: tuple[int, int, int] = (
         int(match.group(1) or b"0"),
         int(match.group(2) or b"0"),
         int(match.group(3) or b"0"),
@@ -403,20 +403,29 @@ def _submodule_ignore_overrides(
     return tuple(overrides)
 
 
-def _git_environment_for_code_shell(root: str | Path) -> dict[str, str]:
-    """Return host-owned Git safeguards for a code-task Shell child."""
-    root_path = Path(root).resolve(strict=True)
+def _admit_code_shell_repository(root_path: Path) -> tuple[dict[str, str], Path]:
     environment = _git_environment_for_repository(root_path)
     actual_root = _validate_repository_worktree_root(root_path, environment)
     _reject_external_git_object_alternates(actual_root)
     _validate_repository_index_paths(root_path, environment)
+    return environment, actual_root
 
+
+def _code_shell_git_config_overrides(
+    environment: dict[str, str], actual_root: Path
+) -> list[tuple[str, str]]:
     count = int(environment.get("GIT_CONFIG_COUNT", "0"))
     overrides = [
         (environment[f"GIT_CONFIG_KEY_{index}"], environment[f"GIT_CONFIG_VALUE_{index}"])
         for index in range(count)
     ]
     overrides.extend(_submodule_ignore_overrides(actual_root, environment))
+    return overrides
+
+
+def _build_code_shell_git_environment(
+    environment: dict[str, str], overrides: Sequence[tuple[str, str]]
+) -> dict[str, str]:
     safe_environment = _git_environment(overrides)
     for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"):
         safe_environment[key] = environment[key]
@@ -434,6 +443,14 @@ def _git_environment_for_code_shell(root: str | Path) -> dict[str, str]:
         for key, value in safe_environment.items()
         if key in fixed_keys or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
     }
+
+
+def _git_environment_for_code_shell(root: str | Path) -> dict[str, str]:
+    """Return host-owned Git safeguards for a code-task Shell child."""
+    root_path = Path(root).resolve(strict=True)
+    environment, actual_root = _admit_code_shell_repository(root_path)
+    overrides = _code_shell_git_config_overrides(environment, actual_root)
+    return _build_code_shell_git_environment(environment, overrides)
 
 
 CODE_PHASE_TERMINALS = frozenset(
