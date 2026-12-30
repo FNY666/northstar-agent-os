@@ -52,6 +52,7 @@ mod e1000;
 mod e1000_test;
 mod ipv4_fragment;
 mod network;
+mod nvme;
 #[cfg(northstar_fat16_boot)]
 mod os_network;
 mod pci;
@@ -2281,6 +2282,7 @@ fn boot_user_elf_bytes() -> Option<&'static [u8]> {
 enum StorageBackend {
     Ata,
     Virtio,
+    Nvme,
 }
 
 #[cfg(any(northstar_fat16_boot, northstar_fat32_test))]
@@ -2291,6 +2293,7 @@ static mut STORAGE_BACKEND: StorageBackend = StorageBackend::Ata;
 enum StorageError {
     Ata(AtaError),
     Virtio(virtio_blk::Error),
+    Nvme(nvme::Error),
 }
 
 #[cfg(any(northstar_fat16_boot, northstar_fat32_test))]
@@ -2299,6 +2302,7 @@ impl StorageError {
         match self {
             Self::Ata(error) => error.as_str(),
             Self::Virtio(error) => error.as_str(),
+            Self::Nvme(error) => error.as_str(),
         }
     }
 }
@@ -2326,6 +2330,7 @@ impl fat16::SectorDevice for AtaFatDisk {
             StorageBackend::Virtio => {
                 virtio_blk::read_sector(lba, sector).map_err(StorageError::Virtio)
             }
+            StorageBackend::Nvme => nvme::read_sector(lba, sector).map_err(StorageError::Nvme),
         }
     }
 
@@ -2339,6 +2344,7 @@ impl fat16::SectorDevice for AtaFatDisk {
             StorageBackend::Virtio => {
                 virtio_blk::write_sector(lba, sector).map_err(StorageError::Virtio)
             }
+            StorageBackend::Nvme => nvme::write_sector(lba, sector).map_err(StorageError::Nvme),
         }
     }
 
@@ -2348,6 +2354,7 @@ impl fat16::SectorDevice for AtaFatDisk {
             StorageBackend::Virtio => {
                 virtio_blk::read_sectors(lba, buffer).map_err(StorageError::Virtio)
             }
+            StorageBackend::Nvme => nvme::read_sectors(lba, buffer).map_err(StorageError::Nvme),
         }
     }
 
@@ -2357,6 +2364,7 @@ impl fat16::SectorDevice for AtaFatDisk {
             StorageBackend::Virtio => {
                 virtio_blk::write_sectors(lba, buffer).map_err(StorageError::Virtio)
             }
+            StorageBackend::Nvme => nvme::write_sectors(lba, buffer).map_err(StorageError::Nvme),
         }
     }
 
@@ -2364,6 +2372,7 @@ impl fat16::SectorDevice for AtaFatDisk {
         match unsafe { addr_of!(STORAGE_BACKEND).read() } {
             StorageBackend::Ata => ata_pio::flush_cache().map_err(StorageError::Ata),
             StorageBackend::Virtio => virtio_blk::flush().map_err(StorageError::Virtio),
+            StorageBackend::Nvme => nvme::flush().map_err(StorageError::Nvme),
         }
     }
 }
@@ -2386,12 +2395,39 @@ fn initialize_storage_device() -> Result<DeviceInfo, StorageError> {
                 sector_count: info.sector_count,
             })
         }
-        Ok(None) => {
-            unsafe { addr_of_mut!(STORAGE_BACKEND).write(StorageBackend::Ata) };
-            let info = initialize_ata_primary_master().map_err(StorageError::Ata)?;
-            serial_write(b"NORTHSTAR_STORAGE_BACKEND_READY kind=ata_pio\r\n");
-            Ok(info)
-        }
+        Ok(None) => match unsafe { nvme::discover_and_initialize(map_pci_mmio) } {
+            Ok(Some(info)) => {
+                unsafe { addr_of_mut!(STORAGE_BACKEND).write(StorageBackend::Nvme) };
+                serial_write(b"NORTHSTAR_NVME_READY bdf=");
+                serial_write_u32(info.pci.bus as u32);
+                serial_write_byte(b':');
+                serial_write_u32(info.pci.device as u32);
+                serial_write_byte(b'.');
+                serial_write_u32(info.pci.function as u32);
+                serial_write(b" nsid=");
+                serial_write_u32(info.namespace_id);
+                serial_write(b" sectors=");
+                serial_write_u32(info.sector_count);
+                serial_write(b" sector_bytes=512 flush=enabled queue=admin8+io8 poll=1\r\n");
+                Ok(DeviceInfo {
+                    sector_count: info.sector_count,
+                })
+            }
+            Ok(None) => {
+                unsafe { addr_of_mut!(STORAGE_BACKEND).write(StorageBackend::Ata) };
+                let info = initialize_ata_primary_master().map_err(StorageError::Ata)?;
+                serial_write(b"NORTHSTAR_STORAGE_BACKEND_READY kind=ata_pio\r\n");
+                Ok(info)
+            }
+            Err(error) => {
+                serial_write(b"NORTHSTAR_NVME_INIT_ERROR reason=");
+                serial_write(error.as_str().as_bytes());
+                serial_write(b" code=");
+                serial_write_u32(error.code() as u32);
+                serial_write(b"\r\n");
+                Err(StorageError::Nvme(error))
+            }
+        },
         Err(error) => {
             serial_write(b"NORTHSTAR_VIRTIO_BLK_INIT_ERROR reason=");
             serial_write(error.as_str().as_bytes());
@@ -9104,6 +9140,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
     if root_completed && untrusted_completed && no_unexpected_fault {
         serial_write(b"NORTHSTAR_FAT32_USER_ABI_KERNEL_OK root_exit=0 untrusted_exit=0 root_authorized=1 untrusted_denied=1 fault=0 virtio_flushes=");
         serial_write_u32(virtio_blk::flush_count());
+        serial_write(b" nvme_flushes=");
+        serial_write_u32(nvme::flush_count());
         serial_write(b"\r\n");
         exit_qemu(0x10);
     }

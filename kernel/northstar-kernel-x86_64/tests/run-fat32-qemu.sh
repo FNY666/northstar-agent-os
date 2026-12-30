@@ -7,6 +7,7 @@ QEMU=${QEMU:-qemu-system-x86_64}
 TIMEOUT=${NORTHSTAR_QEMU_TIMEOUT:-30s}
 FAT32_USER_ABI_TEST=${NORTHSTAR_FAT32_USER_ABI_TEST:-0}
 VIRTIO_BLK_TEST=${NORTHSTAR_VIRTIO_BLK_TEST:-0}
+NVME_BLK_TEST=${NORTHSTAR_NVME_BLK_TEST:-0}
 case "$FAT32_USER_ABI_TEST" in
   0|1) ;;
   *) echo "NORTHSTAR_FAT32_USER_ABI_TEST must be 0 or 1" >&2; exit 1 ;;
@@ -15,6 +16,18 @@ case "$VIRTIO_BLK_TEST" in
   0|1) ;;
   *) echo "NORTHSTAR_VIRTIO_BLK_TEST must be 0 or 1" >&2; exit 1 ;;
 esac
+case "$NVME_BLK_TEST" in
+  0|1) ;;
+  *) echo "NORTHSTAR_NVME_BLK_TEST must be 0 or 1" >&2; exit 1 ;;
+esac
+if [ "$VIRTIO_BLK_TEST" = 1 ] && [ "$NVME_BLK_TEST" = 1 ]; then
+  echo "VirtIO and NVMe test modes are mutually exclusive" >&2
+  exit 1
+fi
+if [ "$NVME_BLK_TEST" = 1 ] && [ "$FAT32_USER_ABI_TEST" != 1 ]; then
+  echo "NVMe BIOS/QEMU persistence requires NORTHSTAR_FAT32_USER_ABI_TEST=1" >&2
+  exit 1
+fi
 trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
 
 for tool in "$QEMU" timeout python3 sha256sum; do
@@ -27,6 +40,7 @@ done
 unset NORTHSTAR_USER_ELF NORTHSTAR_FAT16_BOOT NORTHSTAR_FAT16_TEST \
   NORTHSTAR_FAT16_USER_ABI_TEST NORTHSTAR_FAT16_PROCESS_TEST \
   NORTHSTAR_FAT32_TEST NORTHSTAR_FAT32_USER_ABI_TEST \
+  NORTHSTAR_NVME_BLK_TEST \
   NORTHSTAR_ATA_PIO_TEST NORTHSTAR_TIMER_PREEMPTION_TEST \
   NORTHSTAR_IDLE_TASK_TEST NORTHSTAR_PROCESS_LIFECYCLE_TEST \
   NORTHSTAR_USER_FAULT_TEST NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST \
@@ -46,6 +60,55 @@ fi
 FLOPPY="$BUILD_DIR/build/northstar-kernel.img"
 DISK="$BUILD_DIR/fat32-primary-master.raw"
 SERIAL="$BUILD_DIR/kernel.serial"
+run_fat32_bios() {
+  disk_path=$1
+  serial_path=$2
+  if [ "$NVME_BLK_TEST" = 1 ]; then
+    timeout "$TIMEOUT" "$QEMU" \
+      -machine pc,accel=tcg \
+      -cpu max \
+      -m 64M \
+      -drive "file=$FLOPPY,format=raw,if=floppy" \
+      -drive "file=$disk_path,format=raw,if=none,id=northstar_nvme,cache=writeback" \
+      -device nvme,drive=northstar_nvme,serial=NORTHSTAR-TEST-00001 \
+      -boot order=a \
+      -serial "file:$serial_path" \
+      -monitor none \
+      -display none \
+      -no-reboot \
+      -no-shutdown \
+      -device isa-debug-exit,iobase=0xf4,iosize=0x04
+  elif [ "$VIRTIO_BLK_TEST" = 1 ]; then
+    timeout "$TIMEOUT" "$QEMU" \
+      -machine pc,accel=tcg \
+      -cpu max \
+      -m 64M \
+      -drive "file=$FLOPPY,format=raw,if=floppy" \
+      -drive "file=$disk_path,format=raw,if=none,id=northstar_disk,cache=writeback" \
+      -device virtio-blk-pci,drive=northstar_disk,disable-legacy=on \
+      -boot order=a \
+      -serial "file:$serial_path" \
+      -monitor none \
+      -display none \
+      -no-reboot \
+      -no-shutdown \
+      -device isa-debug-exit,iobase=0xf4,iosize=0x04
+  else
+    timeout "$TIMEOUT" "$QEMU" \
+      -machine pc,accel=tcg \
+      -cpu max \
+      -m 64M \
+      -drive "file=$FLOPPY,format=raw,if=floppy" \
+      -drive "file=$disk_path,format=raw,if=ide,index=0" \
+      -boot order=a \
+      -serial "file:$serial_path" \
+      -monitor none \
+      -display none \
+      -no-reboot \
+      -no-shutdown \
+      -device isa-debug-exit,iobase=0xf4,iosize=0x04
+  fi
+}
 python3 - "$DISK" "$FAT32_USER_ABI_TEST" <<'PY'
 from pathlib import Path
 import struct
@@ -234,36 +297,7 @@ PY
 
 BEFORE=$(sha256sum "$DISK" | awk '{print $1}')
 set +e
-if [ "$VIRTIO_BLK_TEST" = 1 ]; then
-  timeout "$TIMEOUT" "$QEMU" \
-    -machine pc,accel=tcg \
-    -cpu max \
-    -m 64M \
-    -drive "file=$FLOPPY,format=raw,if=floppy" \
-    -drive "file=$DISK,format=raw,if=none,id=northstar_disk,cache=writeback" \
-    -device virtio-blk-pci,drive=northstar_disk,disable-legacy=on \
-    -boot order=a \
-    -serial "file:$SERIAL" \
-    -monitor none \
-    -display none \
-    -no-reboot \
-    -no-shutdown \
-    -device isa-debug-exit,iobase=0xf4,iosize=0x04
-else
-  timeout "$TIMEOUT" "$QEMU" \
-    -machine pc,accel=tcg \
-    -cpu max \
-    -m 64M \
-    -drive "file=$FLOPPY,format=raw,if=floppy" \
-    -drive "file=$DISK,format=raw,if=ide,index=0" \
-    -boot order=a \
-    -serial "file:$SERIAL" \
-    -monitor none \
-    -display none \
-    -no-reboot \
-    -no-shutdown \
-    -device isa-debug-exit,iobase=0xf4,iosize=0x04
-fi
+run_fat32_bios "$DISK" "$SERIAL"
 STATUS=$?
 set -e
 
@@ -273,7 +307,12 @@ if [ "$STATUS" -ne 33 ]; then
   echo "QEMU FAT32 BIOS test exited with status $STATUS (expected 33)" >&2
   exit 1
 fi
-if [ "$VIRTIO_BLK_TEST" = 1 ]; then
+if [ "$NVME_BLK_TEST" = 1 ]; then
+  if ! grep -Fq 'NORTHSTAR_NVME_READY' "$SERIAL"; then
+    echo "NVMe-only controller did not initialize" >&2
+    exit 1
+  fi
+elif [ "$VIRTIO_BLK_TEST" = 1 ]; then
   if ! grep -Fq 'NORTHSTAR_VIRTIO_BLK_READY' "$SERIAL"; then
     echo "modern-only VirtIO block device did not initialize" >&2
     exit 1
@@ -297,6 +336,10 @@ if [ "$FAT32_USER_ABI_TEST" = 1 ]; then
   done
   if [ "$VIRTIO_BLK_TEST" = 1 ] && ! grep -Eq 'virtio_flushes=[1-9][0-9]*' "$SERIAL"; then
     echo "FAT32 user ABI mutation did not complete any VirtIO FLUSH requests" >&2
+    exit 1
+  fi
+  if [ "$NVME_BLK_TEST" = 1 ] && ! grep -Eq 'nvme_flushes=[1-9][0-9]*' "$SERIAL"; then
+    echo "FAT32 user ABI mutation did not complete any NVMe FLUSH requests" >&2
     exit 1
   fi
 else
@@ -569,19 +612,7 @@ PY
 
   SERIAL_SECOND="$BUILD_DIR/fat32-user-abi-second-boot.serial"
   set +e
-  timeout "$TIMEOUT" "$QEMU" \
-    -machine pc,accel=tcg \
-    -cpu max \
-    -m 64M \
-    -drive "file=$FLOPPY,format=raw,if=floppy" \
-    -drive "file=$DISK,format=raw,if=ide,index=0" \
-    -boot order=a \
-    -serial "file:$SERIAL_SECOND" \
-    -monitor none \
-    -display none \
-    -no-reboot \
-    -no-shutdown \
-    -device isa-debug-exit,iobase=0xf4,iosize=0x04
+  run_fat32_bios "$DISK" "$SERIAL_SECOND"
   STATUS_SECOND=$?
   set -e
 
@@ -688,19 +719,7 @@ print(f"Prepared {scenario} BIOS failure fixture: {path}")
 PY
     BEFORE_CASE=$(sha256sum "$CASE_DISK" | awk '{print $1}')
     set +e
-    timeout "$TIMEOUT" "$QEMU" \
-      -machine pc,accel=tcg \
-      -cpu max \
-      -m 64M \
-      -drive "file=$FLOPPY,format=raw,if=floppy" \
-      -drive "file=$CASE_DISK,format=raw,if=ide,index=0" \
-      -boot order=a \
-      -serial "file:$CASE_SERIAL" \
-      -monitor none \
-      -display none \
-      -no-reboot \
-      -no-shutdown \
-      -device isa-debug-exit,iobase=0xf4,iosize=0x04
+    run_fat32_bios "$CASE_DISK" "$CASE_SERIAL"
     STATUS_CASE=$?
     set -e
     if [ "$STATUS_CASE" -ne 33 ]; then
@@ -806,19 +825,7 @@ print(f"Prepared BIOS pending-journal recovery fixture: {path} cluster={cluster}
 PY
 
 set +e
-timeout "$TIMEOUT" "$QEMU" \
-  -machine pc,accel=tcg \
-  -cpu max \
-  -m 64M \
-  -drive "file=$FLOPPY,format=raw,if=floppy" \
-  -drive "file=$RECOVERY_DISK,format=raw,if=ide,index=0" \
-  -boot order=a \
-  -serial "file:$RECOVERY_SERIAL" \
-  -monitor none \
-  -display none \
-  -no-reboot \
-  -no-shutdown \
-  -device isa-debug-exit,iobase=0xf4,iosize=0x04
+run_fat32_bios "$RECOVERY_DISK" "$RECOVERY_SERIAL"
 STATUS_RECOVERY=$?
 set -e
 
