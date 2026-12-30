@@ -1,8 +1,8 @@
-# FAT32 crash consistency: one-entry redo recovery
+# FAT32 crash recovery: mirrored-FAT redo and FSInfo rebuild
 
 ## Why this capability
 
-The previous read-back milestone could detect a sector mismatch visible through the read path at verification time, but it could not make updates to both FAT copies atomic or prove stable-media persistence. The Host cut matrix exposed mirrored-FAT divergence after interrupted writes. Public filesystem literature explains why a multi-write metadata operation needs a recoverable ordering contract: [OSTEP’s crash-consistency chapter](https://pages.cs.wisc.edu/~remzi/OSTEP/file-journaling.pdf) describes interruption between related on-disk updates, and the [OSDev journaling overview](https://wiki.osdev.org/Journaling) emphasizes write-ahead ordering and idempotent replay. This milestone therefore adds a deliberately narrow, opt-in redo record for one mirrored FAT32 entry at a time, rather than claiming whole-operation transactions.
+The previous milestone made a single mirrored FAT32 FAT-entry update replayable, but the crash matrix still found five primary/backup FSInfo disagreements. FSInfo's free-cluster count and next-free value are advisory hints: the [FAT specification](https://academy.cba.mit.edu/classes/networking_communications/SD/FAT.pdf) says they must be validated at mount and need not be kept consistent. Northstar can therefore safely reconstruct them from the FAT rather than trusting stale on-disk values. Crash-consistency research also documents that metadata operations can persist only partially and that rename atomicity bugs can lose or duplicate names ([FLYTRAP study](https://arxiv.org/html/2204.06066v1)).
 
 ## On-disk contract and recovery
 
@@ -11,9 +11,9 @@ On an opted-in FAT32 volume, three BPB-reserved sectors are used relative to the
 - Sectors 2 and 3 contain identical, checksummed `NSFATJNL` version-1 markers. The marker names relative sector 4 as the record sector.
 - Sector 4 is either all zero (clean) or a checksummed `NSJREC01` prepared record. The record identifies one FAT sector, a four-byte entry offset, and the new low 28-bit FAT value.
 
-For an update, the kernel writes and reads back the redo record before changing either FAT copy. Recovery applies the recorded low 28 bits to each copy independently, retains each copy’s own high nibble, reads back the writes, and clears the record only after both copies match. Replaying the same record is idempotent. A one-sided/mismatched marker, a marker that retains `NSFATJNL` but fails validation, or an invalid pending record fails closed with `Fat32JournalCorrupt`. If neither marker validates, the kernel probes sector 4 for the `NSJREC01` signature so a pending record is not silently ignored when both marker signatures were lost. Otherwise an unmarked FAT32 volume follows the legacy path and reserved sectors are not written.
+At mount, the kernel first replays a pending redo record idempotently into every FAT copy, preserving each copy's reserved high nibble. It then scans all valid cluster entries, checks mirrored FAT low bits agree, and derives the exact free-cluster count and first free cluster. Before writing FSInfo, a FAT mirror mismatch fails mount with `InvalidFatTable` and leaves both FSInfo sectors untouched. The kernel refreshes the primary and BPB-located backup FSInfo sectors; structurally invalid sectors are rebuilt with standard signatures and reserved bytes zeroed. Only changed sectors are written, through the existing write/read-back verification path. If power is lost between the FSInfo writes, the next mount rescans the FAT and repeats the repair.
 
-This is a one-entry journal: an individual FAT entry update is recoverable, but a sequence that changes several FAT entries or also updates directories/FSInfo is not one atomic transaction. The layout and opt-in marker are part of the volume-format contract; it is not an automatic conversion of existing volumes.
+The recovery behavior is opt-in: unmarked FAT32 volumes retain the legacy mount path and their reserved sectors remain untouched. A volume without a configured FSInfo sector needs no FSInfo repair.
 
 ## Verification
 
@@ -23,18 +23,18 @@ Run the deterministic Host crash matrix from `kernel/northstar-kernel-x86_64`:
 sh tests/run-fat32-crash-tests.sh
 ```
 
-The current suite passes 64 tests. Its seven-operation matrix cuts power at all 72 sector-write boundaries and independently remounts every snapshot. A pending redo record is replayed at 36 cut points; the remounted FAT mirrors have zero low-bit divergence across the matrix. The suite also checks dropped writes, reported write errors, corrupt journals, compatibility with unmarked volumes, preservation of different high nibbles, and operation-specific results after remount.
+The suite passes 65 tests. Its seven-operation matrix cuts power at all 72 sector-write boundaries and independently remounts every snapshot. A pending redo record is replayed at 36 cut points; remounted mirrored-FAT divergence and primary/backup FSInfo disagreement are both zero. A dedicated test injects power loss after each of the two FSInfo repair writes for both stale-valid and structurally invalid starting copies, then checks exact FAT-derived values, idempotent remount, and fail-closed behavior on an unrelated FAT mirror mismatch.
 
-The BIOS/QEMU runner also constructs a pending record with deliberately divergent FAT copies, cold-boots the kernel, and checks the disk image afterward:
+Run the BIOS/QEMU test:
 
 ```sh
 sh tests/run-fat32-qemu.sh
 ```
 
-That scenario verifies BIOS-time replay before the volume test runs, equality of all mirrored FAT low bits, independent high-nibble preservation, and clearing of the redo record. The optional user-ABI path is available through `NORTHSTAR_FAT32_USER_ABI_TEST=1 sh tests/run-fat32-qemu.sh`.
+Its pending-redo image deliberately gives the two FSInfo copies different stale values. A real BIOS boot through QEMU replays the FAT entry first; the test then checks all mirrored FAT low bits, per-copy high-nibble preservation, the cleared record, valid FSInfo signatures, and exact rebuilt count/first-free values from the resulting FAT. The optional user-ABI path is available through `NORTHSTAR_FAT32_USER_ABI_TEST=1 sh tests/run-fat32-qemu.sh`.
 
 ## Remaining limits
 
-The Host matrix still observes five primary/backup FSInfo disagreement cut points and one rename cut where both names are visible. A cross-sector long-filename create can leave orphan VFAT slots; deletion can leave unreachable allocated clusters; and a torn directory sector is detected by the strict auditor but is not repaired. None of these structures is covered by the single-entry redo record, so FAT32 mutations as a whole are not crash-atomic or fully crash-safe.
+This does not make a multi-entry FAT32 operation crash-atomic. The known rename cut where both names are visible remains; cross-sector long-filename creation can leave orphan VFAT slots; and torn directory sectors are detected by the strict auditor but are not repaired. The mount-time FSInfo scan is proportional to the FAT size.
 
-The journal uses the existing sector write/read-back verification path. As the [Linux block writeback-cache documentation](https://docs.kernel.org/block/writeback_cache_control.html) explains, a successful read-back is distinct from a cache flush or Force Unit Access (FUA) durability guarantee. This driver does not currently expose a durable flush/FUA contract, so the implementation does not claim that an acknowledged record or FAT write has reached nonvolatile media. If all marker and record signatures are lost together, the on-disk opt-in cannot be identified. BIOS/QEMU cold boots test the kernel’s replay path on an image; they are not a physical-device power-loss guarantee. QEMU’s [blkdebug documentation](https://www.qemu.org/docs/master/devel/testing/blkdebug.html) describes request-level I/O error injection, while this milestone’s cut matrix injects deterministic Host writes and the BIOS test boots a prebuilt pending-record image.
+The journal uses sector write/read-back verification. A successful read-back is distinct from a cache flush or Force Unit Access durability guarantee, so this driver still does not claim that acknowledged writes reached nonvolatile media. BIOS/QEMU validates the boot and replay path against an image, not physical-device power-loss persistence.

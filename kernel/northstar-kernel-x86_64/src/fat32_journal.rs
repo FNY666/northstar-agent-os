@@ -62,7 +62,8 @@ impl Volume {
         }
         let record_lba = self.absolute_lba(JOURNAL_RECORD_RELATIVE_LBA)?;
         self.journal = Some(JournalLayout { record_lba });
-        self.replay_fat32_journal(device)
+        self.replay_fat32_journal(device)?;
+        self.reconcile_fsinfo_after_recovery(device)
     }
 
     pub(super) fn journaled_fat_entry<D: SectorDevice>(

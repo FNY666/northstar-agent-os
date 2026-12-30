@@ -2909,6 +2909,94 @@ impl Volume {
         clean
     }
 
+    /// Rebuild configured FSInfo hints from the authoritative mirrored FAT after redo replay.
+    /// A second power cut during the two sector writes is harmless: the next mount scans again.
+    pub(super) fn reconcile_fsinfo_after_recovery<D: SectorDevice>(
+        &self,
+        device: &mut D,
+    ) -> Result<(), Error<D::Error>> {
+        let Some(primary_relative) = self.fs_info_sector else {
+            return Ok(());
+        };
+        let (free_count, next_free) = self.scan_fsinfo_values(device)?;
+        let primary_lba = self.absolute_lba(primary_relative)?;
+        let mut lbas = [primary_lba; 2];
+        let mut count = 1usize;
+        if let Some(backup_relative) = self.backup_fs_info_sector {
+            let backup_lba = self.absolute_lba(backup_relative)?;
+            if backup_lba != primary_lba {
+                lbas[count] = backup_lba;
+                count += 1;
+            }
+        }
+
+        for &lba in &lbas[..count] {
+            let mut original = [0u8; SECTOR_SIZE];
+            self.read_absolute(device, lba, &mut original)?;
+            let mut updated = if self.fsinfo_sector_is_valid(&original) {
+                original
+            } else {
+                let mut rebuilt = [0u8; SECTOR_SIZE];
+                rebuilt[0..4].copy_from_slice(&FAT32_FSINFO_LEAD.to_le_bytes());
+                rebuilt[484..488].copy_from_slice(&FAT32_FSINFO_STRUCT.to_le_bytes());
+                rebuilt[508..512].copy_from_slice(&FAT32_FSINFO_TRAIL.to_le_bytes());
+                rebuilt
+            };
+            updated[488..492].copy_from_slice(&free_count.to_le_bytes());
+            updated[492..496].copy_from_slice(&next_free.to_le_bytes());
+            if updated != original {
+                self.write_absolute(device, lba, &updated)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_fsinfo_values<D: SectorDevice>(
+        &self,
+        device: &mut D,
+    ) -> Result<(u32, u32), Error<D::Error>> {
+        let mut free_count = 0u32;
+        let mut next_free = FAT32_FSINFO_UNKNOWN;
+        for sector_index in 0..self.sectors_per_fat {
+            let first_relative = self
+                .fat_start
+                .checked_add(sector_index)
+                .ok_or(Error::InvalidGeometry)?;
+            let mut first = [0u8; SECTOR_SIZE];
+            self.read_absolute(device, self.absolute_lba(first_relative)?, &mut first)?;
+            let mut second = [0u8; SECTOR_SIZE];
+            if self.fat_count == 2 {
+                let second_relative = self
+                    .fat_start
+                    .checked_add(self.sectors_per_fat)
+                    .and_then(|value| value.checked_add(sector_index))
+                    .ok_or(Error::InvalidGeometry)?;
+                self.read_absolute(device, self.absolute_lba(second_relative)?, &mut second)?;
+            }
+            for entry_index in 0..SECTOR_SIZE / 4 {
+                let cluster = sector_index
+                    .checked_mul((SECTOR_SIZE / 4) as u32)
+                    .and_then(|base| base.checked_add(entry_index as u32))
+                    .ok_or(Error::InvalidFatTable)?;
+                if cluster < 2 || cluster > self.max_cluster() {
+                    continue;
+                }
+                let offset = entry_index * 4;
+                let value = read_u32(&first, offset) & FAT32_ENTRY_MASK;
+                if self.fat_count == 2 && value != (read_u32(&second, offset) & FAT32_ENTRY_MASK) {
+                    return Err(Error::InvalidFatTable);
+                }
+                if value == 0 {
+                    free_count = free_count.checked_add(1).ok_or(Error::InvalidGeometry)?;
+                    if next_free == FAT32_FSINFO_UNKNOWN {
+                        next_free = cluster;
+                    }
+                }
+            }
+        }
+        Ok((free_count, next_free))
+    }
+
     fn read_valid_fsinfo<D: SectorDevice>(
         &self,
         device: &mut D,

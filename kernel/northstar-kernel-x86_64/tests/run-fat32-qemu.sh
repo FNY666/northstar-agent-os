@@ -744,6 +744,12 @@ struct.pack_into("<I", record, sector_size - 4, zlib.crc32(record[:sector_size -
 for relative_lba, payload in ((2, marker), (3, marker), (4, record)):
     start = (volume_start + relative_lba) * sector_size
     image[start:start + sector_size] = payload
+# The two FSInfo copies are valid but stale and disagree. Mount recovery must
+# replay the FAT record first, then rebuild both hints from the repaired FAT.
+for relative_lba, free_count, next_free in ((1, 0, 2), (7, 1, 4)):
+    offset = (volume_start + relative_lba) * sector_size
+    struct.pack_into("<I", image, offset + 488, free_count)
+    struct.pack_into("<I", image, offset + 492, next_free)
 path.write_bytes(image)
 print(f"Prepared BIOS pending-journal recovery fixture: {path} cluster={cluster} offset={entry_offset}")
 PY
@@ -828,10 +834,34 @@ for offset in range(0, fat_bytes, 4):
     second = struct.unpack_from("<I", fat_copies[1], offset)[0] & 0x0FFFFFFF
     if first != second:
         raise SystemExit(f"FAT mirror low bits differ after BIOS recovery at byte offset {offset}: 0x{first:08x} != 0x{second:08x}")
+free_count = 0
+next_free = 0xFFFFFFFF
+for cluster in range(2, 65_527):
+    value = struct.unpack_from("<I", fat_copies[0], cluster * 4)[0] & 0x0FFFFFFF
+    if value == 0:
+        free_count += 1
+        if next_free == 0xFFFFFFFF:
+            next_free = cluster
+for relative_lba in (1, 7):
+    fsinfo = image[(volume_start + relative_lba) * sector_size:
+                   (volume_start + relative_lba + 1) * sector_size]
+    signatures = (
+        struct.unpack_from("<I", fsinfo, 0)[0],
+        struct.unpack_from("<I", fsinfo, 484)[0],
+        struct.unpack_from("<I", fsinfo, 508)[0],
+    )
+    values = (
+        struct.unpack_from("<I", fsinfo, 488)[0],
+        struct.unpack_from("<I", fsinfo, 492)[0],
+    )
+    if signatures != (0x41615252, 0x61417272, 0xAA550000):
+        raise SystemExit(f"FSInfo signatures are invalid after BIOS recovery at LBA {volume_start + relative_lba}: {signatures!r}")
+    if values != (free_count, next_free):
+        raise SystemExit(f"FSInfo at LBA {volume_start + relative_lba} was not rebuilt from the FAT: {values!r} expected {(free_count, next_free)!r}")
 cluster_offset = 4 * 4
 first_value = struct.unpack_from("<I", fat_copies[0], cluster_offset)[0]
 second_value = struct.unpack_from("<I", fat_copies[1], cluster_offset)[0]
 if first_value != 0xAFFFFFFF or second_value != 0xBFFFFFFF:
     raise SystemExit(f"journal replay failed to retain each FAT copy's high nibble: 0x{first_value:08x}, 0x{second_value:08x}")
-print("FAT32 BIOS/QEMU pending redo replay verified: mirror low bits equal, per-copy high nibbles preserved, record cleared")
+print(f"FAT32 BIOS/QEMU pending redo + FSInfo recovery verified: mirror low bits equal, per-copy high nibbles preserved, record cleared, fsinfo_free={free_count}, fsinfo_next={next_free}")
 PY

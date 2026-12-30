@@ -951,6 +951,10 @@ fn crash_cut_matrix_remounts_and_audits_every_mutation_write() {
         mirror_divergence_cuts, 0,
         "journal recovery must eliminate every mirrored-FAT mismatch after remount"
     );
+    assert_eq!(
+        fsinfo_mismatch_cuts, 0,
+        "mount recovery must rebuild every configured FSInfo copy from the FAT"
+    );
     assert!(
         recovered_journal_cuts > 0,
         "the crash matrix must cut after at least one durable redo record"
@@ -1032,6 +1036,67 @@ fn unmarked_fat32_volume_keeps_reserved_sectors_untouched_on_mount() {
     Volume::mount(&mut disk).expect("ordinary FAT32 without the opt-in marker still mounts");
 
     assert_eq!(disk.sectors, before.sectors);
+}
+
+#[test]
+fn fsinfo_rebuild_survives_every_mount_repair_write_and_fails_closed_on_fat_mismatch() {
+    for corrupt_backup in [false, true] {
+        let mut base = format_disk();
+        put_fsinfo(&mut base, 1, 0, MAX_CLUSTER);
+        if corrupt_backup {
+            base.set_sector(7, [0xa5; SECTOR_SIZE]);
+        } else {
+            put_fsinfo(&mut base, 7, 1, 4);
+        }
+
+        for cut in 1..=2 {
+            let mut interrupted = InjectedDisk::new(base.clone(), Injection::CrashAfter(cut));
+            let result = catch_unwind(AssertUnwindSafe(|| Volume::mount(&mut interrupted)));
+            assert!(
+                result.is_err(),
+                "FSInfo repair write {cut} did not cut power"
+            );
+            assert_eq!(interrupted.writes, cut);
+
+            let mut recovered = interrupted.disk;
+            let volume = Volume::mount(&mut recovered)
+                .expect("a second mount must finish the interrupted FSInfo repair");
+            let report = audit(&recovered);
+            assert!(
+                report.violations.is_empty(),
+                "repaired FSInfo is invalid: {report:?}"
+            );
+            assert!(
+                !report.differing_fsinfo,
+                "FSInfo copies still disagree: {report:?}"
+            );
+            for lba in [1, 7] {
+                let sector = recovered.sector(lba);
+                assert_eq!(
+                    u32::from_le_bytes(sector[488..492].try_into().unwrap()),
+                    CLUSTERS - 1
+                );
+                assert_eq!(u32::from_le_bytes(sector[492..496].try_into().unwrap()), 3);
+            }
+            assert!(volume.stat_path(&mut recovered, "").is_ok());
+
+            let mut idempotent = InjectedDisk::new(recovered, Injection::None);
+            Volume::mount(&mut idempotent).expect("repaired FSInfo remains mountable");
+            assert_eq!(idempotent.writes, 0, "a clean remount rewrote FSInfo");
+        }
+    }
+
+    let mut mismatched_fat = format_disk();
+    put_fsinfo(&mut mismatched_fat, 1, 0, MAX_CLUSTER);
+    put_fsinfo(&mut mismatched_fat, 7, 1, 4);
+    mismatched_fat.set_fat(1, 34, EOC_MAX);
+    let before = mismatched_fat.clone();
+    assert!(matches!(
+        Volume::mount(&mut mismatched_fat),
+        Err(Error::InvalidFatTable)
+    ));
+    assert_eq!(mismatched_fat.sector(1), before.sector(1));
+    assert_eq!(mismatched_fat.sector(7), before.sector(7));
 }
 
 #[test]
