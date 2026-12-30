@@ -690,11 +690,19 @@ class LeaseRevocationTests(unittest.TestCase):
         ctx = self.context(refresh=0.05)
         first, _ = self.allowed(ctx)
         LeaseTable(ctx.lease_table.path).revoke(first["lease_id"], "oracle")
-        started = time.monotonic()
-        time.sleep(0.06)
-        response, dial = self.allowed(ctx, request_id="r-backstop", lease_id=first["lease_id"])
-        self.assertLess(time.monotonic() - started, 0.15)
+        # Advance only the lease-cache clock. Wall-clock scheduling latency is
+        # irrelevant: the invariant is that the stale cache triggers a table
+        # read before the next request can dial.
+        ctx._lease_refreshed_at = 0.0
+        with (
+            mock.patch.object(egress_sidecar.time, "monotonic", return_value=0.06),
+            mock.patch.object(ctx.lease_table, "read", wraps=ctx.lease_table.read) as table_read,
+        ):
+            response, dial = self.allowed(
+                ctx, request_id="r-backstop", lease_id=first["lease_id"]
+            )
         self.assertEqual(response["deny_code"], "lease_revoked")
+        table_read.assert_called_once_with()
         dial.assert_not_called()
 
     def test_in_flight_write_finishes_then_next_fails(self):

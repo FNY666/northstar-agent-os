@@ -30,7 +30,6 @@ a block on its own.  A clean result still means "no known tripwire fired".
 from __future__ import annotations
 
 import base64
-import binascii
 import html
 import re
 import unicodedata
@@ -160,17 +159,26 @@ def _decode_base64_runs(text: str) -> str | None:
             continue
         padded = candidate + "=" * (-len(candidate) % 4)
         decoded: bytes | None = None
-        for decoder in (base64.b64decode, base64.b32decode, base64.urlsafe_b64decode):
+        try:
+            raw = base64.b64decode(padded, validate=True)
+        except (ValueError, TypeError):
+            raw = b""
+        if raw and all(9 <= byte <= 13 or 32 <= byte <= 126 for byte in raw):
+            decoded = raw
+        if decoded is None:
             try:
-                if decoder is base64.b64decode:
-                    raw = decoder(padded, validate=True)
-                else:
-                    raw = decoder(padded)
-            except (binascii.Error, ValueError, TypeError):
-                continue
+                raw = base64.b32decode(padded)
+            except (ValueError, TypeError):
+                raw = b""
             if raw and all(9 <= byte <= 13 or 32 <= byte <= 126 for byte in raw):
                 decoded = raw
-                break
+        if decoded is None:
+            try:
+                raw = base64.urlsafe_b64decode(padded)
+            except (ValueError, TypeError):
+                raw = b""
+            if raw and all(9 <= byte <= 13 or 32 <= byte <= 126 for byte in raw):
+                decoded = raw
         if decoded is None:
             continue
         parts.append(text[cursor:match.start()])
@@ -455,13 +463,13 @@ def assess(
             "password", "private key",
         )
     ) or (inspection_text.count(".") >= 2 and len(inspection_text) < 16_384)
-    for finding in scan_for_credentials(inspection_text) if credential_candidate else ():
+    for credential_finding in scan_for_credentials(inspection_text) if credential_candidate else ():
         findings.append(
             DefensiveFinding(
                 rule_id="D-SEC-001",
                 category="credential-exposure",
                 severity=100,
-                detail=f"type:{finding.credential_type.value};line:{finding.line_number};value:{finding.masked_value}",
+                detail=f"type:{credential_finding.credential_type.value};line:{credential_finding.line_number};value:{credential_finding.masked_value}",
             )
         )
 

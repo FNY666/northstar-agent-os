@@ -73,6 +73,7 @@ MAX_OUTPUT_BYTES = 512 * 1024
 DEFAULT_MAX_ARGV = 64
 MAX_ARGV_BYTES = 32 * 1024
 DEFAULT_MAX_ENV = 32
+MAX_HOST_ENV_ENTRIES = 256
 MAX_ENV_BYTES = 32 * 1024
 DEFAULT_MAX_MEMORY_BYTES = 2 * 1024 * 1024 * 1024
 MAX_MEMORY_BYTES = DEFAULT_MAX_MEMORY_BYTES
@@ -131,6 +132,10 @@ class SandboxRequest:
     memory_limit_bytes: int = DEFAULT_MAX_MEMORY_BYTES
     file_size_limit_bytes: int = DEFAULT_MAX_FILE_SIZE_BYTES
     env: Mapping[str, str] | None = None
+    #: Host-owned environment controls are kept separate from the caller's
+    #: 32-entry budget. They are validated and applied last so trusted safety
+    #: settings cannot be replaced by payload or session values.
+    host_env: Mapping[str, str] | None = None
     network: bool = False  # reserved: bwrap always unshares net today; True is refused
     seccomp: str = "auto"  # auto (apply when supported) | on (require) | off
     #: Linux capability whitelist for the tool-effect child. ``()`` (the
@@ -461,8 +466,39 @@ def resolve_backend(requested: str, *, capabilities: SandboxCapabilities | None 
     return choice
 
 
-def _scrubbed_env(extra: Mapping[str, str] | None, *, workspace: Path) -> dict[str, str]:
-    """Environment the child may see: no parent secrets, no surprise PATH games."""
+def _validated_env_bytes(
+    values: Mapping[str, str] | None,
+    *,
+    label: str,
+    max_entries: int,
+) -> int:
+    """Validate one isolated environment map and return its UTF-8 byte size."""
+    if values is None:
+        return 0
+    if not isinstance(values, Mapping):
+        raise SandboxError(f"{label} must be a mapping of string keys to string values")
+    if len(values) > max_entries:
+        raise SandboxError(f"{label} exceeds {max_entries} entries")
+    total = 0
+    for key, value in values.items():
+        if not isinstance(key, str) or not key or any(ch in key for ch in "=/\x00"):
+            raise SandboxError(f"invalid env key {key!r}")
+        if not isinstance(value, str) or "\x00" in value:
+            raise SandboxError(f"env {key!r} must be a string without NUL")
+        try:
+            total += len(key.encode("utf-8")) + 1 + len(value.encode("utf-8"))
+        except UnicodeEncodeError as error:
+            raise SandboxError(f"env {key!r} must contain valid UTF-8 text") from error
+    return total
+
+
+def _scrubbed_env(
+    extra: Mapping[str, str] | None,
+    *,
+    workspace: Path,
+    host_extra: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a scrubbed child environment with separate caller/host budgets."""
     path = os.environ.get("PATH") or "/usr/bin:/bin"
     lang = os.environ.get("LANG") or "C.UTF-8"
     env = {
@@ -473,22 +509,25 @@ def _scrubbed_env(extra: Mapping[str, str] | None, *, workspace: Path) -> dict[s
         "TMPDIR": str(workspace / ".northstar" / "tmp"),
         "NORTHSTAR_SANDBOX": "1",
     }
-    if extra:
-        if len(extra) > DEFAULT_MAX_ENV:
-            raise SandboxError(f"env map exceeds {DEFAULT_MAX_ENV} entries")
-        for key, value in extra.items():
-            if not isinstance(key, str) or not key or any(ch in key for ch in "=/\x00"):
-                raise SandboxError(f"invalid env key {key!r}")
-            if not isinstance(value, str) or "\x00" in value:
-                raise SandboxError(f"env {key!r} must be a string without NUL")
-            # Never let a tool payload override the scrub markers or HOME escape.
-            if key in {"HOME", "TMPDIR", "NORTHSTAR_SANDBOX", "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH"}:
+    extra_bytes = _validated_env_bytes(
+        extra, label="env map", max_entries=DEFAULT_MAX_ENV
+    )
+    host_bytes = _validated_env_bytes(
+        host_extra, label="host env map", max_entries=MAX_HOST_ENV_ENTRIES
+    )
+    if extra_bytes + host_bytes > MAX_ENV_BYTES:
+        raise SandboxError(f"combined env total size exceeds {MAX_ENV_BYTES} bytes")
+    reserved = {"HOME", "TMPDIR", "NORTHSTAR_SANDBOX", "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH"}
+    for values in (extra, host_extra):
+        if not values:
+            continue
+        for key, value in values.items():
+            if key in reserved:
                 raise SandboxError(f"env key {key!r} is reserved by the sandbox")
             env[key] = value
     return env
 
-
-def _validate_request(request: SandboxRequest) -> None:
+def _validate_request_arguments_and_environment(request: SandboxRequest) -> None:
     if not request.argv:
         raise SandboxError("argv must not be empty")
     if len(request.argv) > DEFAULT_MAX_ARGV:
@@ -503,51 +542,52 @@ def _validate_request(request: SandboxRequest) -> None:
             raise SandboxError("argv entries must be valid UTF-8 strings") from error
     if total > MAX_ARGV_BYTES:
         raise SandboxError(f"argv total size exceeds {MAX_ARGV_BYTES} bytes")
-    if request.env is not None:
-        if not isinstance(request.env, Mapping):
-            raise SandboxError("env must be a mapping of string keys to string values")
-        if len(request.env) > DEFAULT_MAX_ENV:
-            raise SandboxError(f"env map exceeds {DEFAULT_MAX_ENV} entries")
-        env_bytes = 0
-        for key, value in request.env.items():
-            if not isinstance(key, str) or not key or any(ch in key for ch in "=/\x00"):
-                raise SandboxError(f"invalid env key {key!r}")
-            if not isinstance(value, str) or "\x00" in value:
-                raise SandboxError(f"env {key!r} must be a string without NUL")
-            try:
-                env_bytes += len(key.encode("utf-8")) + 1 + len(value.encode("utf-8"))
-            except UnicodeEncodeError as error:
-                raise SandboxError(f"env {key!r} must contain valid UTF-8 text") from error
-        if env_bytes > MAX_ENV_BYTES:
-            raise SandboxError(f"env total size exceeds {MAX_ENV_BYTES} bytes")
+    env_bytes = _validated_env_bytes(
+        request.env, label="env map", max_entries=DEFAULT_MAX_ENV
+    )
+    host_env_bytes = _validated_env_bytes(
+        request.host_env, label="host env map", max_entries=MAX_HOST_ENV_ENTRIES
+    )
+    if env_bytes + host_env_bytes > MAX_ENV_BYTES:
+        raise SandboxError(f"combined env total size exceeds {MAX_ENV_BYTES} bytes")
+
+
+def _validate_request_integer_limit(name: str, value: object, maximum: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= maximum):
+        raise SandboxError(f"{name} must be an integer in 1..{maximum}")
+
+
+def _validate_request_limits_and_scope(request: SandboxRequest) -> None:
     if request.network:
         raise SandboxError(
             "network=true is not offered yet: the bwrap backend always unshares the network "
             "namespace, and the process backend cannot honestly promise egress control"
         )
-    if isinstance(request.timeout_ms, bool) or not isinstance(request.timeout_ms, int) or not (1 <= request.timeout_ms <= MAX_TIMEOUT_MS):
-        raise SandboxError(f"timeout_ms must be an integer in 1..{MAX_TIMEOUT_MS}")
-    if isinstance(request.max_output_bytes, bool) or not isinstance(request.max_output_bytes, int) or not (1 <= request.max_output_bytes <= MAX_OUTPUT_BYTES):
-        raise SandboxError(f"max_output_bytes must be an integer in 1..{MAX_OUTPUT_BYTES}")
-    if isinstance(request.cpu_limit_seconds, bool) or not isinstance(request.cpu_limit_seconds, int) or not (1 <= request.cpu_limit_seconds <= MAX_CPU_SECONDS):
-        raise SandboxError(f"cpu_limit_seconds must be an integer in 1..{MAX_CPU_SECONDS}")
-    if isinstance(request.memory_limit_bytes, bool) or not isinstance(request.memory_limit_bytes, int) or not (1 <= request.memory_limit_bytes <= MAX_MEMORY_BYTES):
-        raise SandboxError(f"memory_limit_bytes must be an integer in 1..{MAX_MEMORY_BYTES}")
-    if isinstance(request.file_size_limit_bytes, bool) or not isinstance(request.file_size_limit_bytes, int) or not (1 <= request.file_size_limit_bytes <= MAX_FILE_SIZE_BYTES):
-        raise SandboxError(f"file_size_limit_bytes must be an integer in 1..{MAX_FILE_SIZE_BYTES}")
+    for name, value, maximum in (
+        ("timeout_ms", request.timeout_ms, MAX_TIMEOUT_MS),
+        ("max_output_bytes", request.max_output_bytes, MAX_OUTPUT_BYTES),
+        ("cpu_limit_seconds", request.cpu_limit_seconds, MAX_CPU_SECONDS),
+        ("memory_limit_bytes", request.memory_limit_bytes, MAX_MEMORY_BYTES),
+        ("file_size_limit_bytes", request.file_size_limit_bytes, MAX_FILE_SIZE_BYTES),
+    ):
+        _validate_request_integer_limit(name, value, maximum)
     if request.aggregate_resource_scope not in {"off", "systemd"}:
         raise SandboxError("aggregate_resource_scope must be off or systemd")
-    if isinstance(request.max_tasks, bool) or not isinstance(request.max_tasks, int) or not (1 <= request.max_tasks <= MAX_TASKS):
-        raise SandboxError(f"max_tasks must be an integer in 1..{MAX_TASKS}")
+    _validate_request_integer_limit("max_tasks", request.max_tasks, MAX_TASKS)
     if request.aggregate_resource_scope == "systemd":
         if (request.seccomp or "auto").strip().lower() == "off":
-            raise SandboxError("aggregate systemd scopes require seccomp to prevent workload access to the user/session control bus")
+            raise SandboxError(
+                "aggregate systemd scopes require seccomp to prevent workload access to the user/session control bus"
+            )
         from tools.systemd_scope import SystemdScopeError, validate_systemd_scope_host
 
         try:
             validate_systemd_scope_host()
         except SystemdScopeError as error:
             raise SandboxError(str(error)) from error
+
+
+def _validate_request_paths(request: SandboxRequest) -> None:
     workspace = Path(os.path.realpath(str(request.workspace)))
     cwd = Path(os.path.realpath(str(request.cwd)))
     try:
@@ -558,6 +598,9 @@ def _validate_request(request: SandboxRequest) -> None:
         raise SandboxError(f"cwd is not a directory: {cwd}")
     if not workspace.is_dir():
         raise SandboxError(f"workspace is not a directory: {workspace}")
+
+
+def _validate_request_security_modes(request: SandboxRequest) -> None:
     seccomp = (request.seccomp or "auto").strip().lower()
     if seccomp not in SECCOMP_MODES:
         raise SandboxError(
@@ -583,6 +626,13 @@ def _validate_request(request: SandboxRequest) -> None:
             validate_promises(request.pledges)
         except PledgeError as error:
             raise SandboxError(f"invalid pledges: {error}") from error
+
+
+def _validate_request(request: SandboxRequest) -> None:
+    _validate_request_arguments_and_environment(request)
+    _validate_request_limits_and_scope(request)
+    _validate_request_paths(request)
+    _validate_request_security_modes(request)
 
 
 def _read_capped(stream: Any, limit: int) -> tuple[bytes, bool]:
@@ -1029,7 +1079,7 @@ def run_sandboxed(
     chosen = resolve_backend(backend, capabilities=caps)
     workspace = Path(os.path.realpath(str(request.workspace)))
     cwd = Path(os.path.realpath(str(request.cwd)))
-    env = _scrubbed_env(request.env, workspace=workspace)
+    env = _scrubbed_env(request.env, workspace=workspace, host_extra=request.host_env)
     seccomp_mode = (request.seccomp or "auto").strip().lower()
 
     # Pledge semantic layer: declare before anything runs. A Shell execution

@@ -40,6 +40,8 @@ from typing import Any, Callable, Iterable, Mapping
 #: habit: a table shape we may refuse is better than one we silently misread.
 RETRY_SCHEMA_VERSION = "northstar.retry.v1"
 
+_from_provider_fault: Callable[..., Any] | None
+
 try:  # the typed-failure vocabulary lives in one module and is never copied
     from tool_failure import from_provider_fault as _from_provider_fault
 except Exception:  # pragma: no cover - module must stay importable standalone
@@ -627,6 +629,8 @@ def execute(
             summary = summary.with_fault(attempt, fault)
             keep, decision = policy.plan(attempt, fault, waited_ms=summary.waited_ms)
             if keep is None:
+                if not isinstance(decision, StopRetry):
+                    raise TypeError("retry policy returned a non-StopRetry stop decision")
                 summary = summary.with_stop(attempt, decision)
                 raise
             assert isinstance(decision, AttemptRecord)  # plan() returns one of the two

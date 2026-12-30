@@ -357,7 +357,7 @@ class SidecarClient:
         if timeout_ms is not None and (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int)):
             return ToolResult.error("timeout_ms must be an integer when provided")
         result = self.execute(prompt, timeout_ms=timeout_ms)
-        content = {"status": result.status, "request_id": result.request_id}
+        content: dict[str, Any] = {"status": result.status, "request_id": result.request_id}
         if result.ok:
             content["text"] = result.text
         else:
@@ -420,9 +420,12 @@ class SidecarClient:
                 _, writable, exceptional = select.select([], [connection], [connection], remaining)
                 if not writable and not exceptional:
                     raise TimeoutError("sidecar connect deadline exceeded")
-                error = connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-                if error:
-                    raise OSError(error, errno.errorcode.get(error, "sidecar connect failed"))
+                socket_error = connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if socket_error:
+                    raise OSError(
+                        socket_error,
+                        errno.errorcode.get(socket_error, "sidecar connect failed"),
+                    )
                 break
             # Use an explicit select deadline rather than relying on platform-specific
             # blocking recv timeout semantics for connected Unix peers.
