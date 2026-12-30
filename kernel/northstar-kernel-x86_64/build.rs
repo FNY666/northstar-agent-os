@@ -116,6 +116,14 @@ fn main() {
     } else {
         None
     };
+    let xhci_test_fault =
+        env::var("NORTHSTAR_XHCI_TEST_FAULT").unwrap_or_else(|_| "none".to_string());
+    if !matches!(
+        xhci_test_fault.as_str(),
+        "none" | "controller_timeout" | "transfer_timeout"
+    ) {
+        panic!("NORTHSTAR_XHCI_TEST_FAULT must be none, controller_timeout, or transfer_timeout");
+    }
     let bios_large_kernel_test =
         env::var("NORTHSTAR_BIOS_LARGE_KERNEL_TEST").ok().as_deref() == Some("1");
     if let Ok(value) = env::var("NORTHSTAR_BIOS_LARGE_KERNEL_TEST") {
@@ -217,6 +225,9 @@ fn main() {
         );
     }
     let serial_shell = !compat_build && (serial_shell_requested || !runtime_test_build);
+    if xhci_test_fault != "none" && (compat_build || !serial_shell || serial_console) {
+        panic!("NORTHSTAR_XHCI_TEST_FAULT requires the default VGA/PS2 shell build");
+    }
     if fat16_user_abi_test && fat16_test.is_some() {
         panic!("NORTHSTAR_FAT16_USER_ABI_TEST cannot be combined with NORTHSTAR_FAT16_TEST");
     }
@@ -400,6 +411,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_E1000_TEST_SCENARIO");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_PCI_MSI_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_PCI_MSI_TEST_SCENARIO");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_XHCI_TEST_FAULT");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BIOS_LARGE_KERNEL_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_ATA_PIO_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_IOAPIC_LEGACY_ROUTES");
@@ -434,6 +446,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_brk_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_e1000_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_pci_msi_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_xhci_test_fault)");
     println!("cargo:rustc-check-cfg=cfg(northstar_bios_large_kernel_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_ata_pio_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_ioapic_legacy_routes)");
@@ -519,6 +532,10 @@ fn main() {
                 .as_deref()
                 .expect("validated PCI MSI test scenario")
         );
+    }
+    if xhci_test_fault != "none" {
+        println!("cargo:rustc-cfg=northstar_xhci_test_fault");
+        println!("cargo:rustc-env=NORTHSTAR_XHCI_TEST_FAULT={xhci_test_fault}");
     }
     if bios_large_kernel_test {
         println!("cargo:rustc-cfg=northstar_bios_large_kernel_test");

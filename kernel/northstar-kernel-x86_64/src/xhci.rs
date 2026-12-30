@@ -1,0 +1,1465 @@
+//! Bounded, polling-only xHCI support for one directly attached HID boot keyboard.
+//!
+//! The DMA arena is static kernel BSS, identity-mapped, and retained for the
+//! controller's lifetime. This first slice intentionally excludes hubs, general
+//! HID descriptors, hotplug guarantees, USB storage, and xHCI interrupts.
+
+use core::mem::{size_of, MaybeUninit};
+use core::ptr::{
+    addr_of, addr_of_mut, copy_nonoverlapping, read_volatile, write_bytes, write_volatile,
+};
+use core::sync::atomic::{fence, Ordering};
+
+use crate::pci::{self, PciAddress, PciDevice};
+use crate::usb_hid::{self, BootKeyboardDecoder, DescriptorError, KeyboardEndpoint};
+
+const XHCI_CLASS_CODE: u32 = 0x0c_0330;
+const PCI_COMMAND: u8 = 0x04;
+const PCI_BAR0: u8 = 0x10;
+const PCI_COMMAND_IO: u16 = 1 << 0;
+const PCI_COMMAND_MEMORY: u16 = 1 << 1;
+const PCI_COMMAND_BUS_MASTER: u16 = 1 << 2;
+const PCI_COMMAND_INTX_DISABLE: u16 = 1 << 10;
+
+const COMMAND_TRB_COUNT: usize = 16;
+const EVENT_TRB_COUNT: usize = 128;
+const TRANSFER_TRB_COUNT: usize = 64;
+const CONTROL_BUFFER_BYTES: usize = 4096;
+const REGISTER_SPIN_LIMIT: usize = 1_000_000;
+const TRANSFER_SPIN_LIMIT: usize = 1_000_000;
+const DMA_ADDRESS_LIMIT: u64 = 0x4000_0000;
+const DMA_ADDRESS_MINIMUM: u64 = 0x0001_0000;
+const MAX_DESCRIPTOR_BYTES: usize = 256;
+
+const CAP_CAPLENGTH: u32 = 0x00;
+const CAP_HCSPARAMS1: u32 = 0x04;
+const CAP_HCSPARAMS2: u32 = 0x08;
+const CAP_HCCPARAMS1: u32 = 0x10;
+const CAP_DBOFF: u32 = 0x14;
+const CAP_RTSOFF: u32 = 0x18;
+
+const OP_USBCMD: u32 = 0x00;
+const OP_USBSTS: u32 = 0x04;
+const OP_CRCR: u32 = 0x18;
+const OP_DCBAAP: u32 = 0x30;
+const OP_CONFIG: u32 = 0x38;
+const OP_PORTSC_BASE: u32 = 0x400;
+const OP_PORTSC_STRIDE: u32 = 0x10;
+
+const USBSTS_HCH: u32 = 1 << 0;
+const USBSTS_HSE: u32 = 1 << 2;
+const USBSTS_CNR: u32 = 1 << 11;
+const USBCMD_RUN: u32 = 1 << 0;
+const USBCMD_HCRST: u32 = 1 << 1;
+const USBCMD_INTE: u32 = 1 << 2;
+const PORTSC_CCS: u32 = 1 << 0;
+const PORTSC_PED: u32 = 1 << 1;
+const PORTSC_PR: u32 = 1 << 4;
+const PORTSC_SPEED_MASK: u32 = 0x0f << 10;
+const PORTSC_PP: u32 = 1 << 9;
+
+const RT_INTERRUPTER0: u32 = 0x20;
+const RT_IMAN: u32 = RT_INTERRUPTER0;
+const RT_IMOD: u32 = RT_INTERRUPTER0 + 0x04;
+const RT_ERSTSZ: u32 = RT_INTERRUPTER0 + 0x08;
+const RT_ERSTBA: u32 = RT_INTERRUPTER0 + 0x10;
+const RT_ERDP: u32 = RT_INTERRUPTER0 + 0x18;
+const IMAN_IP: u32 = 1 << 0;
+const ERDP_EHB: u64 = 1 << 3;
+
+const TRB_TYPE_SHIFT: u32 = 10;
+const TRB_CYCLE: u32 = 1;
+const TRB_ENT: u32 = 1 << 1;
+const TRB_ISP: u32 = 1 << 2;
+const TRB_CHAIN: u32 = 1 << 4;
+const TRB_IOC: u32 = 1 << 5;
+const TRB_IDT: u32 = 1 << 6;
+const TRB_DIR_IN: u32 = 1 << 16;
+const TRB_SETUP_TRT_DATA_OUT: u32 = 2 << 16;
+const TRB_SETUP_TRT_DATA_IN: u32 = 3 << 16;
+const TRB_TYPE_NORMAL: u32 = 1;
+const TRB_TYPE_SETUP_STAGE: u32 = 2;
+const TRB_TYPE_DATA_STAGE: u32 = 3;
+const TRB_TYPE_STATUS_STAGE: u32 = 4;
+const TRB_TYPE_LINK: u32 = 6;
+const TRB_TYPE_ENABLE_SLOT: u32 = 9;
+const TRB_TYPE_ADDRESS_DEVICE: u32 = 11;
+const TRB_TYPE_CONFIGURE_ENDPOINT: u32 = 12;
+const TRB_TYPE_EVALUATE_CONTEXT: u32 = 13;
+const TRB_TYPE_TRANSFER_EVENT: u32 = 32;
+const TRB_TYPE_COMMAND_COMPLETION_EVENT: u32 = 33;
+const TRB_TYPE_PORT_STATUS_EVENT: u32 = 34;
+const TRB_TYPE_HOST_CONTROLLER_EVENT: u32 = 37;
+const COMPLETION_SUCCESS: u8 = 1;
+const COMPLETION_SHORT_PACKET: u8 = 13;
+const ENDPOINT_TYPE_CONTROL: u32 = 4;
+const ENDPOINT_TYPE_INTERRUPT_IN: u32 = 7;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    PciConfig,
+    UnsupportedBar,
+    InvalidBar,
+    MmioMapFailed,
+    ControllerTimeout,
+    LegacyHandoffTimeout,
+    ControllerNotReady,
+    UnsupportedController,
+    UnsupportedScratchpads,
+    NoDevice,
+    UnsupportedSpeed,
+    PortResetTimeout,
+    NoSlots,
+    CommandTimeout,
+    CommandFailed(u8),
+    TransferTimeout,
+    TransferFailed(u8),
+    MalformedDescriptor,
+    NoBootKeyboard,
+    UnsupportedEndpoint,
+    DmaAddressOutOfRange,
+    AlreadyInitialized,
+}
+
+impl Error {
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::PciConfig => b"pci_config",
+            Self::UnsupportedBar => b"unsupported_bar",
+            Self::InvalidBar => b"invalid_bar",
+            Self::MmioMapFailed => b"mmio_map_failed",
+            Self::ControllerTimeout => b"controller_timeout",
+            Self::LegacyHandoffTimeout => b"legacy_handoff_timeout",
+            Self::ControllerNotReady => b"controller_not_ready",
+            Self::UnsupportedController => b"unsupported_controller",
+            Self::UnsupportedScratchpads => b"scratchpads_unsupported",
+            Self::NoDevice => b"no_device",
+            Self::UnsupportedSpeed => b"unsupported_speed",
+            Self::PortResetTimeout => b"port_reset_timeout",
+            Self::NoSlots => b"no_slots",
+            Self::CommandTimeout => b"command_timeout",
+            Self::CommandFailed(_) => b"command_failed",
+            Self::TransferTimeout => b"transfer_timeout",
+            Self::TransferFailed(_) => b"transfer_failed",
+            Self::MalformedDescriptor => b"malformed_descriptor",
+            Self::NoBootKeyboard => b"no_boot_keyboard",
+            Self::UnsupportedEndpoint => b"unsupported_endpoint",
+            Self::DmaAddressOutOfRange => b"dma_address_out_of_range",
+            Self::AlreadyInitialized => b"already_initialized",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceInfo {
+    pub pci: PciAddress,
+    pub port: u8,
+    pub slot: u8,
+    pub endpoint: u8,
+    pub max_packet_size: u16,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Trb {
+    parameter: u64,
+    status: u32,
+    control: u32,
+}
+
+const ZERO_TRB: Trb = Trb {
+    parameter: 0,
+    status: 0,
+    control: 0,
+};
+
+#[repr(C, align(64))]
+struct AlignedU64<const N: usize>([u64; N]);
+
+#[repr(C, align(64))]
+struct AlignedTrbs<const N: usize>([Trb; N]);
+
+#[repr(C, align(64))]
+struct AlignedBytes<const N: usize>([u8; N]);
+
+#[repr(C, align(4096))]
+struct PageBytes<const N: usize>([u8; N]);
+
+#[repr(C, align(4096))]
+struct DmaArena {
+    dcbaa: AlignedU64<256>,
+    command_ring: AlignedTrbs<COMMAND_TRB_COUNT>,
+    event_ring: AlignedTrbs<EVENT_TRB_COUNT>,
+    erst: AlignedU64<2>,
+    input_context: AlignedBytes<2048>,
+    output_context: AlignedBytes<2048>,
+    ep0_ring: AlignedTrbs<TRANSFER_TRB_COUNT>,
+    interrupt_ring: AlignedTrbs<TRANSFER_TRB_COUNT>,
+    control_buffer: PageBytes<CONTROL_BUFFER_BYTES>,
+    report_buffer: AlignedBytes<8>,
+}
+
+static mut DMA: DmaArena = DmaArena {
+    dcbaa: AlignedU64([0; 256]),
+    command_ring: AlignedTrbs([ZERO_TRB; COMMAND_TRB_COUNT]),
+    event_ring: AlignedTrbs([ZERO_TRB; EVENT_TRB_COUNT]),
+    erst: AlignedU64([0; 2]),
+    input_context: AlignedBytes([0; 2048]),
+    output_context: AlignedBytes([0; 2048]),
+    ep0_ring: AlignedTrbs([ZERO_TRB; TRANSFER_TRB_COUNT]),
+    interrupt_ring: AlignedTrbs([ZERO_TRB; TRANSFER_TRB_COUNT]),
+    control_buffer: PageBytes([0; CONTROL_BUFFER_BYTES]),
+    report_buffer: AlignedBytes([0; 8]),
+};
+
+#[derive(Clone, Copy)]
+struct RingCursor {
+    index: usize,
+    cycle: bool,
+}
+
+impl RingCursor {
+    const fn new() -> Self {
+        Self {
+            index: 0,
+            cycle: true,
+        }
+    }
+}
+
+struct Driver {
+    pci: PciAddress,
+    bar_base: u64,
+    operational: u64,
+    runtime: u64,
+    doorbells: u64,
+    bar_size: u32,
+    original_command: u16,
+    port_count: u8,
+    port: u8,
+    speed: u8,
+    slot: u8,
+    endpoint: u8,
+    max_packet_size: u16,
+    event_index: usize,
+    event_cycle: bool,
+    command_cursor: RingCursor,
+    ep0_cursor: RingCursor,
+    interrupt_cursor: RingCursor,
+    decoder: BootKeyboardDecoder,
+    transfer_timeout_injected: bool,
+}
+
+static mut DRIVER: MaybeUninit<Driver> = MaybeUninit::uninit();
+static mut DRIVER_READY: bool = false;
+
+/// Enumerate PCI functions and initialize at most one directly attached boot keyboard.
+/// `map_mmio` must install a supervisor-only, uncached identity mapping for the BAR.
+pub unsafe fn discover_and_initialize(
+    map_mmio: fn(u64, u32) -> bool,
+) -> Result<Option<DeviceInfo>, Error> {
+    if unsafe { addr_of!(DRIVER_READY).read() } {
+        return Err(Error::AlreadyInitialized);
+    }
+    let mut selected = None;
+    pci::enumerate(
+        |address, register| unsafe { pci::read_config(address, register).unwrap_or(u32::MAX) },
+        |device| {
+            if selected.is_none() && device.class_code == XHCI_CLASS_CODE {
+                selected = Some(device);
+            }
+        },
+    );
+    let Some(device) = selected else {
+        return Ok(None);
+    };
+    let driver = unsafe { initialize_device(device, map_mmio)? };
+    let info = DeviceInfo {
+        pci: driver.pci,
+        port: driver.port,
+        slot: driver.slot,
+        endpoint: driver.endpoint,
+        max_packet_size: driver.max_packet_size,
+    };
+    unsafe {
+        addr_of_mut!(DRIVER).write(MaybeUninit::new(driver));
+        addr_of_mut!(DRIVER_READY).write(true);
+    }
+    Ok(Some(info))
+}
+
+/// Poll one xHCI event and append newly pressed keyboard bytes to `output`.
+pub fn poll(output: &mut [u8]) -> usize {
+    if !unsafe { addr_of!(DRIVER_READY).read() } || output.is_empty() {
+        return 0;
+    }
+    let Some(driver) = (unsafe { addr_of_mut!(DRIVER).cast::<Driver>().as_mut() }) else {
+        return 0;
+    };
+    let mut written = 0usize;
+    while let Some(event) = unsafe { take_event(driver) } {
+        let trb_type = (event.control >> TRB_TYPE_SHIFT) & 0x3f;
+        if trb_type == TRB_TYPE_HOST_CONTROLLER_EVENT {
+            stop_driver(driver);
+            return written;
+        }
+        if trb_type != TRB_TYPE_TRANSFER_EVENT
+            || ((event.control >> 24) & 0xff) as u8 != driver.slot
+            || ((event.control >> 16) & 0x1f) as u8 != driver.endpoint
+        {
+            continue;
+        }
+        let completion = (event.status >> 24) as u8;
+        let residual = (event.status & 0x00ff_ffff) as usize;
+        if (completion == COMPLETION_SUCCESS || completion == COMPLETION_SHORT_PACKET)
+            && residual <= 8
+        {
+            let transferred = 8 - residual;
+            if transferred == 8 {
+                let mut report = [0u8; 8];
+                let report_ptr = unsafe { addr_of!(DMA.report_buffer.0).cast::<u8>() };
+                fence(Ordering::Acquire);
+                for (index, byte) in report.iter_mut().enumerate() {
+                    *byte = unsafe { read_volatile(report_ptr.add(index)) };
+                }
+                written += driver.decoder.feed(&report, &mut output[written..]);
+            }
+        } else {
+            stop_driver(driver);
+            return written;
+        }
+        if unsafe { queue_interrupt_transfer(driver) }.is_err() {
+            stop_driver(driver);
+            return written;
+        }
+        // Only one interrupt-IN request is outstanding at a time. The next
+        // request is posted immediately after consuming this completion.
+        break;
+    }
+    written
+}
+
+unsafe fn initialize_device(
+    device: PciDevice,
+    map_mmio: fn(u64, u32) -> bool,
+) -> Result<Driver, Error> {
+    let (bar_base, bar_size, original_command) = unsafe { probe_bar0(device.address)? };
+    if !map_mmio(bar_base, bar_size) {
+        restore_command(device.address, original_command & !PCI_COMMAND_BUS_MASTER);
+        return Err(Error::MmioMapFailed);
+    }
+    if unsafe { pci::disable_message_signaled_interrupts(device.address) }.is_err() {
+        restore_command(device.address, original_command & !PCI_COMMAND_BUS_MASTER);
+        return Err(Error::PciConfig);
+    }
+    let enabled_command =
+        original_command | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER | PCI_COMMAND_INTX_DISABLE;
+    restore_command(device.address, enabled_command);
+    let command_readback = match unsafe { pci::read_config(device.address, PCI_COMMAND) } {
+        Ok(value) => value as u16,
+        Err(_) => {
+            restore_command(device.address, original_command & !PCI_COMMAND_BUS_MASTER);
+            return Err(Error::PciConfig);
+        }
+    };
+    if command_readback & (PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER | PCI_COMMAND_INTX_DISABLE)
+        != (PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER | PCI_COMMAND_INTX_DISABLE)
+    {
+        restore_command(device.address, original_command & !PCI_COMMAND_BUS_MASTER);
+        return Err(Error::PciConfig);
+    }
+
+    let result = unsafe { initialize_mapped_controller(device.address, bar_base, bar_size) };
+    match result {
+        Err(error) => {
+            unsafe { deactivate_controller(device.address, bar_base, bar_size, original_command) };
+            Err(error)
+        }
+        Ok(mut driver) => {
+            driver.original_command = original_command;
+            Ok(driver)
+        }
+    }
+}
+
+unsafe fn initialize_mapped_controller(
+    pci_address: PciAddress,
+    bar_base: u64,
+    bar_size: u32,
+) -> Result<Driver, Error> {
+    if !dma_arena_valid() {
+        return Err(Error::DmaAddressOutOfRange);
+    }
+    unsafe { write_bytes(addr_of_mut!(DMA).cast::<u8>(), 0, size_of::<DmaArena>()) };
+
+    let (cap_length, version) = decode_capability_header(mmio_read32(bar_base, CAP_CAPLENGTH));
+    let cap_length = cap_length as u32;
+    let hcs1 = mmio_read32(bar_base, CAP_HCSPARAMS1);
+    let hcs2 = mmio_read32(bar_base, CAP_HCSPARAMS2);
+    let hcc1 = mmio_read32(bar_base, CAP_HCCPARAMS1);
+    let doorbell_offset = mmio_read32(bar_base, CAP_DBOFF) & !3;
+    let runtime_offset = mmio_read32(bar_base, CAP_RTSOFF) & !0x1f;
+    let port_count = (hcs1 >> 24) as u8;
+    let max_slots = (hcs1 & 0xff) as u8;
+    let scratchpads = (((hcs2 >> 21) & 0x1f) << 5) | ((hcs2 >> 27) & 0x1f);
+    if cap_length < 0x20
+        || version < 0x0090
+        || max_slots == 0
+        || port_count == 0
+        || scratchpads != 0
+        || doorbell_offset as u64 + 8 > bar_size as u64
+        || runtime_offset as u64 + RT_ERDP as u64 + 8 > bar_size as u64
+        || cap_length as u64 + OP_PORTSC_BASE as u64 + port_count as u64 * OP_PORTSC_STRIDE as u64
+            > bar_size as u64
+    {
+        return Err(if scratchpads != 0 {
+            Error::UnsupportedScratchpads
+        } else {
+            Error::UnsupportedController
+        });
+    }
+
+    unsafe { handoff_legacy_ownership(bar_base, hcc1)? };
+    let operational = bar_base + cap_length as u64;
+    let runtime = bar_base + runtime_offset as u64;
+    let doorbells = bar_base + doorbell_offset as u64;
+    unsafe { stop_and_reset_controller(operational)? };
+
+    let context_size = if hcc1 & (1 << 2) != 0 {
+        64usize
+    } else {
+        32usize
+    };
+    let dcbaa_address = unsafe { addr_of!(DMA.dcbaa.0) as u64 };
+    let command_ring_address = unsafe { addr_of!(DMA.command_ring.0) as u64 };
+    let event_ring_address = unsafe { addr_of!(DMA.event_ring.0) as u64 };
+    let erst_address = unsafe { addr_of!(DMA.erst.0) as u64 };
+    let ep0_ring_address = unsafe { addr_of!(DMA.ep0_ring.0) as u64 };
+    let control_buffer_address = unsafe { addr_of!(DMA.control_buffer.0) as u64 };
+    let endpoint_ring_address = unsafe { addr_of!(DMA.interrupt_ring.0) as u64 };
+    if [
+        dcbaa_address,
+        command_ring_address,
+        event_ring_address,
+        erst_address,
+        ep0_ring_address,
+        control_buffer_address,
+        endpoint_ring_address,
+    ]
+    .iter()
+    .any(|address| address & 0x3f != 0)
+    {
+        return Err(Error::DmaAddressOutOfRange);
+    }
+
+    unsafe {
+        initialize_link_trb(command_ring_address, COMMAND_TRB_COUNT);
+        initialize_link_trb(ep0_ring_address, TRANSFER_TRB_COUNT);
+        initialize_link_trb(endpoint_ring_address, TRANSFER_TRB_COUNT);
+        let erst = addr_of_mut!(DMA.erst.0).cast::<u64>();
+        write_volatile(erst, event_ring_address);
+        write_volatile(erst.add(1), EVENT_TRB_COUNT as u64);
+        fence(Ordering::Release);
+    }
+
+    let mut driver = Driver {
+        pci: pci_address,
+        bar_base,
+        operational,
+        runtime,
+        doorbells,
+        bar_size,
+        original_command: 0,
+        port_count,
+        port: 0,
+        speed: 0,
+        slot: 0,
+        endpoint: 0,
+        max_packet_size: 0,
+        event_index: 0,
+        event_cycle: true,
+        command_cursor: RingCursor::new(),
+        ep0_cursor: RingCursor::new(),
+        interrupt_cursor: RingCursor::new(),
+        decoder: BootKeyboardDecoder::new(),
+        transfer_timeout_injected: false,
+    };
+
+    unsafe {
+        write_mmio64(operational, OP_DCBAAP, dcbaa_address);
+        write_mmio64(operational, OP_CRCR, command_ring_address | 1);
+        write_mmio32(operational, OP_CONFIG, 1);
+        write_mmio32(runtime, RT_IMAN, IMAN_IP);
+        write_mmio32(runtime, RT_IMOD, 0);
+        write_mmio32(runtime, RT_ERSTSZ, 1);
+        write_mmio64(runtime, RT_ERSTBA, erst_address);
+        write_mmio64(runtime, RT_ERDP, event_ring_address | ERDP_EHB);
+        let command = mmio_read32(operational, OP_USBCMD) & !USBCMD_INTE;
+        write_mmio32(operational, OP_USBCMD, command | USBCMD_RUN);
+    }
+    let mut running = false;
+    for _ in 0..REGISTER_SPIN_LIMIT {
+        let status = mmio_read32(operational, OP_USBSTS);
+        if status & USBSTS_HSE != 0 {
+            return Err(Error::ControllerNotReady);
+        }
+        if status & USBSTS_HCH == 0 && status & USBSTS_CNR == 0 {
+            running = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !running {
+        return Err(Error::ControllerTimeout);
+    }
+
+    let (port, speed) = unsafe { find_and_reset_keyboard_port(operational, port_count)? };
+    driver.port = port;
+    driver.speed = speed;
+    let initial_max_packet = match speed {
+        1 | 2 => 8,
+        3 => 64,
+        _ => return Err(Error::UnsupportedSpeed),
+    };
+    driver.max_packet_size = initial_max_packet;
+
+    let slot = unsafe { issue_command(&mut driver, 0, 0, TRB_TYPE_ENABLE_SLOT, 0)? };
+    if slot == 0 || slot > max_slots {
+        return Err(Error::NoSlots);
+    }
+    driver.slot = slot;
+
+    let output_context_address = unsafe { addr_of!(DMA.output_context.0) as u64 };
+    let input_context_address = unsafe { addr_of!(DMA.input_context.0) as u64 };
+    let dcbaa = unsafe { addr_of_mut!(DMA.dcbaa.0).cast::<u64>() };
+    unsafe { write_volatile(dcbaa.add(slot as usize), output_context_address) };
+    unsafe {
+        initialize_address_context(
+            input_context_address,
+            context_size,
+            port,
+            speed,
+            initial_max_packet,
+            ep0_ring_address,
+        );
+        fence(Ordering::Release);
+        issue_command(
+            &mut driver,
+            input_context_address,
+            0,
+            TRB_TYPE_ADDRESS_DEVICE,
+            slot,
+        )?;
+    }
+
+    let first_descriptor =
+        unsafe { control_transfer(&mut driver, SetupPacket::get_descriptor(0x0100, 0, 8))? };
+    if first_descriptor < 8 {
+        return Err(Error::MalformedDescriptor);
+    }
+    let control_buffer = unsafe { addr_of_mut!(DMA.control_buffer.0).cast::<u8>() };
+    let reported_max_packet = unsafe { read_volatile(control_buffer.add(7)) } as u16;
+    if !matches!(reported_max_packet, 8 | 16 | 32 | 64) {
+        return Err(Error::UnsupportedEndpoint);
+    }
+    if reported_max_packet != initial_max_packet {
+        unsafe {
+            update_ep0_max_packet(
+                &mut driver,
+                context_size,
+                input_context_address,
+                output_context_address,
+                reported_max_packet,
+            )?;
+        }
+        driver.max_packet_size = reported_max_packet;
+    }
+
+    let full_device_descriptor =
+        unsafe { control_transfer(&mut driver, SetupPacket::get_descriptor(0x0100, 0, 18))? };
+    if full_device_descriptor < 18
+        || unsafe { read_volatile(control_buffer) } < 18
+        || unsafe { read_volatile(control_buffer.add(1)) } != 1
+    {
+        return Err(Error::MalformedDescriptor);
+    }
+
+    let config_header_len =
+        unsafe { control_transfer(&mut driver, SetupPacket::get_descriptor(0x0200, 0, 9))? };
+    if config_header_len < 9 {
+        return Err(Error::MalformedDescriptor);
+    }
+    let total_length = unsafe {
+        u16::from_le_bytes([
+            read_volatile(control_buffer.add(2)),
+            read_volatile(control_buffer.add(3)),
+        ]) as usize
+    };
+    if !(9..=MAX_DESCRIPTOR_BYTES).contains(&total_length) {
+        return Err(Error::MalformedDescriptor);
+    }
+    let config_length = unsafe {
+        control_transfer(
+            &mut driver,
+            SetupPacket::get_descriptor(0x0200, 0, total_length as u16),
+        )?
+    };
+    if config_length < total_length {
+        return Err(Error::MalformedDescriptor);
+    }
+    fence(Ordering::Acquire);
+    let descriptor_bytes = unsafe { core::slice::from_raw_parts(control_buffer, total_length) };
+    let keyboard = match usb_hid::find_boot_keyboard(descriptor_bytes) {
+        Ok(endpoint) => endpoint,
+        Err(DescriptorError::NoBootKeyboard) => return Err(Error::NoBootKeyboard),
+        Err(_) => return Err(Error::MalformedDescriptor),
+    };
+
+    unsafe {
+        control_transfer(
+            &mut driver,
+            SetupPacket::no_data(0x00, 9, keyboard.configuration_value as u16, 0),
+        )?;
+        control_transfer(
+            &mut driver,
+            SetupPacket::no_data(0x21, 0x0b, 0, keyboard.interface_number as u16),
+        )?;
+        control_transfer(
+            &mut driver,
+            SetupPacket::no_data(0x21, 0x0a, 0, keyboard.interface_number as u16),
+        )?;
+        configure_interrupt_endpoint(
+            &mut driver,
+            context_size,
+            input_context_address,
+            output_context_address,
+            endpoint_ring_address,
+            keyboard,
+        )?;
+        driver.endpoint = ((keyboard.endpoint_address & 0x0f) * 2)
+            | u8::from(keyboard.endpoint_address & 0x80 != 0);
+        if driver.endpoint == 0 || driver.endpoint > 31 {
+            return Err(Error::UnsupportedEndpoint);
+        }
+        queue_interrupt_transfer(&mut driver)?;
+    }
+    Ok(driver)
+}
+
+#[derive(Clone, Copy)]
+struct SetupPacket {
+    request_type: u8,
+    request: u8,
+    value: u16,
+    index: u16,
+    length: u16,
+}
+
+impl SetupPacket {
+    const fn no_data(request_type: u8, request: u8, value: u16, index: u16) -> Self {
+        Self {
+            request_type,
+            request,
+            value,
+            index,
+            length: 0,
+        }
+    }
+
+    const fn get_descriptor(value: u16, index: u16, length: u16) -> Self {
+        Self {
+            request_type: 0x80,
+            request: 6,
+            value,
+            index,
+            length,
+        }
+    }
+
+    const fn immediate(self) -> u64 {
+        self.request_type as u64
+            | ((self.request as u64) << 8)
+            | ((self.value as u64) << 16)
+            | ((self.index as u64) << 32)
+            | ((self.length as u64) << 48)
+    }
+}
+
+unsafe fn control_transfer(driver: &mut Driver, setup: SetupPacket) -> Result<usize, Error> {
+    let ring = unsafe { addr_of_mut!(DMA.ep0_ring.0).cast::<Trb>() };
+    let ring_base = ring as u64;
+    let transfer_type = if setup.length == 0 {
+        0
+    } else if setup.request_type & 0x80 != 0 {
+        TRB_SETUP_TRT_DATA_IN
+    } else {
+        TRB_SETUP_TRT_DATA_OUT
+    };
+    let setup_trb = Trb {
+        parameter: setup.immediate(),
+        status: 8,
+        control: (TRB_TYPE_SETUP_STAGE << TRB_TYPE_SHIFT) | TRB_IDT | TRB_CHAIN | transfer_type,
+    };
+    unsafe {
+        push_ring_trb(
+            ring,
+            ring_base,
+            TRANSFER_TRB_COUNT,
+            &mut driver.ep0_cursor,
+            setup_trb,
+        );
+    }
+    if setup.length != 0 {
+        let data_address = unsafe { addr_of!(DMA.control_buffer.0) as u64 };
+        if setup.length as usize > MAX_DESCRIPTOR_BYTES {
+            return Err(Error::MalformedDescriptor);
+        }
+        let data_trb = Trb {
+            parameter: data_address,
+            status: setup.length as u32,
+            control: (TRB_TYPE_DATA_STAGE << TRB_TYPE_SHIFT)
+                | TRB_ISP
+                | TRB_CHAIN
+                | if setup.request_type & 0x80 != 0 {
+                    TRB_DIR_IN
+                } else {
+                    0
+                },
+        };
+        unsafe {
+            push_ring_trb(
+                ring,
+                ring_base,
+                TRANSFER_TRB_COUNT,
+                &mut driver.ep0_cursor,
+                data_trb,
+            );
+        }
+    }
+    let status_in = setup.length == 0 || setup.request_type & 0x80 == 0;
+    let status_trb = Trb {
+        parameter: 0,
+        status: 0,
+        control: (TRB_TYPE_STATUS_STAGE << TRB_TYPE_SHIFT)
+            | TRB_IOC
+            | if status_in { TRB_DIR_IN } else { 0 },
+    };
+    unsafe {
+        push_ring_trb(
+            ring,
+            ring_base,
+            TRANSFER_TRB_COUNT,
+            &mut driver.ep0_cursor,
+            status_trb,
+        );
+        fence(Ordering::Release);
+        ring_doorbell(driver.doorbells, driver.slot, 1);
+    }
+
+    let force_timeout = forced_fault() == "transfer_timeout" && !driver.transfer_timeout_injected;
+    if force_timeout {
+        driver.transfer_timeout_injected = true;
+    }
+    let event = unsafe { wait_for_transfer_event(driver, 1, force_timeout)? };
+    let completion = (event.status >> 24) as u8;
+    let residual = (event.status & 0x00ff_ffff) as usize;
+    if completion != COMPLETION_SUCCESS && completion != COMPLETION_SHORT_PACKET {
+        return Err(Error::TransferFailed(completion));
+    }
+    if residual > setup.length as usize {
+        return Err(Error::MalformedDescriptor);
+    }
+    Ok(setup.length as usize - residual)
+}
+
+unsafe fn wait_for_transfer_event(
+    driver: &mut Driver,
+    endpoint: u8,
+    force_timeout: bool,
+) -> Result<Trb, Error> {
+    for _ in 0..TRANSFER_SPIN_LIMIT {
+        if let Some(event) = unsafe { take_event(driver) } {
+            let trb_type = (event.control >> TRB_TYPE_SHIFT) & 0x3f;
+            if trb_type == TRB_TYPE_HOST_CONTROLLER_EVENT {
+                return Err(Error::ControllerNotReady);
+            }
+            if trb_type == TRB_TYPE_TRANSFER_EVENT
+                && ((event.control >> 24) & 0xff) as u8 == driver.slot
+                && ((event.control >> 16) & 0x1f) as u8 == endpoint
+            {
+                if !force_timeout {
+                    return Ok(event);
+                }
+            }
+        }
+        core::hint::spin_loop();
+    }
+    Err(Error::TransferTimeout)
+}
+
+unsafe fn configure_interrupt_endpoint(
+    driver: &mut Driver,
+    context_size: usize,
+    input_context_address: u64,
+    output_context_address: u64,
+    transfer_ring_address: u64,
+    endpoint: KeyboardEndpoint,
+) -> Result<(), Error> {
+    let endpoint_id =
+        (endpoint.endpoint_address & 0x0f) * 2 | u8::from(endpoint.endpoint_address & 0x80 != 0);
+    if endpoint_id == 0
+        || endpoint_id > 31
+        || endpoint.max_packet_size < 8
+        || endpoint.max_packet_size > 64
+        || endpoint.interval == 0
+    {
+        return Err(Error::UnsupportedEndpoint);
+    }
+    let interval = endpoint_context_interval(driver.speed, endpoint.interval)
+        .ok_or(Error::UnsupportedEndpoint)?;
+    let input = input_context_address as *mut u8;
+    let output = output_context_address as *const u8;
+    unsafe {
+        copy_nonoverlapping(output, input.add(context_size), context_size);
+        write_input_control_context(input, 1 | (1u32 << endpoint_id));
+        let slot_context = input.add(context_size);
+        let slot_dword0 = read_volatile(slot_context.cast::<u32>());
+        write_volatile(
+            slot_context.cast::<u32>(),
+            (slot_dword0 & !(0x1f << 27)) | ((endpoint_id as u32) << 27),
+        );
+        let endpoint_context_index = 1 + endpoint_id as usize;
+        let endpoint_context = input
+            .add(endpoint_context_index * context_size)
+            .cast::<u32>();
+        write_volatile(endpoint_context, interval << 16);
+        write_volatile(
+            endpoint_context.add(1),
+            (ENDPOINT_TYPE_INTERRUPT_IN << 3)
+                | (3 << 1)
+                | ((endpoint.max_packet_size as u32) << 16),
+        );
+        write_volatile(endpoint_context.add(2), transfer_ring_address as u32 | 1);
+        write_volatile(
+            endpoint_context.add(3),
+            (transfer_ring_address >> 32) as u32,
+        );
+        write_volatile(
+            endpoint_context.add(4),
+            endpoint.max_packet_size as u32 | ((endpoint.max_packet_size as u32) << 16),
+        );
+        fence(Ordering::Release);
+        issue_command(
+            driver,
+            input_context_address,
+            0,
+            TRB_TYPE_CONFIGURE_ENDPOINT,
+            driver.slot,
+        )?;
+    }
+    driver.endpoint = endpoint_id;
+    driver.max_packet_size = endpoint.max_packet_size;
+    Ok(())
+}
+
+unsafe fn update_ep0_max_packet(
+    driver: &mut Driver,
+    context_size: usize,
+    input_context_address: u64,
+    output_context_address: u64,
+    max_packet_size: u16,
+) -> Result<(), Error> {
+    let input = input_context_address as *mut u8;
+    let output_ep0 = unsafe { (output_context_address as *const u8).add(context_size) };
+    let input_ep0 = unsafe { input.add(2 * context_size) };
+    unsafe {
+        write_input_control_context(input, 1 << 1);
+        copy_nonoverlapping(output_ep0, input_ep0, context_size);
+        let ep0_dw1 = input_ep0.add(4).cast::<u32>();
+        let old = read_volatile(ep0_dw1);
+        write_volatile(
+            ep0_dw1,
+            (old & 0x0000_ffff) | ((max_packet_size as u32) << 16),
+        );
+        fence(Ordering::Release);
+        issue_command(
+            driver,
+            input_context_address,
+            0,
+            TRB_TYPE_EVALUATE_CONTEXT,
+            driver.slot,
+        )?;
+    }
+    Ok(())
+}
+
+unsafe fn initialize_address_context(
+    input_context_address: u64,
+    context_size: usize,
+    port: u8,
+    speed: u8,
+    max_packet_size: u16,
+    ep0_ring_address: u64,
+) {
+    let input = input_context_address as *mut u8;
+    unsafe {
+        write_input_control_context(input, 0x3);
+        let slot = input.add(context_size).cast::<u32>();
+        write_volatile(slot, ((speed as u32) << 20) | (1 << 27));
+        write_volatile(slot.add(1), (port as u32) << 16);
+        let ep0 = input.add(2 * context_size).cast::<u32>();
+        write_volatile(ep0, 0);
+        write_volatile(
+            ep0.add(1),
+            (ENDPOINT_TYPE_CONTROL << 3) | (3 << 1) | ((max_packet_size as u32) << 16),
+        );
+        write_volatile(ep0.add(2), ep0_ring_address as u32 | 1);
+        write_volatile(ep0.add(3), (ep0_ring_address >> 32) as u32);
+        write_volatile(ep0.add(4), 8);
+    }
+}
+
+unsafe fn issue_command(
+    driver: &mut Driver,
+    parameter: u64,
+    status: u32,
+    trb_type: u32,
+    slot: u8,
+) -> Result<u8, Error> {
+    let ring = unsafe { addr_of_mut!(DMA.command_ring.0).cast::<Trb>() };
+    let ring_base = ring as u64;
+    let trb = Trb {
+        parameter,
+        status,
+        control: (trb_type << TRB_TYPE_SHIFT) | ((slot as u32) << 24),
+    };
+    let command_address = unsafe {
+        push_ring_trb(
+            ring,
+            ring_base,
+            COMMAND_TRB_COUNT,
+            &mut driver.command_cursor,
+            trb,
+        )
+    };
+    unsafe {
+        fence(Ordering::Release);
+        ring_doorbell(driver.doorbells, 0, 0);
+    }
+    for _ in 0..TRANSFER_SPIN_LIMIT {
+        if let Some(event) = unsafe { take_event(driver) } {
+            let event_type = (event.control >> TRB_TYPE_SHIFT) & 0x3f;
+            if event_type == TRB_TYPE_HOST_CONTROLLER_EVENT {
+                return Err(Error::ControllerNotReady);
+            }
+            if event_type == TRB_TYPE_COMMAND_COMPLETION_EVENT && event.parameter == command_address
+            {
+                let completion = (event.status >> 24) as u8;
+                if completion != COMPLETION_SUCCESS {
+                    return Err(Error::CommandFailed(completion));
+                }
+                return Ok((event.control >> 24) as u8);
+            }
+        }
+        core::hint::spin_loop();
+    }
+    Err(Error::CommandTimeout)
+}
+
+unsafe fn queue_interrupt_transfer(driver: &mut Driver) -> Result<(), Error> {
+    let ring = unsafe { addr_of_mut!(DMA.interrupt_ring.0).cast::<Trb>() };
+    let ring_base = ring as u64;
+    let report_buffer = unsafe { addr_of_mut!(DMA.report_buffer.0).cast::<u8>() };
+    for index in 0..8 {
+        unsafe { write_volatile(report_buffer.add(index), 0) };
+    }
+    let trb = Trb {
+        parameter: report_buffer as u64,
+        status: 8,
+        control: (TRB_TYPE_NORMAL << TRB_TYPE_SHIFT) | TRB_ISP | TRB_IOC,
+    };
+    unsafe {
+        push_ring_trb(
+            ring,
+            ring_base,
+            TRANSFER_TRB_COUNT,
+            &mut driver.interrupt_cursor,
+            trb,
+        );
+        fence(Ordering::Release);
+        ring_doorbell(driver.doorbells, driver.slot, driver.endpoint as u32);
+    }
+    Ok(())
+}
+
+unsafe fn take_event(driver: &mut Driver) -> Option<Trb> {
+    let event_ring = unsafe { addr_of_mut!(DMA.event_ring.0).cast::<Trb>() };
+    let current = unsafe { event_ring.add(driver.event_index) };
+    let control = unsafe { read_volatile(addr_of!((*current).control)) };
+    if control & TRB_CYCLE != u32::from(driver.event_cycle) {
+        return None;
+    }
+    fence(Ordering::Acquire);
+    let event = Trb {
+        parameter: unsafe { read_volatile(addr_of!((*current).parameter)) },
+        status: unsafe { read_volatile(addr_of!((*current).status)) },
+        control: unsafe { read_volatile(addr_of!((*current).control)) },
+    };
+    if event.control & TRB_CYCLE != u32::from(driver.event_cycle) {
+        return None;
+    }
+    driver.event_index += 1;
+    if driver.event_index == EVENT_TRB_COUNT {
+        driver.event_index = 0;
+        driver.event_cycle = !driver.event_cycle;
+    }
+    let dequeue = event_ring as u64 + (driver.event_index * size_of::<Trb>()) as u64;
+    unsafe { write_mmio64(driver.runtime, RT_ERDP, dequeue | ERDP_EHB) };
+    Some(event)
+}
+
+unsafe fn push_ring_trb(
+    ring: *mut Trb,
+    ring_base: u64,
+    ring_count: usize,
+    cursor: &mut RingCursor,
+    mut trb: Trb,
+) -> u64 {
+    if cursor.index == ring_count - 1 {
+        let link = Trb {
+            parameter: ring_base,
+            status: 0,
+            control: (TRB_TYPE_LINK << TRB_TYPE_SHIFT) | TRB_ENT,
+        };
+        unsafe { write_published_trb(ring.add(cursor.index), link, cursor.cycle) };
+        cursor.index = 0;
+        cursor.cycle = !cursor.cycle;
+    }
+    let address = unsafe { ring.add(cursor.index) };
+    trb.control &= !TRB_CYCLE;
+    unsafe { write_published_trb(address, trb, cursor.cycle) };
+    cursor.index += 1;
+    address as u64
+}
+
+unsafe fn write_published_trb(destination: *mut Trb, trb: Trb, cycle: bool) {
+    unsafe {
+        write_volatile(addr_of_mut!((*destination).parameter), trb.parameter);
+        write_volatile(addr_of_mut!((*destination).status), trb.status);
+        let opposite = u32::from(!cycle);
+        write_volatile(
+            addr_of_mut!((*destination).control),
+            (trb.control & !TRB_CYCLE) | opposite,
+        );
+        fence(Ordering::Release);
+        write_volatile(
+            addr_of_mut!((*destination).control),
+            (trb.control & !TRB_CYCLE) | u32::from(cycle),
+        );
+    }
+}
+
+unsafe fn initialize_link_trb(ring_base: u64, ring_count: usize) {
+    let ring = ring_base as *mut Trb;
+    let link = Trb {
+        parameter: ring_base,
+        status: 0,
+        control: (TRB_TYPE_LINK << TRB_TYPE_SHIFT) | TRB_ENT,
+    };
+    unsafe { write_published_trb(ring.add(ring_count - 1), link, true) };
+}
+
+unsafe fn find_and_reset_keyboard_port(
+    operational: u64,
+    port_count: u8,
+) -> Result<(u8, u8), Error> {
+    let mut saw_unsupported_speed = false;
+    for port in 1..=port_count {
+        let offset = OP_PORTSC_BASE + (port as u32 - 1) * OP_PORTSC_STRIDE;
+        let initial = mmio_read32(operational, offset);
+        if initial & PORTSC_CCS == 0 {
+            continue;
+        }
+        let speed = ((initial & PORTSC_SPEED_MASK) >> 10) as u8;
+        if !matches!(speed, 1 | 2 | 3) {
+            saw_unsupported_speed = true;
+            continue;
+        }
+        // Write only Port Power and Port Reset. Avoid echoing RW1C status bits,
+        // which could accidentally clear connection/enable change evidence.
+        unsafe { write_mmio32(operational, offset, PORTSC_PP | PORTSC_PR) };
+        let mut reset = false;
+        for _ in 0..REGISTER_SPIN_LIMIT {
+            let status = mmio_read32(operational, offset);
+            if status & PORTSC_CCS == 0 {
+                break;
+            }
+            if status & PORTSC_PR == 0 && status & PORTSC_PED != 0 {
+                reset = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !reset {
+            return Err(Error::PortResetTimeout);
+        }
+        let final_status = mmio_read32(operational, offset);
+        return Ok((port, ((final_status & PORTSC_SPEED_MASK) >> 10) as u8));
+    }
+    if saw_unsupported_speed {
+        Err(Error::UnsupportedSpeed)
+    } else {
+        Err(Error::NoDevice)
+    }
+}
+
+unsafe fn stop_and_reset_controller(operational: u64) -> Result<(), Error> {
+    let command = mmio_read32(operational, OP_USBCMD) & !(USBCMD_RUN | USBCMD_INTE);
+    unsafe { write_mmio32(operational, OP_USBCMD, command) };
+    let mut halted = false;
+    for _ in 0..REGISTER_SPIN_LIMIT {
+        if mmio_read32(operational, OP_USBSTS) & USBSTS_HCH != 0 {
+            halted = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !halted {
+        return Err(Error::ControllerTimeout);
+    }
+    unsafe { write_mmio32(operational, OP_USBCMD, command | USBCMD_HCRST) };
+    let force_timeout = forced_fault() == "controller_timeout";
+    let mut reset = false;
+    for _ in 0..REGISTER_SPIN_LIMIT {
+        let status = mmio_read32(operational, OP_USBCMD);
+        if status & USBCMD_HCRST == 0 && !force_timeout {
+            reset = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if !reset {
+        return Err(Error::ControllerTimeout);
+    }
+    for _ in 0..REGISTER_SPIN_LIMIT {
+        if mmio_read32(operational, OP_USBSTS) & USBSTS_CNR == 0 {
+            unsafe { write_mmio32(operational, OP_USBSTS, u32::MAX) };
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err(Error::ControllerTimeout)
+}
+
+unsafe fn handoff_legacy_ownership(base: u64, hcc1: u32) -> Result<(), Error> {
+    let pointer = ((hcc1 >> 16) & 0xffff) as u64 * 4;
+    if pointer == 0 {
+        return Ok(());
+    }
+    let mut offset = pointer;
+    let mut visited = [0u64; 32];
+    for index in 0..visited.len() {
+        if offset + 8 > 0x10000 || visited[..index].contains(&offset) {
+            return Err(Error::UnsupportedController);
+        }
+        visited[index] = offset;
+        let header = mmio_read32(base, offset as u32);
+        let capability_id = header & 0xff;
+        let next = ((header >> 8) & 0xff) as u64 * 4;
+        if capability_id == 1 {
+            let control = mmio_read32(base, offset as u32 + 4);
+            unsafe { write_mmio32(base, offset as u32 + 4, control | (1 << 24)) };
+            let mut yielded = false;
+            for _ in 0..REGISTER_SPIN_LIMIT {
+                if mmio_read32(base, offset as u32 + 4) & (1 << 16) == 0 {
+                    yielded = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if !yielded {
+                return Err(Error::LegacyHandoffTimeout);
+            }
+            let current = mmio_read32(base, offset as u32 + 4);
+            unsafe { write_mmio32(base, offset as u32 + 4, (current & !0xffff) | (1 << 24)) };
+            return Ok(());
+        }
+        if next == 0 {
+            return Ok(());
+        }
+        offset = offset.saturating_add(next);
+    }
+    Err(Error::UnsupportedController)
+}
+
+unsafe fn probe_bar0(address: PciAddress) -> Result<(u64, u32, u16), Error> {
+    let command =
+        unsafe { pci::read_config(address, PCI_COMMAND) }.map_err(|_| Error::PciConfig)? as u16;
+    let original_low =
+        unsafe { pci::read_config(address, PCI_BAR0) }.map_err(|_| Error::PciConfig)?;
+    let bar_type = (original_low >> 1) & 3;
+    if original_low & 1 != 0 || !matches!(bar_type, 0 | 2) {
+        return Err(Error::UnsupportedBar);
+    }
+    let is_64_bit = bar_type == 2;
+    let original_high = if is_64_bit {
+        unsafe { pci::read_config(address, PCI_BAR0 + 4) }.map_err(|_| Error::PciConfig)?
+    } else {
+        0
+    };
+    if unsafe {
+        pci::write_config(
+            address,
+            PCI_COMMAND,
+            (command & !(PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER)) as u32,
+        )
+    }
+    .is_err()
+    {
+        restore_command(address, command);
+        return Err(Error::PciConfig);
+    }
+    let probe_result = (|| {
+        unsafe { pci::write_config(address, PCI_BAR0, u32::MAX) }.map_err(|_| Error::PciConfig)?;
+        if is_64_bit {
+            unsafe { pci::write_config(address, PCI_BAR0 + 4, u32::MAX) }
+                .map_err(|_| Error::PciConfig)?;
+        }
+        let mask_low =
+            unsafe { pci::read_config(address, PCI_BAR0) }.map_err(|_| Error::PciConfig)?;
+        let mask_high = if is_64_bit {
+            unsafe { pci::read_config(address, PCI_BAR0 + 4) }.map_err(|_| Error::PciConfig)?
+        } else {
+            0
+        };
+        let mask = ((mask_high as u64) << 32) | ((mask_low & 0xffff_fff0) as u64);
+        let base = ((original_high as u64) << 32) | ((original_low & 0xffff_fff0) as u64);
+        let size = (!mask).wrapping_add(1);
+        let end = base.checked_add(size).ok_or(Error::InvalidBar)?;
+        if mask == 0
+            || size > u32::MAX as u64
+            || size < 0x1000
+            || size > 0x20_0000
+            || !size.is_power_of_two()
+            || base == 0
+            || base & (size - 1) != 0
+            || base < 0xc000_0000
+            || end > 0x1_0000_0000
+            || (base >> 21) != ((end - 1) >> 21)
+        {
+            return Err(Error::InvalidBar);
+        }
+        Ok((base, size as u32))
+    })();
+    let restore_low = unsafe { pci::write_config(address, PCI_BAR0, original_low) };
+    let restore_high = if is_64_bit {
+        unsafe { pci::write_config(address, PCI_BAR0 + 4, original_high) }
+    } else {
+        Ok(())
+    };
+    restore_command(address, command);
+    if restore_low.is_err() || restore_high.is_err() {
+        return Err(Error::PciConfig);
+    }
+    let (base, size) = probe_result?;
+    Ok((base, size, command))
+}
+
+unsafe fn deactivate_controller(
+    address: PciAddress,
+    bar_base: u64,
+    bar_size: u32,
+    original_command: u16,
+) {
+    if bar_size >= 0x20 && bar_base >= 0xc000_0000 && bar_base < 0x1_0000_0000 {
+        let cap_length =
+            unsafe { read_volatile((bar_base + CAP_CAPLENGTH as u64) as *const u8) } as u32;
+        if cap_length >= 0x20 && cap_length as u64 + OP_USBSTS as u64 + 4 <= bar_size as u64 {
+            let operational = bar_base + cap_length as u64;
+            let command = mmio_read32(operational, OP_USBCMD) & !(USBCMD_RUN | USBCMD_INTE);
+            unsafe { write_mmio32(operational, OP_USBCMD, command) };
+            for _ in 0..REGISTER_SPIN_LIMIT {
+                if mmio_read32(operational, OP_USBSTS) & USBSTS_HCH != 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+    let disabled_command = original_command & !(PCI_COMMAND_BUS_MASTER | PCI_COMMAND_MEMORY);
+    restore_command(address, disabled_command);
+}
+
+fn restore_command(address: PciAddress, command: u16) {
+    let _ = unsafe { pci::write_config(address, PCI_COMMAND, command as u32) };
+}
+
+fn dma_arena_valid() -> bool {
+    let base = addr_of!(DMA) as u64;
+    let Some(end) = base.checked_add(size_of::<DmaArena>() as u64) else {
+        return false;
+    };
+    base >= DMA_ADDRESS_MINIMUM && base & 0xfff == 0 && end <= DMA_ADDRESS_LIMIT
+}
+
+unsafe fn write_input_control_context(input: *mut u8, add_flags: u32) {
+    unsafe {
+        write_volatile(input.cast::<u32>(), 0);
+        write_volatile(input.add(4).cast::<u32>(), add_flags);
+    }
+}
+
+fn decode_capability_header(value: u32) -> (u8, u16) {
+    (value as u8, (value >> 16) as u16)
+}
+
+fn endpoint_context_interval(speed: u8, descriptor_interval: u8) -> Option<u32> {
+    if descriptor_interval == 0 {
+        return None;
+    }
+    match speed {
+        1 | 2 => {
+            let microframes = descriptor_interval as u32 * 8;
+            Some((31 - microframes.leading_zeros()).clamp(3, 10))
+        }
+        3 if descriptor_interval <= 16 => Some((descriptor_interval - 1) as u32),
+        _ => None,
+    }
+}
+
+fn stop_driver(driver: &Driver) {
+    unsafe {
+        deactivate_controller(
+            driver.pci,
+            driver.bar_base,
+            driver.bar_size,
+            driver.original_command,
+        );
+        addr_of_mut!(DRIVER_READY).write(false);
+    }
+}
+
+unsafe fn ring_doorbell(doorbells: u64, doorbell: u8, target: u32) {
+    unsafe { write_volatile((doorbells + doorbell as u64 * 4) as *mut u32, target) };
+}
+
+fn mmio_read32(base: u64, offset: u32) -> u32 {
+    fence(Ordering::SeqCst);
+    let value = unsafe { read_volatile((base + offset as u64) as *const u32) };
+    fence(Ordering::SeqCst);
+    value
+}
+
+unsafe fn write_mmio32(base: u64, offset: u32, value: u32) {
+    fence(Ordering::SeqCst);
+    unsafe { write_volatile((base + offset as u64) as *mut u32, value) };
+    fence(Ordering::SeqCst);
+}
+
+unsafe fn write_mmio64(base: u64, offset: u32, value: u64) {
+    unsafe {
+        write_mmio32(base, offset, value as u32);
+        write_mmio32(base, offset + 4, (value >> 32) as u32);
+    }
+}
+
+fn forced_fault() -> &'static str {
+    #[cfg(northstar_xhci_test_fault)]
+    {
+        env!("NORTHSTAR_XHCI_TEST_FAULT")
+    }
+    #[cfg(not(northstar_xhci_test_fault))]
+    {
+        "none"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_cursor_publishes_link_and_toggles_cycle_at_segment_end() {
+        let mut ring = [ZERO_TRB; 4];
+        let mut cursor = RingCursor::new();
+        let base = ring.as_mut_ptr() as u64;
+        unsafe {
+            for index in 0..3 {
+                let address = push_ring_trb(
+                    ring.as_mut_ptr(),
+                    base,
+                    ring.len(),
+                    &mut cursor,
+                    Trb {
+                        parameter: index,
+                        status: 0,
+                        control: TRB_TYPE_NORMAL << TRB_TYPE_SHIFT,
+                    },
+                );
+                assert_eq!(address, base + (index as u64) * 16);
+            }
+            let wrapped = push_ring_trb(
+                ring.as_mut_ptr(),
+                base,
+                ring.len(),
+                &mut cursor,
+                Trb {
+                    parameter: 4,
+                    status: 0,
+                    control: TRB_TYPE_NORMAL << TRB_TYPE_SHIFT,
+                },
+            );
+            assert_eq!(wrapped, base);
+        }
+        assert_eq!(cursor.cycle, false);
+        assert_eq!((ring[3].control >> TRB_TYPE_SHIFT) & 0x3f, TRB_TYPE_LINK);
+        assert_eq!(ring[3].parameter, base);
+        assert_eq!(ring[0].control & TRB_CYCLE, 0);
+    }
+
+    #[test]
+    fn report_event_fields_are_bounded_to_the_boot_keyboard_endpoint() {
+        let event = Trb {
+            parameter: 0,
+            status: (COMPLETION_SUCCESS as u32) << 24,
+            control: (TRB_TYPE_TRANSFER_EVENT << TRB_TYPE_SHIFT) | (3 << 16) | (1 << 24),
+        };
+        assert_eq!(
+            (event.control >> TRB_TYPE_SHIFT) & 0x3f,
+            TRB_TYPE_TRANSFER_EVENT
+        );
+        assert_eq!(((event.control >> 16) & 0x1f) as u8, 3);
+        assert_eq!(((event.control >> 24) & 0xff) as u8, 1);
+        assert_eq!((event.status >> 24) as u8, COMPLETION_SUCCESS);
+    }
+
+    #[test]
+    fn capability_header_decodes_length_and_version_from_the_aligned_dword() {
+        assert_eq!(decode_capability_header(0x0100_0040), (0x40, 0x0100));
+    }
+
+    #[test]
+    fn endpoint_interval_uses_speed_specific_xhci_encoding() {
+        assert_eq!(endpoint_context_interval(1, 10), Some(6));
+        assert_eq!(endpoint_context_interval(2, 255), Some(10));
+        assert_eq!(endpoint_context_interval(3, 10), Some(9));
+        assert_eq!(endpoint_context_interval(3, 17), None);
+        assert_eq!(endpoint_context_interval(3, 0), None);
+        assert_eq!(endpoint_context_interval(4, 10), None);
+    }
+
+    #[test]
+    fn input_control_flags_land_in_the_control_context_not_the_slot_context() {
+        #[repr(align(64))]
+        struct AlignedContext([u8; 64]);
+
+        let mut context = AlignedContext([0xa5; 64]);
+        unsafe { write_input_control_context(context.0.as_mut_ptr(), 0x1234_5678) };
+        assert_eq!(u32::from_ne_bytes(context.0[0..4].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_ne_bytes(context.0[4..8].try_into().unwrap()),
+            0x1234_5678
+        );
+        assert!(context.0[8..].iter().all(|byte| *byte == 0xa5));
+    }
+}

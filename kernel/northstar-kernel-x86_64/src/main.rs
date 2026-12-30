@@ -34,6 +34,10 @@ use keyboard::{EditAction, KeyQueue, LineEditor, ScanCodeDecoder};
 mod frame_allocator;
 #[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
 mod rtc;
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+mod usb_hid;
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+mod xhci;
 use frame_allocator::{
     decode_e820_entry, zero_frame, E820Header, FrameAllocator, MapError, PhysicalRange,
     E820_ENTRY_SIZE, FRAME_POOL_END, FRAME_POOL_START, MAX_E820_ENTRIES,
@@ -657,9 +661,15 @@ static mut KEYBOARD_DECODER: ScanCodeDecoder = ScanCodeDecoder::new();
 #[cfg(northstar_serial_shell)]
 static mut KEYBOARD_QUEUE: KeyQueue = KeyQueue::new();
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+const KEYBOARD_SOURCE_PS2: u8 = 1;
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+const KEYBOARD_SOURCE_XHCI: u8 = 2;
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 static mut TTY_LINE_EDITOR: LineEditor = LineEditor::new();
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 static mut KEYBOARD_INPUT_REPORTED: bool = false;
+#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+static mut KEYBOARD_INPUT_SOURCE: u8 = 0;
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 static mut VGA_ROW: usize = 0;
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
@@ -1947,9 +1957,21 @@ fn handle_tty_read_line(index: usize, address: u64, capacity: u64) -> i64 {
     // The syscall gate has IF clear: the IRQ producer cannot race this bounded
     // consumer, and the call returns to CPL3 whenever no complete line exists.
     let queue = unsafe { &mut *addr_of_mut!(KEYBOARD_QUEUE) };
+    let mut usb_bytes = [0u8; 8];
+    let usb_count = xhci::poll(&mut usb_bytes);
+    if usb_count != 0 {
+        for byte in &usb_bytes[..usb_count] {
+            queue.push(*byte);
+        }
+        unsafe { addr_of_mut!(KEYBOARD_INPUT_SOURCE).write(KEYBOARD_SOURCE_XHCI) };
+    }
     let editor = unsafe { &mut *addr_of_mut!(TTY_LINE_EDITOR) };
     if !queue.is_empty() && !unsafe { addr_of!(KEYBOARD_INPUT_REPORTED).read() } {
-        serial_write(b"NORTHSTAR_KEYBOARD_INPUT_SOURCE irq1=1 queue=bounded\r\n");
+        if unsafe { addr_of!(KEYBOARD_INPUT_SOURCE).read() } == KEYBOARD_SOURCE_XHCI {
+            serial_write(b"NORTHSTAR_KEYBOARD_INPUT_SOURCE source=xhci irq1=0 queue=bounded\r\n");
+        } else {
+            serial_write(b"NORTHSTAR_KEYBOARD_INPUT_SOURCE irq1=1 queue=bounded\r\n");
+        }
         unsafe { addr_of_mut!(KEYBOARD_INPUT_REPORTED).write(true) };
     }
     if queue.take_overflowed() {
@@ -8837,7 +8859,10 @@ fn handle_keyboard_interrupt() {
         if let Some(byte) = decoder.feed(scan_code) {
             // IF is clear in the IRQ gate, so this single-CPU producer cannot
             // interleave with the syscall-side queue consumer.
-            unsafe { (&mut *addr_of_mut!(KEYBOARD_QUEUE)).push(byte) };
+            unsafe {
+                (&mut *addr_of_mut!(KEYBOARD_QUEUE)).push(byte);
+                addr_of_mut!(KEYBOARD_INPUT_SOURCE).write(KEYBOARD_SOURCE_PS2);
+            }
         }
     }
     complete_external_irq(1);
@@ -12374,6 +12399,28 @@ extern "C" fn kernel_main() -> ! {
     serial_write(b" kernel_text=ro-x rodata=ro-nx data_bss=rw-nx boot_stack=rw-nx\r\n");
 
     initialize_frame_allocator();
+    #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+    match unsafe { xhci::discover_and_initialize(map_pci_mmio) } {
+        Ok(Some(info)) => {
+            serial_write(b"NORTHSTAR_XHCI_KEYBOARD_READY port=");
+            serial_write_u32(info.port as u32);
+            serial_write(b" slot=");
+            serial_write_u32(info.slot as u32);
+            serial_write(b" endpoint=");
+            serial_write_u32(info.endpoint as u32);
+            serial_write(b" transport=polling interrupts=off dma=static\r\n");
+        }
+        Ok(None) => {
+            serial_write(
+                b"NORTHSTAR_XHCI_KEYBOARD_UNAVAILABLE reason=no_controller fallback=ps2\r\n",
+            );
+        }
+        Err(error) => {
+            serial_write(b"NORTHSTAR_XHCI_KEYBOARD_UNAVAILABLE reason=");
+            serial_write(error.name());
+            serial_write(b" fallback=ps2\r\n");
+        }
+    }
     #[cfg(northstar_pci_msi_test)]
     pci_msi_test::run();
     let (pci_functions, e1000_result) = unsafe { e1000::discover_and_initialize(map_pci_mmio) };
