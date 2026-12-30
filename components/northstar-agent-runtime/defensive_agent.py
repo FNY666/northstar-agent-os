@@ -30,7 +30,6 @@ a block on its own.  A clean result still means "no known tripwire fired".
 from __future__ import annotations
 
 import base64
-import binascii
 import html
 import re
 import unicodedata
@@ -162,21 +161,21 @@ def _decode_base64_runs(text: str) -> str | None:
         decoded: bytes | None = None
         try:
             raw = base64.b64decode(padded, validate=True)
-        except (binascii.Error, ValueError, TypeError):
+        except (ValueError, TypeError):
             raw = b""
         if raw and all(9 <= byte <= 13 or 32 <= byte <= 126 for byte in raw):
             decoded = raw
         if decoded is None:
             try:
                 raw = base64.b32decode(padded)
-            except (binascii.Error, ValueError, TypeError):
+            except (ValueError, TypeError):
                 raw = b""
             if raw and all(9 <= byte <= 13 or 32 <= byte <= 126 for byte in raw):
                 decoded = raw
         if decoded is None:
             try:
                 raw = base64.urlsafe_b64decode(padded)
-            except (binascii.Error, ValueError, TypeError):
+            except (ValueError, TypeError):
                 raw = b""
             if raw and all(9 <= byte <= 13 or 32 <= byte <= 126 for byte in raw):
                 decoded = raw

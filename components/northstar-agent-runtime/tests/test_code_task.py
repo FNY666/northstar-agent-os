@@ -272,11 +272,10 @@ class IsolatedCodeWorkspaceTests(unittest.TestCase):
                     ["git", *arguments], 0, output.encode("utf-8") + b"\n", b""
                 )
 
-            with patch("code_task._run_git", side_effect=fake_git):
-                with self.assertRaisesRegex(
-                    CodeTaskError, "external Git object storage directory"
-                ):
-                    _reject_external_git_object_alternates(source)
+            with patch("code_task._run_git", side_effect=fake_git), self.assertRaisesRegex(
+                CodeTaskError, "external Git object storage directory"
+            ):
+                _reject_external_git_object_alternates(source)
 
     def test_source_status_does_not_run_submodule_local_filter(self):
         with tempfile.TemporaryDirectory() as temporary:
