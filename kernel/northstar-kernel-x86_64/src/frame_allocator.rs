@@ -382,6 +382,7 @@ impl FrameAllocator {
     /// failure leaves the bitmap and free count unchanged.
     #[cfg(any(
         northstar_fat16_boot,
+        northstar_process_lifecycle_test,
         northstar_user_fault_test,
         northstar_anon_reclaim_test,
         test
