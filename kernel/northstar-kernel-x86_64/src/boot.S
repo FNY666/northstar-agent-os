@@ -271,6 +271,24 @@ northstar_kernel_wx_probe_resume:
     ret
 .size northstar_kernel_wx_probe_write, .-northstar_kernel_wx_probe_write
 
+.section .text.northstar_smep_probe,"ax",@progbits
+.code64
+.global northstar_kernel_smep_probe_jump
+.type northstar_kernel_smep_probe_jump,@function
+northstar_kernel_smep_probe_jump:
+    movq %rdi, %rax
+    jmp *%rax
+.global northstar_kernel_smep_probe_resume
+northstar_kernel_smep_probe_resume:
+    ret
+.size northstar_kernel_smep_probe_jump, .-northstar_kernel_smep_probe_jump
+
+.global northstar_kernel_smep_supervisor_return
+.type northstar_kernel_smep_supervisor_return,@function
+northstar_kernel_smep_supervisor_return:
+    ret
+.size northstar_kernel_smep_supervisor_return, .-northstar_kernel_smep_supervisor_return
+
 .section .text,"ax"
 .macro ISR_NOERR number
     .globl isr_\number

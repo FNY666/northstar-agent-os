@@ -55,6 +55,7 @@ if [ "$COMPAT_BUILD" != 1 ]; then
     || [ "${NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_KERNEL_EXCEPTION_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_KERNEL_WX_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_KERNEL_SMEP_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_FRAME_ALLOCATOR_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_HIGH_FRAME_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_DEMAND_PAGING_TEST:-0}" = 1 ] \

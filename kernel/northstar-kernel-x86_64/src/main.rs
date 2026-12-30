@@ -72,7 +72,7 @@ mod fat32_user_abi;
 mod file_abi;
 #[cfg(northstar_fat16_boot)]
 use file_abi::{FileTable, TableError, MAX_OPEN_FILES, MAX_READ_BYTES, MAX_WRITE_BYTES};
-#[cfg(northstar_elf_page_permissions_test)]
+#[cfg(any(northstar_elf_page_permissions_test, northstar_kernel_smep_test))]
 use page_table::NO_EXECUTE;
 
 const PAGE_SIZE: usize = ELF_PAGE_SIZE;
@@ -83,6 +83,7 @@ const PAGE_PRESENT: u64 = 1;
 const PAGE_WRITABLE: u64 = 1 << 1;
 const PAGE_USER: u64 = 1 << 2;
 const PAGE_HUGE: u64 = 1 << 7;
+const CR4_SMEP: u64 = 1 << 20;
 const USER_BASE: u64 = 0x4000_0000;
 const USER_CODE: u64 = USER_BASE;
 const USER_WINDOW_SIZE: u64 = 0x20_0000;
@@ -615,6 +616,14 @@ static mut KERNEL_WX_EXPECTED_RESUME: u64 = 0;
 static mut KERNEL_WX_EXPECTED_KIND: u8 = 0;
 #[cfg(northstar_kernel_wx_test)]
 static mut KERNEL_WX_FAULT_MASK: u8 = 0;
+#[cfg(northstar_kernel_smep_test)]
+static mut KERNEL_SMEP_EXPECTED_ADDRESS: u64 = 0;
+#[cfg(northstar_kernel_smep_test)]
+static mut KERNEL_SMEP_EXPECTED_RIP: u64 = 0;
+#[cfg(northstar_kernel_smep_test)]
+static mut KERNEL_SMEP_EXPECTED_RESUME: u64 = 0;
+#[cfg(northstar_kernel_smep_test)]
+static mut KERNEL_SMEP_FAULT_OBSERVED: bool = false;
 #[unsafe(no_mangle)]
 static mut USER_FPU_STATES: [FpuState; MAX_RUNTIME_TASKS] = [FpuState([0; 512]); MAX_RUNTIME_TASKS];
 #[unsafe(no_mangle)]
@@ -795,6 +804,12 @@ unsafe extern "C" {
     static northstar_kernel_wx_probe_resume: u8;
     #[cfg(northstar_kernel_wx_test)]
     fn northstar_kernel_wx_probe_write(address: u64);
+    #[cfg(northstar_kernel_smep_test)]
+    static northstar_kernel_smep_probe_resume: u8;
+    #[cfg(northstar_kernel_smep_test)]
+    fn northstar_kernel_smep_probe_jump(address: u64);
+    #[cfg(northstar_kernel_smep_test)]
+    fn northstar_kernel_smep_supervisor_return();
     static user_b_image_start: u8;
     static user_b_image_end: u8;
     fn enter_user_frame(frame: *mut TrapFrame) -> !;
@@ -828,6 +843,24 @@ fn port_in(port: u16) -> u8 {
 fn fpu_features_available() -> bool {
     let required = (1 << 24) | (1 << 25) | (1 << 26); // FXSR, SSE, SSE2
     core::arch::x86_64::__cpuid(1).edx & required == required
+}
+
+fn configure_smep() -> (bool, bool) {
+    let maximum = core::arch::x86_64::__cpuid(0).eax;
+    let supported = maximum >= 7 && core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 7) != 0;
+    let current: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) current, options(nomem, nostack, preserves_flags)) };
+    let desired = if supported {
+        current | CR4_SMEP
+    } else {
+        current & !CR4_SMEP
+    };
+    if desired != current {
+        unsafe { asm!("mov cr4, {}", in(reg) desired, options(nomem, nostack, preserves_flags)) };
+    }
+    let observed: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) observed, options(nomem, nostack, preserves_flags)) };
+    (supported, observed & CR4_SMEP != 0)
 }
 
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
@@ -1738,7 +1771,7 @@ fn install_kernel_identity_permissions(nx_enabled: bool) -> Option<usize> {
     Some(window_count)
 }
 
-#[cfg(northstar_kernel_wx_test)]
+#[cfg(any(northstar_kernel_wx_test, northstar_kernel_smep_test))]
 fn supervisor_leaf_for_cr3(cr3: u64, address: u64) -> Option<u64> {
     if cr3 & (PAGE_SIZE as u64 - 1) != 0 || address >= 1 << 30 {
         return None;
@@ -1870,6 +1903,88 @@ fn verify_kernel_wx_task_cr3(task_cr3: u64) -> bool {
         && kernel_wx_leaf_matches(task_cr3, data, true, false)
         && kernel_wx_leaf_matches(task_cr3, bss, true, false)
         && kernel_wx_leaf_matches(task_cr3, stack, true, false)
+}
+
+#[cfg(northstar_kernel_smep_test)]
+fn verify_kernel_smep(
+    task_cr3: u64,
+    page_table: *const u64,
+    user_entry: u64,
+    supported: bool,
+    enabled: bool,
+) -> bool {
+    let cr4: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
+    if supported != enabled
+        || (cr4 & CR4_SMEP != 0) != enabled
+        || user_entry < USER_BASE
+        || user_entry >= USER_BASE + USER_WINDOW_SIZE
+    {
+        return false;
+    }
+    let user_page = user_entry & !(PAGE_SIZE as u64 - 1);
+    let leaf = user_page_table_entry(page_table, user_page);
+    if leaf & (PAGE_PRESENT | PAGE_USER) != (PAGE_PRESENT | PAGE_USER)
+        || leaf & NO_EXECUTE != 0
+        || leaf & PAGE_TABLE_ADDRESS_MASK == 0
+        || leaf & PAGE_TABLE_ADDRESS_MASK >= 1 << 30
+    {
+        return false;
+    }
+    let supervisor_entry = northstar_kernel_smep_supervisor_return as *const () as usize as u64;
+    let Some(supervisor_leaf) = supervisor_leaf_for_cr3(task_cr3, supervisor_entry) else {
+        return false;
+    };
+    if supervisor_leaf & PAGE_USER != 0
+        || supervisor_leaf & (PAGE_PRESENT | NO_EXECUTE) != PAGE_PRESENT
+        || supervisor_leaf & PAGE_TABLE_ADDRESS_MASK != supervisor_entry & PAGE_TABLE_ADDRESS_MASK
+    {
+        return false;
+    }
+    let physical_address = (leaf & PAGE_TABLE_ADDRESS_MASK) | (user_entry & (PAGE_SIZE as u64 - 1));
+    let physical_byte = physical_address as *mut u8;
+    let original_byte = unsafe { read_volatile(physical_byte) };
+    unsafe { write_volatile(physical_byte, 0xc3) };
+
+    let original_cr3: u64;
+    unsafe {
+        asm!("mov {}, cr3", out(reg) original_cr3, options(nomem, nostack, preserves_flags));
+        asm!("mov cr3, {}", in(reg) task_cr3, options(nomem, nostack, preserves_flags));
+        northstar_kernel_smep_probe_jump(
+            northstar_kernel_smep_supervisor_return as *const () as usize as u64,
+        );
+    }
+    let user_fetch_rejected = if enabled {
+        unsafe {
+            addr_of_mut!(KERNEL_SMEP_EXPECTED_ADDRESS).write(user_entry);
+            addr_of_mut!(KERNEL_SMEP_EXPECTED_RIP).write(user_entry);
+            addr_of_mut!(KERNEL_SMEP_EXPECTED_RESUME)
+                .write(addr_of!(northstar_kernel_smep_probe_resume) as u64);
+            addr_of_mut!(KERNEL_SMEP_FAULT_OBSERVED).write(false);
+            northstar_kernel_smep_probe_jump(user_entry);
+            let observed = addr_of!(KERNEL_SMEP_FAULT_OBSERVED).read();
+            addr_of_mut!(KERNEL_SMEP_EXPECTED_ADDRESS).write(0);
+            addr_of_mut!(KERNEL_SMEP_EXPECTED_RIP).write(0);
+            addr_of_mut!(KERNEL_SMEP_EXPECTED_RESUME).write(0);
+            observed
+        }
+    } else {
+        unsafe { northstar_kernel_smep_probe_jump(user_entry) };
+        false
+    };
+    unsafe {
+        asm!("mov cr3, {}", in(reg) original_cr3, options(nomem, nostack, preserves_flags));
+        write_volatile(physical_byte, original_byte);
+    }
+    if enabled {
+        if !user_fetch_rejected {
+            return false;
+        }
+        serial_write(b"NORTHSTAR_SMEP_ENFORCEMENT_OK cpuid=1 enabled=1 user_page=ux cpl0_user_fetch=fault error=0x11 supervisor_fetch=pass\r\n");
+    } else {
+        serial_write(b"NORTHSTAR_SMEP_DISABLED_OK cpuid=0 enabled=0 user_page=ux cpl0_user_fetch=allowed supervisor_fetch=pass\r\n");
+    }
+    true
 }
 
 unsafe fn build_address_space(pml4: *mut u64, pdpt: *mut u64, pd: *mut u64, pt: *mut u64) -> u64 {
@@ -9345,6 +9460,41 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
             return frame_ptr;
         }
     }
+    #[cfg(northstar_kernel_smep_test)]
+    if cs & 3 == 0 && vector == IDT_PAGE_FAULT_VECTOR {
+        let expected_address = unsafe { addr_of!(KERNEL_SMEP_EXPECTED_ADDRESS).read() };
+        if expected_address != 0 {
+            let address: u64;
+            unsafe {
+                asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags))
+            };
+            let rip = unsafe { addr_of!((*frame_ptr).rip).read() };
+            let expected_rip = unsafe { addr_of!(KERNEL_SMEP_EXPECTED_RIP).read() };
+            let resume = unsafe { addr_of!(KERNEL_SMEP_EXPECTED_RESUME).read() };
+            if error_code != 0x11
+                || address != expected_address
+                || rip != expected_rip
+                || resume == 0
+            {
+                serial_write(
+                    b"NORTHSTAR_KERNEL_FAIL smep_probe_fault_mismatch cpl=0 vector=14 error=",
+                );
+                serial_write_hex(error_code);
+                serial_write(b" cr2=");
+                serial_write_hex(address);
+                serial_write(b" rip=");
+                serial_write_hex(rip);
+                serial_write(b"\r\n");
+                exit_qemu(0x11);
+            }
+            unsafe {
+                addr_of_mut!((*frame_ptr).rip).write(resume);
+                addr_of_mut!(KERNEL_SMEP_FAULT_OBSERVED).write(true);
+                addr_of_mut!(KERNEL_SMEP_EXPECTED_ADDRESS).write(0);
+            }
+            return frame_ptr;
+        }
+    }
     if cs & 3 != 3 {
         serial_write(b"NORTHSTAR_KERNEL_EXCEPTION cpl=");
         serial_write_u32((cs & 3) as u32);
@@ -10916,6 +11066,34 @@ extern "C" fn kernel_main() -> ! {
         exit_qemu(0x11);
     }
     install_tss_and_idt();
+    let (smep_supported, smep_enabled) = configure_smep();
+    if smep_supported && !smep_enabled {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL smep_enable_readback\r\n");
+        exit_qemu(0x11);
+    }
+    let cr4: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
+    serial_write(b"NORTHSTAR_KERNEL_SMEP_STATE cpuid=");
+    serial_write_byte(if smep_supported { b'1' } else { b'0' });
+    serial_write(b" enabled=");
+    serial_write_byte(if smep_enabled { b'1' } else { b'0' });
+    serial_write(b" cr4=");
+    serial_write_hex(cr4);
+    serial_write(b"\r\n");
+    #[cfg(northstar_kernel_smep_test)]
+    {
+        let task = runtime_task(0);
+        if !verify_kernel_smep(
+            task.cr3,
+            task.owned_frames.addresses[3] as *const u64,
+            task.user_entry,
+            smep_supported,
+            smep_enabled,
+        ) {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL kernel_smep_enforcement\r\n");
+            exit_qemu(0x11);
+        }
+    }
     #[cfg(northstar_kernel_wx_test)]
     if !verify_kernel_wx_boot_permissions() {
         serial_write(b"NORTHSTAR_KERNEL_FAIL kernel_wx_boot_permissions\r\n");
