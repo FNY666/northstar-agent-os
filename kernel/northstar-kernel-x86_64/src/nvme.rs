@@ -3,8 +3,8 @@
 //! The first implementation intentionally uses one Admin queue and one NVM I/O
 //! queue, each with a bounded split ring and at most one outstanding command.
 //! Queue and data DMA buffers are static, page-aligned, identity-mapped kernel
-//! memory. Read/write requests are restricted to one 512-byte LBA per command;
-//! the SectorDevice adapter may batch them by issuing bounded sequential I/O.
+//! memory. Bulk data transfers are bounded to one page (eight 512-byte LBAs)
+//! per command.
 use crate::pci::{self, PciAddress, PciDevice};
 use core::arch::asm;
 use core::hint::spin_loop;
@@ -43,6 +43,7 @@ const IDENTIFY_NAMESPACE: u32 = 0;
 const NAMESPACE_ID: u32 = 1;
 const SECTOR_BYTES: usize = 512;
 const PAGE_BYTES: usize = 4096;
+const MAX_TRANSFER_SECTORS: usize = PAGE_BYTES / SECTOR_BYTES;
 const QUEUE_DEPTH: usize = 8;
 const MAX_CONTROLLER_POLLS: usize = 10_000_000;
 const MAX_COMMAND_POLLS: usize = 10_000_000;
@@ -752,14 +753,47 @@ fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
         field[0], field[1], field[2], field[3], field[4], field[5], field[6], field[7],
     ]))
 }
-fn make_transfer_command(opcode: u8, namespace_id: u32, lba: u32, data_address: u64) -> Command {
+fn sector_count_for_length(length: usize) -> Result<usize, Error> {
+    if length % SECTOR_BYTES != 0 {
+        return Err(Error::InvalidTransferLength);
+    }
+    let count = length / SECTOR_BYTES;
+    if count > u32::MAX as usize {
+        return Err(Error::LbaOutOfRange);
+    }
+    Ok(count)
+}
+fn validate_transfer_range(lba: u32, sector_count: usize, capacity: u32) -> Result<(), Error> {
+    if sector_count == 0 {
+        return Ok(());
+    }
+    let sector_count = u32::try_from(sector_count).map_err(|_| Error::LbaOutOfRange)?;
+    let end = lba.checked_add(sector_count).ok_or(Error::LbaOutOfRange)?;
+    if end > capacity {
+        return Err(Error::LbaOutOfRange);
+    }
+    Ok(())
+}
+fn next_transfer_sector_count(remaining: usize) -> usize {
+    remaining.min(MAX_TRANSFER_SECTORS)
+}
+fn make_transfer_command(
+    opcode: u8,
+    namespace_id: u32,
+    lba: u32,
+    sector_count: usize,
+    data_address: u64,
+) -> Result<Command, Error> {
+    if sector_count == 0 || sector_count > MAX_TRANSFER_SECTORS {
+        return Err(Error::InvalidTransferLength);
+    }
     let mut command = Command::empty(opcode);
     command.dwords[1] = namespace_id;
     command.set_u64(6, data_address);
     command.dwords[10] = lba;
     command.dwords[11] = 0;
-    command.dwords[12] = 0; // NLB is zero-based: one logical block.
-    command
+    command.dwords[12] = (sector_count - 1) as u32; // NLB is zero-based.
+    Ok(command)
 }
 fn make_set_queue_count_command() -> Command {
     let mut command = Command::empty(ADMIN_SET_FEATURES);
@@ -795,7 +829,7 @@ pub(crate) fn read_sector(lba: u32, output: &mut [u8; SECTOR_BYTES]) -> Result<(
             return Err(Error::LbaOutOfRange);
         }
         let address = unsafe { addr_of_mut!(SECTOR_DMA.0) as u64 };
-        let command = make_transfer_command(NVM_READ, driver.namespace_id, lba, address);
+        let command = make_transfer_command(NVM_READ, driver.namespace_id, lba, 1, address)?;
         submit_io(driver, command)?;
         unsafe {
             copy_nonoverlapping(
@@ -821,40 +855,81 @@ pub(crate) fn write_sector(lba: u32, input: &[u8; SECTOR_BYTES]) -> Result<(), E
             )
         };
         fence(Ordering::Release);
-        let command = make_transfer_command(NVM_WRITE, driver.namespace_id, lba, address);
+        let command = make_transfer_command(NVM_WRITE, driver.namespace_id, lba, 1, address)?;
         submit_io(driver, command)?;
         Ok(())
     })
 }
 pub(crate) fn read_sectors(lba: u32, output: &mut [u8]) -> Result<(), Error> {
-    if output.len() % SECTOR_BYTES != 0 {
-        return Err(Error::InvalidTransferLength);
+    let count = sector_count_for_length(output.len())?;
+    if count == 0 {
+        return Ok(());
     }
-    let count = output.len() / SECTOR_BYTES;
-    if count > u32::MAX as usize || lba.checked_add(count as u32).is_none() {
+    if lba.checked_add(count as u32).is_none() {
         return Err(Error::LbaOutOfRange);
     }
-    for (index, chunk) in output.chunks_exact_mut(SECTOR_BYTES).enumerate() {
-        let sector: &mut [u8; SECTOR_BYTES] =
-            chunk.try_into().map_err(|_| Error::InvalidTransferLength)?;
-        read_sector(lba + index as u32, sector)?;
-    }
-    Ok(())
+    with_driver(|driver| {
+        validate_transfer_range(lba, count, driver.sector_count)?;
+        let dma_buffer = unsafe { addr_of_mut!(SECTOR_DMA.0).cast::<u8>() };
+        let dma_address = dma_buffer as u64;
+        let mut sectors_done = 0usize;
+        while sectors_done < count {
+            let chunk_sectors = next_transfer_sector_count(count - sectors_done);
+            let chunk_bytes = chunk_sectors * SECTOR_BYTES;
+            let byte_start = sectors_done * SECTOR_BYTES;
+            let chunk = &mut output[byte_start..byte_start + chunk_bytes];
+            let chunk_lba = lba
+                .checked_add(sectors_done as u32)
+                .ok_or(Error::LbaOutOfRange)?;
+            let command = make_transfer_command(
+                NVM_READ,
+                driver.namespace_id,
+                chunk_lba,
+                chunk_sectors,
+                dma_address,
+            )?;
+            submit_io(driver, command)?;
+            unsafe { copy_nonoverlapping(dma_buffer, chunk.as_mut_ptr(), chunk_bytes) };
+            sectors_done += chunk_sectors;
+        }
+        Ok(())
+    })
 }
 pub(crate) fn write_sectors(lba: u32, input: &[u8]) -> Result<(), Error> {
-    if input.len() % SECTOR_BYTES != 0 {
-        return Err(Error::InvalidTransferLength);
+    let count = sector_count_for_length(input.len())?;
+    if count == 0 {
+        return Ok(());
     }
-    let count = input.len() / SECTOR_BYTES;
-    if count > u32::MAX as usize || lba.checked_add(count as u32).is_none() {
+    if lba.checked_add(count as u32).is_none() {
         return Err(Error::LbaOutOfRange);
     }
-    for (index, chunk) in input.chunks_exact(SECTOR_BYTES).enumerate() {
-        let sector: &[u8; SECTOR_BYTES] =
-            chunk.try_into().map_err(|_| Error::InvalidTransferLength)?;
-        write_sector(lba + index as u32, sector)?;
-    }
-    Ok(())
+    with_driver(|driver| {
+        validate_transfer_range(lba, count, driver.sector_count)?;
+        let dma_buffer = unsafe { addr_of_mut!(SECTOR_DMA.0).cast::<u8>() };
+        let dma_address = dma_buffer as u64;
+        let mut sectors_done = 0usize;
+        while sectors_done < count {
+            let chunk_sectors = next_transfer_sector_count(count - sectors_done);
+            let chunk_bytes = chunk_sectors * SECTOR_BYTES;
+            let byte_start = sectors_done * SECTOR_BYTES;
+            let chunk = &input[byte_start..byte_start + chunk_bytes];
+            let chunk_lba = lba
+                .checked_add(sectors_done as u32)
+                .ok_or(Error::LbaOutOfRange)?;
+            unsafe { copy_nonoverlapping(chunk.as_ptr(), dma_buffer, chunk_bytes) };
+            fence(Ordering::Release);
+            let command = make_transfer_command(
+                NVM_WRITE,
+                driver.namespace_id,
+                chunk_lba,
+                chunk_sectors,
+                dma_address,
+            )?;
+            submit_io(driver, command)?;
+            sectors_done += chunk_sectors;
+        }
+        Ok(())
+    })
 }
 pub(crate) fn flush() -> Result<(), Error> {
     with_driver(|driver| {
@@ -937,6 +1012,62 @@ mod tests {
         assert!(!dma_range_valid(u64::MAX - 0xfff, 0x1000));
     }
     #[test]
+    fn transfer_length_and_lba_ranges_are_checked_before_submission() {
+        assert_eq!(sector_count_for_length(0), Ok(0));
+        assert_eq!(sector_count_for_length(SECTOR_BYTES), Ok(1));
+        assert_eq!(sector_count_for_length(3 * SECTOR_BYTES), Ok(3));
+        assert_eq!(
+            sector_count_for_length(SECTOR_BYTES - 1),
+            Err(Error::InvalidTransferLength)
+        );
+        assert_eq!(
+            sector_count_for_length(SECTOR_BYTES + 1),
+            Err(Error::InvalidTransferLength)
+        );
+        assert_eq!(
+            sector_count_for_length((u32::MAX as usize + 1) * SECTOR_BYTES),
+            Err(Error::LbaOutOfRange)
+        );
+
+        assert_eq!(validate_transfer_range(u32::MAX, 0, 0), Ok(()));
+        assert_eq!(validate_transfer_range(7, 1, 8), Ok(()));
+        assert_eq!(validate_transfer_range(0, 8, 8), Ok(()));
+        assert_eq!(validate_transfer_range(8, 1, 8), Err(Error::LbaOutOfRange));
+        assert_eq!(
+            validate_transfer_range(u32::MAX, 1, u32::MAX),
+            Err(Error::LbaOutOfRange)
+        );
+        assert_eq!(
+            validate_transfer_range(0, u32::MAX as usize + 1, u32::MAX),
+            Err(Error::LbaOutOfRange)
+        );
+    }
+    #[test]
+    fn transfer_chunks_never_exceed_the_dma_page() {
+        assert_eq!(MAX_TRANSFER_SECTORS, 8);
+        for (total, expected) in [
+            (0, &[][..]),
+            (1, &[1][..]),
+            (8, &[8][..]),
+            (9, &[8, 1][..]),
+            (16, &[8, 8][..]),
+        ] {
+            let mut remaining = total;
+            let mut chunk_index = 0;
+            let mut transferred = 0;
+            while remaining > 0 {
+                let next = next_transfer_sector_count(remaining);
+                assert!((1..=MAX_TRANSFER_SECTORS).contains(&next));
+                assert_eq!(expected.get(chunk_index), Some(&next));
+                chunk_index += 1;
+                transferred += next;
+                remaining -= next;
+            }
+            assert_eq!(chunk_index, expected.len());
+            assert_eq!(transferred, total);
+        }
+    }
+    #[test]
     fn namespace_requires_active_512_byte_lba_format_and_bounded_capacity() {
         let mut identify = [0u8; PAGE_BYTES];
         identify[0..8].copy_from_slice(&0x1234u64.to_le_bytes());
@@ -984,17 +1115,29 @@ mod tests {
         );
     }
     #[test]
-    fn command_cid_and_prp_fields_use_nvme_command_layout() {
+    fn transfer_command_encodes_zero_based_nlb_and_preserves_command_layout() {
         let address = 0x1234_5678_9abc_0000;
-        let command =
-            make_transfer_command(NVM_READ, NAMESPACE_ID, 0x2345_6789, address).with_cid(0xa55a);
-        assert_eq!(command.dwords[0], 0xa55a_0002);
-        assert_eq!(command.dwords[1], 1);
-        assert_eq!(command.dwords[6], 0x9abc_0000);
-        assert_eq!(command.dwords[7], 0x1234_5678);
-        assert_eq!(command.dwords[10], 0x2345_6789);
-        assert_eq!(command.dwords[11], 0);
-        assert_eq!(command.dwords[12], 0);
+        for (sector_count, expected_nlb) in [(1, 0), (2, 1), (8, 7)] {
+            let command =
+                make_transfer_command(NVM_READ, NAMESPACE_ID, 0x2345_6789, sector_count, address)
+                    .unwrap()
+                    .with_cid(0xa55a);
+            assert_eq!(command.dwords[0], 0xa55a_0002);
+            assert_eq!(command.dwords[1], 1);
+            assert_eq!(command.dwords[6], 0x9abc_0000);
+            assert_eq!(command.dwords[7], 0x1234_5678);
+            assert_eq!(command.dwords[10], 0x2345_6789);
+            assert_eq!(command.dwords[11], 0);
+            assert_eq!(command.dwords[12], expected_nlb);
+        }
+        assert!(matches!(
+            make_transfer_command(NVM_READ, NAMESPACE_ID, 0, 0, address),
+            Err(Error::InvalidTransferLength)
+        ));
+        assert!(matches!(
+            make_transfer_command(NVM_READ, NAMESPACE_ID, 0, 9, address),
+            Err(Error::InvalidTransferLength)
+        ));
     }
     #[test]
     fn queue_count_feature_id_uses_cdw10_low_byte() {

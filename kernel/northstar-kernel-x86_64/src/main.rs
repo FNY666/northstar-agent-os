@@ -5078,6 +5078,8 @@ fn prepare_fat32_user_abi_test() {
             StorageBackend::Ata => 0,
             StorageBackend::Virtio => virtio_blk::flush_count(),
             StorageBackend::Nvme => nvme::flush_count(),
+            #[cfg(northstar_fat16_boot)]
+            StorageBackend::UsbMsc => 0,
         };
         let before = flush_count();
         let probe_lba = volume.volume_start();
@@ -5110,6 +5112,8 @@ fn prepare_fat32_user_abi_test() {
             StorageBackend::Ata => b"ata" as &[u8],
             StorageBackend::Virtio => b"virtio",
             StorageBackend::Nvme => b"nvme",
+            #[cfg(northstar_fat16_boot)]
+            StorageBackend::UsbMsc => b"usb_msc",
         });
         serial_write(b" flush_delta=");
         serial_write_u32(flush_delta);
