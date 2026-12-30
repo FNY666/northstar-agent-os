@@ -18,6 +18,7 @@ const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
 const FAT16_EOC_MIN: u16 = 0xfff8;
 const FAT16_BAD_CLUSTER: u16 = 0xfff7;
 const FAT16_RESERVED_MIN: u16 = 0xfff0;
+const MAX_PATH_COMPONENTS: usize = 16;
 
 pub trait SectorDevice {
     type Error;
@@ -512,6 +513,17 @@ struct ClusterChain {
     count: usize,
 }
 
+struct PathParts {
+    components: [[u8; 11]; MAX_PATH_COMPONENTS],
+    count: usize,
+}
+
+impl PathParts {
+    fn leaf(&self) -> [u8; 11] {
+        self.components[self.count - 1]
+    }
+}
+
 impl ClusterChain {
     const EMPTY: Self = Self {
         clusters: [0; MAX_FILE_CLUSTERS],
@@ -795,7 +807,7 @@ impl Volume {
         cache: &mut SectorCache,
         path: &str,
     ) -> Result<File, Error<D::Error>> {
-        let (_, short_name) = Self::path_parts(path)?;
+        let short_name = Self::path_parts(path)?.leaf();
         let (start_cluster, size, directory_lba, directory_offset) =
             self.find_file_path_io(device, cache, path)?;
         let file = File {
@@ -817,11 +829,17 @@ impl Volume {
         old_path: &str,
         new_path: &str,
     ) -> Result<([u8; 11], u32, u16), Error<D::Error>> {
-        let (old_parent, old_name) = Self::path_parts(old_path)?;
-        let (new_parent, new_name) = Self::path_parts(new_path)?;
-        if old_parent == new_parent && old_name == new_name { return Err(Error::FileExists); }
-        let old_directory = old_parent.map(|name| self.find_directory_cluster_io(device, cache, &name)).transpose()?;
-        let new_directory = new_parent.map(|name| self.find_directory_cluster_io(device, cache, &name)).transpose()?;
+        let old_parts = Self::path_parts(old_path)?;
+        let new_parts = Self::path_parts(new_path)?;
+        let old_name = old_parts.leaf();
+        let new_name = new_parts.leaf();
+        if old_parts.count == new_parts.count
+            && old_parts.components[..old_parts.count] == new_parts.components[..new_parts.count]
+        {
+            return Err(Error::FileExists);
+        }
+        let old_directory = self.resolve_parent_directory_io(device, cache, &old_parts)?;
+        let new_directory = self.resolve_parent_directory_io(device, cache, &new_parts)?;
         let (_, _, directory_lba, directory_offset) = self.find_directory_file_io(device, cache, old_directory, &old_name)?;
         match self.find_directory_file_io(device, cache, new_directory, &new_name) {
             Ok(_) => return Err(Error::FileExists),
@@ -856,8 +874,9 @@ impl Volume {
         path: &str,
         mut metadata_scratch: Option<&mut [u8]>,
     ) -> Result<(u32, u16), Error<D::Error>> {
-        let (parent, name) = Self::path_parts(path)?;
-        let directory_cluster = parent.map(|name| self.find_directory_cluster_io(device, cache, &name)).transpose()?;
+        let parts = Self::path_parts(path)?;
+        let name = parts.leaf();
+        let directory_cluster = self.resolve_parent_directory_io(device, cache, &parts)?;
         let (start_cluster, size, directory_lba, directory_offset) = self.find_directory_file_io(device, cache, directory_cluster, &name)?;
         let file = File {
             start_cluster,
@@ -955,10 +974,9 @@ impl Volume {
         cache: &mut SectorCache,
         path: &str,
     ) -> Result<File, Error<D::Error>> {
-        let (parent, short_name) = Self::path_parts(path)?;
-        let directory_cluster = parent
-            .map(|name| self.find_directory_cluster_io(device, cache, &name))
-            .transpose()?;
+        let parts = Self::path_parts(path)?;
+        let short_name = parts.leaf();
+        let directory_cluster = self.resolve_parent_directory_io(device, cache, &parts)?;
         match self.find_directory_file_io(device, cache, directory_cluster, &short_name) {
             Ok(_) => return Err(Error::FileExists),
             Err(Error::IsDirectory) => return Err(Error::IsDirectory),
@@ -1029,29 +1047,16 @@ impl Volume {
         path: &str,
         mut metadata_scratch: Option<&mut [u8]>,
     ) -> Result<u16, Error<D::Error>> {
-        let short_name = short_name(path)?;
-        let mut sector = [0u8; SECTOR_SIZE];
-        let mut scanned = 0u16;
-        let mut reusable_slot = None;
-        for sector_index in 0..self.root_dir_sectors {
-            let lba = self.root_start.checked_add(sector_index).ok_or(Error::InvalidGeometry)?;
-            cache.read(self, device, lba, &mut sector)?;
-            for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
-                if scanned == self.root_entries { break; }
-                let offset = (entry_index * 32) as u16;
-                if entry[0] == 0 {
-                    reusable_slot.get_or_insert((lba, offset));
-                    scanned = self.root_entries;
-                    break;
-                }
-                scanned += 1;
-                if entry[0] == 0xe5 { reusable_slot.get_or_insert((lba, offset)); continue; }
-                if entry[11] == 0x0f || entry[11] & 0x08 != 0 { continue; }
-                if entry[..11] == short_name { return Err(Error::FileExists); }
-            }
-            if scanned == self.root_entries { break; }
+        let parts = Self::path_parts(path)?;
+        let short_name = parts.leaf();
+        let parent_cluster = self.resolve_parent_directory_io(device, cache, &parts)?;
+        match self.find_directory_file_io(device, cache, parent_cluster, &short_name) {
+            Ok(_) | Err(Error::IsDirectory) => return Err(Error::FileExists),
+            Err(Error::FileNotFound) => {}
+            Err(error) => return Err(error),
         }
-        let (directory_lba, directory_offset) = reusable_slot.ok_or(Error::RootDirectoryFull)?;
+        let (directory_lba, directory_offset) =
+            self.find_directory_slot_io(device, cache, parent_cluster)?;
         let free = self.find_free_clusters_io(device, cache, 1)?;
         let cluster = free[0];
         if let Err(error) = self.commit_fat_append_io(
@@ -1066,7 +1071,7 @@ impl Volume {
         initialized[43] = 0x10;
         let mut dotdot = [0u8; SECTOR_SIZE];
         dotdot[..64].copy_from_slice(&initialized[..64]);
-        dotdot[58..60].copy_from_slice(&0u16.to_le_bytes());
+        dotdot[58..60].copy_from_slice(&parent_cluster.unwrap_or(0).to_le_bytes());
         let first_lba = self.cluster_sector_lba(cluster, 0)?;
         let write_result = (|| {
             self.write_checked_io(device, cache, first_lba, &dotdot)?;
@@ -1074,17 +1079,17 @@ impl Volume {
                 let lba = self.cluster_sector_lba(cluster, sector_index)?;
                 self.write_checked_io(device, cache, lba, &[0u8; SECTOR_SIZE])?;
             }
-            let mut root = [0u8; SECTOR_SIZE];
-            cache.read(self, device, directory_lba, &mut root)?;
+            let mut parent = [0u8; SECTOR_SIZE];
+            cache.read(self, device, directory_lba, &mut parent)?;
             let offset = usize::from(directory_offset);
             if offset > SECTOR_SIZE - 32 || !offset.is_multiple_of(32) { return Err(Error::InvalidGeometry); }
-            let entry = &mut root[offset..offset + 32];
+            let entry = &mut parent[offset..offset + 32];
             if entry[0] != 0 && entry[0] != 0xe5 { return Err(Error::FileExists); }
             entry.fill(0);
             entry[..11].copy_from_slice(&short_name);
             entry[11] = 0x10;
             entry[26..28].copy_from_slice(&cluster.to_le_bytes());
-            self.write_checked_io(device, cache, directory_lba, &root)
+            self.write_checked_io(device, cache, directory_lba, &parent)
         })();
         if let Err(error) = write_result {
             self.rollback_fat_append_io(device, cache, &free[..1], None, metadata_scratch);
@@ -2286,33 +2291,74 @@ impl Volume {
         reusable.ok_or(Error::RootDirectoryFull)
     }
 
-    fn path_parts<E>(path: &str) -> Result<(Option<[u8; 11]>, [u8; 11]), Error<E>> {
-        let mut parts = path.split('/');
-        let first = parts.next().ok_or(Error::InvalidPath)?;
-        let second = parts.next();
-        if parts.next().is_some() || first.is_empty() || second.is_some_and(str::is_empty) {
+    fn path_parts<E>(path: &str) -> Result<PathParts, Error<E>> {
+        let mut parsed = PathParts {
+            components: [[0; 11]; MAX_PATH_COMPONENTS],
+            count: 0,
+        };
+        for component in path.split('/') {
+            if component.is_empty() || parsed.count == MAX_PATH_COMPONENTS {
+                return Err(Error::InvalidPath);
+            }
+            parsed.components[parsed.count] = short_name(component)?;
+            parsed.count += 1;
+        }
+        if parsed.count == 0 {
             return Err(Error::InvalidPath);
         }
-        if let Some(leaf) = second {
-            Ok((Some(short_name(first)?), short_name(leaf)?))
-        } else {
-            Ok((None, short_name(first)?))
+        Ok(parsed)
+    }
+
+    #[inline(never)]
+    fn resolve_parent_directory_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        parts: &PathParts,
+    ) -> Result<Option<u16>, Error<D::Error>> {
+        let mut directory_cluster = None;
+        for component in &parts.components[..parts.count - 1] {
+            directory_cluster = Some(self.find_directory_cluster_io(
+                device,
+                cache,
+                directory_cluster,
+                component,
+            )?);
         }
+        Ok(directory_cluster)
     }
 
     fn find_directory_cluster_io<D: SectorDevice>(
         &self,
         device: &mut D,
         cache: &mut SectorCache,
+        directory_cluster: Option<u16>,
         wanted: &[u8; 11],
     ) -> Result<u16, Error<D::Error>> {
         let mut sector = [0u8; SECTOR_SIZE];
         let mut scanned = 0u16;
-        for sector_index in 0..self.root_dir_sectors {
-            let lba = self.root_start.checked_add(sector_index).ok_or(Error::InvalidGeometry)?;
+        let (sector_count, entry_limit, chain) = if let Some(cluster) = directory_cluster {
+            let chain = self.directory_chain_io(device, cache, cluster)?;
+            (chain.count * self.sectors_per_cluster as usize, u32::MAX, Some(chain))
+        } else {
+            (self.root_dir_sectors as usize, u32::from(self.root_entries), None)
+        };
+        for sector_index in 0..sector_count {
+            let lba = if let Some(chain) = &chain {
+                self.cluster_sector_lba(
+                    chain.clusters[sector_index / self.sectors_per_cluster as usize],
+                    (sector_index % self.sectors_per_cluster as usize) as u32,
+                )?
+            } else {
+                self.root_start
+                    .checked_add(sector_index as u32)
+                    .ok_or(Error::InvalidGeometry)?
+            };
             cache.read(self, device, lba, &mut sector)?;
             for entry in sector.chunks_exact(32) {
-                if scanned == self.root_entries || entry[0] == 0 { return Err(Error::FileNotFound); }
+                if u32::from(scanned) == entry_limit || entry[0] == 0 {
+                    return Err(Error::FileNotFound);
+                }
                 scanned += 1;
                 if entry[0] == 0xe5 || entry[11] == 0x0f || entry[11] & 0x08 != 0 || entry[..11] != *wanted { continue; }
                 if entry[11] & 0x10 == 0 { return Err(Error::FileNotFound); }
@@ -2330,12 +2376,9 @@ impl Volume {
         cache: &mut SectorCache,
         path: &str,
     ) -> Result<(u16, u32, u32, u16), Error<D::Error>> {
-        let (parent, leaf) = Self::path_parts(path)?;
-        let directory_cluster = match parent {
-            Some(name) => self.find_directory_cluster_io(device, cache, &name)?,
-            None => return self.find_directory_file_io(device, cache, None, &leaf),
-        };
-        self.find_directory_file_io(device, cache, Some(directory_cluster), &leaf)
+        let parts = Self::path_parts(path)?;
+        let directory_cluster = self.resolve_parent_directory_io(device, cache, &parts)?;
+        self.find_directory_file_io(device, cache, directory_cluster, &parts.leaf())
     }
 
     fn fat_entry<D: SectorDevice>(

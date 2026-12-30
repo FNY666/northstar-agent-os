@@ -362,7 +362,7 @@ fn rejects_invalid_paths_before_scanning_the_root_directory() {
     let mut output = [0u8; 700];
     for path in [
         "../INIT.ELF",
-        "INIT/ELF/TOO.TXT",
+        "INIT//ELF/TOO.TXT",
         "",
         ".ELF",
         "TOOLONGNAME.ELF",
@@ -419,6 +419,64 @@ fn supports_one_level_subdirectory_file_lifecycle() {
         .expect("delete child file");
     assert_eq!(
         volume.open_file(&mut disk, "SUBDIR/RENAMED.TXT"),
+        Err(Error::FileNotFound)
+    );
+}
+
+#[test]
+fn supports_two_level_subdirectory_file_lifecycle() {
+    let mut disk = MemoryDisk::new();
+    let mut cache = SectorCache::new();
+    let mut volume = Volume::mount_cached(&mut disk, &mut cache).expect("mount");
+    let mut scratch = [0u8; 512];
+    volume
+        .create_directory(&mut disk, "SUBDIR", &mut scratch)
+        .expect("create first directory");
+    volume
+        .create_directory(&mut disk, "SUBDIR/SUB2", &mut scratch)
+        .expect("create nested directory");
+    assert_eq!(
+        volume.create_directory(&mut disk, "SUBDIR/SUB2", &mut scratch),
+        Err(Error::FileExists)
+    );
+    assert_eq!(
+        volume.create_file(&mut disk, "MISSING/SUB2/FILE.TXT"),
+        Err(Error::FileNotFound)
+    );
+
+    let mut file = volume
+        .create_file(&mut disk, "SUBDIR/SUB2/FILE.TXT")
+        .expect("create nested file");
+    let payload = b"two-level subdirectory payload";
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, payload),
+        Ok(payload.len())
+    );
+    let opened = volume
+        .open_file(&mut disk, "SUBDIR/SUB2/FILE.TXT")
+        .expect("open nested file");
+    let mut output = [0u8; 64];
+    assert_eq!(
+        volume.read_file_at(&mut disk, opened, 0, &mut output),
+        Ok(payload.len())
+    );
+    assert_eq!(&output[..payload.len()], payload);
+    volume
+        .rename_file(
+            &mut disk,
+            "SUBDIR/SUB2/FILE.TXT",
+            "SUBDIR/SUB2/RENAMED.TXT",
+        )
+        .expect("rename nested file");
+    assert_eq!(
+        volume.open_file(&mut disk, "SUBDIR/SUB2/FILE.TXT"),
+        Err(Error::FileNotFound)
+    );
+    volume
+        .delete_file(&mut disk, "SUBDIR/SUB2/RENAMED.TXT", &mut scratch)
+        .expect("delete nested file");
+    assert_eq!(
+        volume.open_file(&mut disk, "SUBDIR/SUB2/RENAMED.TXT"),
         Err(Error::FileNotFound)
     );
 }

@@ -691,6 +691,99 @@ user_a_check_zero_chunk:
     int $0x80
     cmpq $-2, %rax
     jne user_a_unexpected_return
+    movl $38, %eax
+    leaq subdir_sub2_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $38, %eax
+    leaq subdir_sub2_path(%rip), %rdi
+    int $0x80
+    cmpq $-17, %rax
+    jne user_a_unexpected_return
+    movl $19, %eax
+    leaq subdir_sub2_file_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movl $18, %eax
+    movl $1, %edi
+    leaq subdir_sub2_text(%rip), %rsi
+    movl $subdir_sub2_text_len, %edx
+    int $0x80
+    cmpq $subdir_sub2_text_len, %rax
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movl $1, %edi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_sub2_file_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movl $11, %eax
+    movl $1, %edi
+    leaq user_buffer(%rip), %rsi
+    movl $subdir_sub2_text_len, %edx
+    int $0x80
+    cmpq $subdir_sub2_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq subdir_sub2_text(%rip), %rsi
+    movl $subdir_sub2_text_len, %ecx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movl $1, %edi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $36, %eax
+    leaq subdir_sub2_file_path(%rip), %rdi
+    leaq subdir_sub2_renamed_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_sub2_file_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movl $37, %eax
+    leaq subdir_sub2_renamed_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_sub2_renamed_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movl $19, %eax
+    leaq subdir_sub2_persist_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movl $18, %eax
+    movl $1, %edi
+    leaq subdir_sub2_persist_text(%rip), %rsi
+    movl $subdir_sub2_persist_text_len, %edx
+    int $0x80
+    cmpq $subdir_sub2_persist_text_len, %rax
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movl $1, %edi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq missing_subdir_sub2_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
     movq $1, %rax
     movq $81, %rdi
     int $0x80
@@ -734,6 +827,29 @@ user_a_cold_boot_readback:
     leaq missing_subdir_path(%rip), %rdi
     int $0x80
     cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_sub2_persist_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movl $11, %eax
+    movl $1, %edi
+    leaq user_buffer(%rip), %rsi
+    movl $subdir_sub2_persist_text_len, %edx
+    int $0x80
+    cmpq $subdir_sub2_persist_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq subdir_sub2_persist_text(%rip), %rsi
+    movl $subdir_sub2_persist_text_len, %ecx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movl $1, %edi
+    int $0x80
+    testq %rax, %rax
     jne user_a_unexpected_return
     movq $1, %rax
     movq $82, %rdi
@@ -916,12 +1032,28 @@ subdir_persist_path:
     .asciz "SUBDIR/PERSIST.TXT"
 missing_subdir_path:
     .asciz "MISSING/FILE.TXT"
+subdir_sub2_path:
+    .asciz "SUBDIR/SUB2"
+subdir_sub2_file_path:
+    .asciz "SUBDIR/SUB2/FILE.TXT"
+subdir_sub2_renamed_path:
+    .asciz "SUBDIR/SUB2/RENAMED.TXT"
+subdir_sub2_persist_path:
+    .asciz "SUBDIR/SUB2/PERSIST.TXT"
+missing_subdir_sub2_path:
+    .asciz "MISSING/SUB2/FILE.TXT"
 subdir_text:
     .ascii "Northstar subdirectory file.\n"
 .set subdir_text_len, .-subdir_text
 subdir_persist_text:
     .ascii "Northstar subdirectory persistence.\n"
 .set subdir_persist_text_len, .-subdir_persist_text
+subdir_sub2_text:
+    .ascii "Northstar two-level subdirectory file.\n"
+.set subdir_sub2_text_len, .-subdir_sub2_text
+subdir_sub2_persist_text:
+    .ascii "Northstar two-level persistence.\n"
+.set subdir_sub2_persist_text_len, .-subdir_sub2_persist_text
 probe_text:
     .ascii "Northstar FAT16 read-only ABI probe v1.\n"
 write_text:
