@@ -34,9 +34,11 @@ use keyboard::{EditAction, KeyQueue, LineEditor, ScanCodeDecoder};
 mod frame_allocator;
 #[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
 mod rtc;
-#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+#[cfg(any(northstar_serial_shell, northstar_fat16_boot))]
 mod usb_hid;
-#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+#[cfg(any(northstar_serial_shell, northstar_fat16_boot))]
+mod usb_msc;
+#[cfg(any(northstar_serial_shell, northstar_fat16_boot))]
 mod xhci;
 use frame_allocator::{
     decode_e820_entry, zero_frame, E820Header, FrameAllocator, MapError, PhysicalRange,
@@ -4166,6 +4168,8 @@ enum StorageBackend {
     Ata,
     Virtio,
     Nvme,
+    #[cfg(northstar_fat16_boot)]
+    UsbMsc,
 }
 
 #[cfg(any(northstar_fat16_boot, northstar_fat32_test))]
@@ -4177,6 +4181,9 @@ enum StorageError {
     Ata(AtaError),
     Virtio(virtio_blk::Error),
     Nvme(nvme::Error),
+    #[cfg(northstar_fat16_boot)]
+    UsbMsc(xhci::Error),
+    ReadOnly,
 }
 
 #[cfg(any(northstar_fat16_boot, northstar_fat32_test))]
@@ -4186,6 +4193,9 @@ impl StorageError {
             Self::Ata(error) => error.as_str(),
             Self::Virtio(error) => error.as_str(),
             Self::Nvme(error) => error.as_str(),
+            #[cfg(northstar_fat16_boot)]
+            Self::UsbMsc(_) => "usb_msc_error",
+            Self::ReadOnly => "read_only",
         }
     }
 }
@@ -4214,6 +4224,8 @@ impl fat16::SectorDevice for AtaFatDisk {
                 virtio_blk::read_sector(lba, sector).map_err(StorageError::Virtio)
             }
             StorageBackend::Nvme => nvme::read_sector(lba, sector).map_err(StorageError::Nvme),
+            #[cfg(northstar_fat16_boot)]
+            StorageBackend::UsbMsc => xhci::read_sector(lba, sector).map_err(StorageError::UsbMsc),
         }
     }
 
@@ -4232,6 +4244,8 @@ impl fat16::SectorDevice for AtaFatDisk {
                 fat16::write_and_flush(|| nvme::write_sector(lba, sector), nvme::flush)
                     .map_err(StorageError::Nvme)
             }
+            #[cfg(northstar_fat16_boot)]
+            StorageBackend::UsbMsc => Err(StorageError::ReadOnly),
         }
     }
 
@@ -4242,6 +4256,8 @@ impl fat16::SectorDevice for AtaFatDisk {
                 virtio_blk::read_sectors(lba, buffer).map_err(StorageError::Virtio)
             }
             StorageBackend::Nvme => nvme::read_sectors(lba, buffer).map_err(StorageError::Nvme),
+            #[cfg(northstar_fat16_boot)]
+            StorageBackend::UsbMsc => xhci::read_sectors(lba, buffer).map_err(StorageError::UsbMsc),
         }
     }
 
@@ -4256,6 +4272,8 @@ impl fat16::SectorDevice for AtaFatDisk {
                 fat16::write_and_flush(|| nvme::write_sectors(lba, buffer), nvme::flush)
                     .map_err(StorageError::Nvme)
             }
+            #[cfg(northstar_fat16_boot)]
+            StorageBackend::UsbMsc => Err(StorageError::ReadOnly),
         }
     }
 
@@ -4264,6 +4282,8 @@ impl fat16::SectorDevice for AtaFatDisk {
             StorageBackend::Ata => ata_pio::flush_cache().map_err(StorageError::Ata),
             StorageBackend::Virtio => virtio_blk::flush().map_err(StorageError::Virtio),
             StorageBackend::Nvme => nvme::flush().map_err(StorageError::Nvme),
+            #[cfg(northstar_fat16_boot)]
+            StorageBackend::UsbMsc => Err(StorageError::ReadOnly),
         }
     }
 }
@@ -4305,6 +4325,21 @@ fn initialize_storage_device() -> Result<DeviceInfo, StorageError> {
                 })
             }
             Ok(None) => {
+                #[cfg(northstar_fat16_boot)]
+                match xhci::mass_storage_status() {
+                    Ok(Some(sector_count)) => {
+                        unsafe { addr_of_mut!(STORAGE_BACKEND).write(StorageBackend::UsbMsc) };
+                        serial_write(b"NORTHSTAR_USB_MSC_READY sectors=");
+                        serial_write_u32(sector_count);
+                        serial_write(b" sector_bytes=512 lun=0 transport=bot readonly=1\r\n");
+                        serial_write(
+                            b"NORTHSTAR_STORAGE_BACKEND_READY kind=usb_msc readonly=1\r\n",
+                        );
+                        return Ok(DeviceInfo { sector_count });
+                    }
+                    Ok(None) => {}
+                    Err(error) => return Err(StorageError::UsbMsc(error)),
+                }
                 unsafe { addr_of_mut!(STORAGE_BACKEND).write(StorageBackend::Ata) };
                 let info = initialize_ata_primary_master().map_err(StorageError::Ata)?;
                 serial_write(b"NORTHSTAR_STORAGE_BACKEND_READY kind=ata_pio\r\n");
@@ -4361,6 +4396,16 @@ fn initialize_storage_device() -> Result<DeviceInfo, StorageError> {
     }
 }
 
+#[cfg(northstar_fat16_boot)]
+fn fat16_storage_source() -> &'static [u8] {
+    match unsafe { addr_of!(STORAGE_BACKEND).read() } {
+        StorageBackend::Ata => b"primary_master",
+        StorageBackend::Virtio => b"virtio",
+        StorageBackend::Nvme => b"nvme",
+        StorageBackend::UsbMsc => b"usb_msc",
+    }
+}
+
 #[cfg(northstar_fat16_test)]
 fn fat16_boot_path() -> &'static str {
     match env!("NORTHSTAR_FAT16_TEST_SCENARIO") {
@@ -4391,6 +4436,36 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
+#[cfg(northstar_fat16_test)]
+fn verify_usb_msc_read_only(device: &mut AtaFatDisk) -> Result<(), StorageError> {
+    if unsafe { addr_of!(STORAGE_BACKEND).read() } != StorageBackend::UsbMsc {
+        return Ok(());
+    }
+
+    let mut before = [0u8; fat16::SECTOR_SIZE];
+    fat16::SectorDevice::read_sector(device, 0, &mut before)?;
+    let bot_commands_before = xhci::bot_command_count();
+    let single_write = fat16::SectorDevice::write_sector(device, 0, &before);
+    let batch_write = fat16::SectorDevice::write_sectors(device, 0, &before);
+    let flush = fat16::SectorDevice::flush(device);
+    let bot_commands_after = xhci::bot_command_count();
+    if single_write != Err(StorageError::ReadOnly)
+        || batch_write != Err(StorageError::ReadOnly)
+        || flush != Err(StorageError::ReadOnly)
+        || bot_commands_before != bot_commands_after
+    {
+        return Err(StorageError::ReadOnly);
+    }
+
+    let mut after = [0u8; fat16::SECTOR_SIZE];
+    fat16::SectorDevice::read_sector(device, 0, &mut after)?;
+    if before != after {
+        return Err(StorageError::ReadOnly);
+    }
+    serial_write(b"NORTHSTAR_USB_MSC_READONLY_OK write_sector=blocked write_sectors=blocked flush=blocked bot_commands_unchanged=1 data_unchanged=1\r\n");
+    Ok(())
+}
+
 #[cfg(all(northstar_fat16_boot, not(northstar_fat32_user_abi_test)))]
 fn load_fat16_user_elf() -> Result<&'static [u8], fat16::Error<StorageError>> {
     let info = initialize_storage_device().map_err(fat16::Error::Device)?;
@@ -4398,6 +4473,8 @@ fn load_fat16_user_elf() -> Result<&'static [u8], fat16::Error<StorageError>> {
     let mut device = AtaFatDisk {
         sector_count: info.sector_count,
     };
+    #[cfg(northstar_fat16_test)]
+    verify_usb_msc_read_only(&mut device).map_err(fat16::Error::Device)?;
     let volume = fat16::Volume::mount(&mut device)?;
     let output = unsafe {
         core::slice::from_raw_parts_mut(USER_ELF_PHYS_BASE as *mut u8, USER_ELF_MAX_BYTES)
@@ -4411,7 +4488,9 @@ fn load_fat16_user_elf() -> Result<&'static [u8], fat16::Error<StorageError>> {
     serial_write_u32(size as u32);
     serial_write(b" crc32=");
     serial_write_hex(crc32(elf_bytes) as u64);
-    serial_write(b" readonly=1 source=primary_master\r\n");
+    serial_write(b" readonly=1 source=");
+    serial_write(fat16_storage_source());
+    serial_write(b"\r\n");
     Ok(elf_bytes)
 }
 
@@ -12460,16 +12539,35 @@ extern "C" fn kernel_main() -> ! {
     serial_write(b" kernel_text=ro-x rodata=ro-nx data_bss=rw-nx boot_stack=rw-nx\r\n");
 
     initialize_frame_allocator();
-    #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
+    #[cfg(any(
+        all(northstar_serial_shell, not(northstar_serial_console)),
+        northstar_fat16_boot
+    ))]
     match unsafe { xhci::discover_and_initialize(map_pci_mmio) } {
         Ok(Some(info)) => {
-            serial_write(b"NORTHSTAR_XHCI_KEYBOARD_READY port=");
-            serial_write_u32(info.port as u32);
-            serial_write(b" slot=");
-            serial_write_u32(info.slot as u32);
-            serial_write(b" endpoint=");
-            serial_write_u32(info.endpoint as u32);
-            serial_write(b" transport=polling interrupts=off dma=static\r\n");
+            if info.is_mass_storage {
+                serial_write(b"NORTHSTAR_XHCI_MSC_READY port=");
+                serial_write_u32(info.port as u32);
+                serial_write(b" slot=");
+                serial_write_u32(info.slot as u32);
+                serial_write(b" interface=");
+                serial_write_u32(info.interface_number as u32);
+                serial_write(b" bulk_in=");
+                serial_write_u32(info.bulk_in_endpoint as u32);
+                serial_write(b" bulk_out=");
+                serial_write_u32(info.bulk_out_endpoint as u32);
+                serial_write(b" sectors=");
+                serial_write_u32(info.sector_count);
+                serial_write(b" lun=0 protocol=bot readonly=1\r\n");
+            } else {
+                serial_write(b"NORTHSTAR_XHCI_KEYBOARD_READY port=");
+                serial_write_u32(info.port as u32);
+                serial_write(b" slot=");
+                serial_write_u32(info.slot as u32);
+                serial_write(b" endpoint=");
+                serial_write_u32(info.endpoint as u32);
+                serial_write(b" transport=polling interrupts=off dma=static\r\n");
+            }
         }
         Ok(None) => {
             serial_write(
@@ -12837,7 +12935,7 @@ extern "C" fn kernel_main() -> ! {
         not(northstar_serial_console),
         not(northstar_e1000_test)
     ))]
-    if xhci::is_initialized() {
+    if xhci::keyboard_ready() {
         if unsafe { addr_of!(LAPIC_APIC_ACTIVE).read() } {
             let destination_apic_id = (lapic_read(0x020) >> 24) as u8;
             match xhci::enable_msi(IDT_XHCI_MSI_VECTOR as u8, destination_apic_id) {

@@ -1,11 +1,11 @@
-//! Bounded xHCI support for one directly attached HID boot keyboard.
+//! Bounded xHCI support for one directly attached HID boot keyboard or USB MSC BOT disk.
 //!
-//! Controller setup and synchronous commands use polling. Once the IDT and Local
-//! APIC are ready, the primary Event Ring may use one xAPIC MSI; unsupported MSI
-//! keeps the existing TTY polling path. The DMA arena is static kernel BSS,
+//! Controller setup and MSC BOT commands use polling. The keyboard path may use
+//! one xAPIC MSI after the IDT and Local APIC are ready; unsupported MSI keeps
+//! the existing TTY polling path. The DMA arena is static kernel BSS,
 //! identity-mapped, and retained for the controller's lifetime. This slice
-//! excludes hubs, general HID descriptors, hotplug guarantees, USB storage,
-//! MSI-X, SMP, and x2APIC.
+//! excludes hubs, general HID descriptors, hotplug guarantees, MSC writes/UAS/
+//! multiple LUNs, MSI-X, SMP, and x2APIC.
 
 use core::mem::{size_of, MaybeUninit};
 use core::ptr::{
@@ -15,6 +15,7 @@ use core::sync::atomic::{fence, Ordering};
 
 use crate::pci::{self, PciAddress, PciDevice};
 use crate::usb_hid::{self, BootKeyboardDecoder, DescriptorError, KeyboardEndpoint};
+use crate::usb_msc::{self, BotError, BulkEndpoints, Cbw, CswStatus};
 
 const XHCI_CLASS_CODE: u32 = 0x0c_0330;
 const PCI_COMMAND: u8 = 0x04;
@@ -97,8 +98,11 @@ const TRB_TYPE_PORT_STATUS_EVENT: u32 = 34;
 const TRB_TYPE_HOST_CONTROLLER_EVENT: u32 = 37;
 const COMPLETION_SUCCESS: u8 = 1;
 const COMPLETION_SHORT_PACKET: u8 = 13;
+const COMPLETION_STALL: u8 = 6;
 const ENDPOINT_TYPE_CONTROL: u32 = 4;
+const ENDPOINT_TYPE_BULK_OUT: u32 = 2;
 const ENDPOINT_TYPE_INTERRUPT_IN: u32 = 7;
+const ENDPOINT_TYPE_BULK_IN: u32 = 6;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -124,6 +128,15 @@ pub enum Error {
     UnsupportedEndpoint,
     DmaAddressOutOfRange,
     AlreadyInitialized,
+    UnsupportedDeviceClass,
+    MassStorageUnavailable,
+    MassStorageDescriptor,
+    MassStorageBot(BotError),
+    MassStorageTransferLength,
+    MassStorageCommandFailed,
+    MassStorageRecoveryFailed,
+    MassStorageInvalidRead,
+    MassStorageStall,
 }
 
 impl Error {
@@ -151,6 +164,15 @@ impl Error {
             Self::UnsupportedEndpoint => b"unsupported_endpoint",
             Self::DmaAddressOutOfRange => b"dma_address_out_of_range",
             Self::AlreadyInitialized => b"already_initialized",
+            Self::UnsupportedDeviceClass => b"unsupported_device_class",
+            Self::MassStorageUnavailable => b"mass_storage_unavailable",
+            Self::MassStorageDescriptor => b"mass_storage_descriptor",
+            Self::MassStorageBot(_) => b"mass_storage_bot_error",
+            Self::MassStorageTransferLength => b"mass_storage_transfer_length",
+            Self::MassStorageCommandFailed => b"mass_storage_command_failed",
+            Self::MassStorageRecoveryFailed => b"mass_storage_recovery_failed",
+            Self::MassStorageInvalidRead => b"mass_storage_invalid_read",
+            Self::MassStorageStall => b"mass_storage_stall",
         }
     }
 }
@@ -204,6 +226,11 @@ pub struct DeviceInfo {
     pub slot: u8,
     pub endpoint: u8,
     pub max_packet_size: u16,
+    pub is_mass_storage: bool,
+    pub interface_number: u8,
+    pub bulk_in_endpoint: u8,
+    pub bulk_out_endpoint: u8,
+    pub sector_count: u32,
 }
 
 #[repr(C, align(16))]
@@ -238,12 +265,17 @@ struct DmaArena {
     command_ring: AlignedTrbs<COMMAND_TRB_COUNT>,
     event_ring: AlignedTrbs<EVENT_TRB_COUNT>,
     erst: AlignedU64<2>,
-    input_context: AlignedBytes<2048>,
-    output_context: AlignedBytes<2048>,
+    input_context: AlignedBytes<4096>,
+    output_context: AlignedBytes<4096>,
     ep0_ring: AlignedTrbs<TRANSFER_TRB_COUNT>,
     interrupt_ring: AlignedTrbs<TRANSFER_TRB_COUNT>,
+    bulk_in_ring: AlignedTrbs<TRANSFER_TRB_COUNT>,
+    bulk_out_ring: AlignedTrbs<TRANSFER_TRB_COUNT>,
     control_buffer: PageBytes<CONTROL_BUFFER_BYTES>,
     report_buffer: AlignedBytes<8>,
+    cbw_buffer: AlignedBytes<{ usb_msc::CBW_BYTES }>,
+    csw_buffer: AlignedBytes<{ usb_msc::CSW_BYTES }>,
+    data_buffer: AlignedBytes<{ usb_msc::SECTOR_SIZE }>,
 }
 
 static mut DMA: DmaArena = DmaArena {
@@ -251,12 +283,17 @@ static mut DMA: DmaArena = DmaArena {
     command_ring: AlignedTrbs([ZERO_TRB; COMMAND_TRB_COUNT]),
     event_ring: AlignedTrbs([ZERO_TRB; EVENT_TRB_COUNT]),
     erst: AlignedU64([0; 2]),
-    input_context: AlignedBytes([0; 2048]),
-    output_context: AlignedBytes([0; 2048]),
+    input_context: AlignedBytes([0; 4096]),
+    output_context: AlignedBytes([0; 4096]),
     ep0_ring: AlignedTrbs([ZERO_TRB; TRANSFER_TRB_COUNT]),
     interrupt_ring: AlignedTrbs([ZERO_TRB; TRANSFER_TRB_COUNT]),
+    bulk_in_ring: AlignedTrbs([ZERO_TRB; TRANSFER_TRB_COUNT]),
+    bulk_out_ring: AlignedTrbs([ZERO_TRB; TRANSFER_TRB_COUNT]),
     control_buffer: PageBytes([0; CONTROL_BUFFER_BYTES]),
     report_buffer: AlignedBytes([0; 8]),
+    cbw_buffer: AlignedBytes([0; usb_msc::CBW_BYTES]),
+    csw_buffer: AlignedBytes([0; usb_msc::CSW_BYTES]),
+    data_buffer: AlignedBytes([0; usb_msc::SECTOR_SIZE]),
 };
 
 #[derive(Clone, Copy)]
@@ -287,12 +324,23 @@ struct Driver {
     speed: u8,
     slot: u8,
     endpoint: u8,
+    mode: DeviceMode,
+    interface_number: u8,
+    bulk_in_endpoint: u8,
+    bulk_out_endpoint: u8,
+    bulk_in_packet_size: u16,
+    bulk_out_packet_size: u16,
+    sector_count: u32,
+    bot_tag: u32,
+    bot_command_count: u32,
     max_packet_size: u16,
     event_index: usize,
     event_cycle: bool,
     command_cursor: RingCursor,
     ep0_cursor: RingCursor,
     interrupt_cursor: RingCursor,
+    bulk_in_cursor: RingCursor,
+    bulk_out_cursor: RingCursor,
     decoder: BootKeyboardDecoder,
     transfer_timeout_injected: bool,
     msi_enabled: bool,
@@ -300,8 +348,24 @@ struct Driver {
     msi_events: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DeviceMode {
+    Keyboard,
+    MassStorage,
+}
+
 static mut DRIVER: MaybeUninit<Driver> = MaybeUninit::uninit();
 static mut DRIVER_READY: bool = false;
+
+#[derive(Clone, Copy)]
+enum MassStorageProbeStatus {
+    Unknown,
+    Identified,
+    Ready(u32),
+    Failed(Error),
+}
+
+static mut MASS_STORAGE_PROBE: MassStorageProbeStatus = MassStorageProbeStatus::Unknown;
 
 /// Enumerate PCI functions and initialize at most one directly attached boot keyboard.
 /// `map_mmio` must install a supervisor-only, uncached identity mapping for the BAR.
@@ -311,6 +375,7 @@ pub unsafe fn discover_and_initialize(
     if unsafe { addr_of!(DRIVER_READY).read() } {
         return Err(Error::AlreadyInitialized);
     }
+    unsafe { addr_of_mut!(MASS_STORAGE_PROBE).write(MassStorageProbeStatus::Unknown) };
     let mut selected = None;
     pci::enumerate(
         |address, register| unsafe { pci::read_config(address, register).unwrap_or(u32::MAX) },
@@ -323,13 +388,37 @@ pub unsafe fn discover_and_initialize(
     let Some(device) = selected else {
         return Ok(None);
     };
-    let driver = unsafe { initialize_device(device, map_mmio)? };
+    let driver = match unsafe { initialize_device(device, map_mmio) } {
+        Ok(driver) => driver,
+        Err(error) => {
+            if matches!(
+                unsafe { addr_of!(MASS_STORAGE_PROBE).read() },
+                MassStorageProbeStatus::Identified
+            ) {
+                unsafe {
+                    addr_of_mut!(MASS_STORAGE_PROBE).write(MassStorageProbeStatus::Failed(error))
+                };
+            }
+            return Err(error);
+        }
+    };
+    if driver.mode == DeviceMode::MassStorage {
+        unsafe {
+            addr_of_mut!(MASS_STORAGE_PROBE)
+                .write(MassStorageProbeStatus::Ready(driver.sector_count));
+        }
+    }
     let info = DeviceInfo {
         pci: driver.pci,
         port: driver.port,
         slot: driver.slot,
         endpoint: driver.endpoint,
         max_packet_size: driver.max_packet_size,
+        is_mass_storage: driver.mode == DeviceMode::MassStorage,
+        interface_number: driver.interface_number,
+        bulk_in_endpoint: driver.bulk_in_endpoint,
+        bulk_out_endpoint: driver.bulk_out_endpoint,
+        sector_count: driver.sector_count,
     };
     unsafe {
         addr_of_mut!(DRIVER).write(MaybeUninit::new(driver));
@@ -340,6 +429,92 @@ pub unsafe fn discover_and_initialize(
 
 pub fn is_initialized() -> bool {
     unsafe { addr_of!(DRIVER_READY).read() }
+}
+
+pub fn keyboard_ready() -> bool {
+    if !unsafe { addr_of!(DRIVER_READY).read() } {
+        return false;
+    }
+    let Some(driver) = (unsafe { addr_of!(DRIVER).cast::<Driver>().as_ref() }) else {
+        return false;
+    };
+    driver.mode == DeviceMode::Keyboard
+}
+
+pub fn bot_command_count() -> u32 {
+    if !unsafe { addr_of!(DRIVER_READY).read() } {
+        return 0;
+    }
+    let Some(driver) = (unsafe { addr_of!(DRIVER).cast::<Driver>().as_ref() }) else {
+        return 0;
+    };
+    if driver.mode == DeviceMode::MassStorage {
+        driver.bot_command_count
+    } else {
+        0
+    }
+}
+
+pub fn mass_storage_status() -> Result<Option<u32>, Error> {
+    match unsafe { addr_of!(MASS_STORAGE_PROBE).read() } {
+        MassStorageProbeStatus::Unknown => Ok(None),
+        MassStorageProbeStatus::Identified => Err(Error::MassStorageUnavailable),
+        MassStorageProbeStatus::Ready(sectors) => Ok(Some(sectors)),
+        MassStorageProbeStatus::Failed(error) => Err(error),
+    }
+}
+
+pub fn mass_storage_sector_count() -> Option<u32> {
+    if !unsafe { addr_of!(DRIVER_READY).read() } {
+        return None;
+    }
+    let Some(driver) = (unsafe { addr_of!(DRIVER).cast::<Driver>().as_ref() }) else {
+        return None;
+    };
+    if driver.mode == DeviceMode::MassStorage {
+        Some(driver.sector_count)
+    } else {
+        None
+    }
+}
+
+pub fn read_sector(lba: u32, sector: &mut [u8; usb_msc::SECTOR_SIZE]) -> Result<(), Error> {
+    read_sectors(lba, sector)
+}
+
+/// Reads an integral number of 512-byte blocks. An empty buffer succeeds without I/O.
+pub fn read_sectors(lba: u32, buffer: &mut [u8]) -> Result<(), Error> {
+    if buffer.len() % usb_msc::SECTOR_SIZE != 0 {
+        return Err(Error::MassStorageInvalidRead);
+    }
+    if !unsafe { addr_of!(DRIVER_READY).read() } {
+        return Err(Error::MassStorageUnavailable);
+    }
+    let Some(driver) = (unsafe { addr_of_mut!(DRIVER).cast::<Driver>().as_mut() }) else {
+        return Err(Error::MassStorageUnavailable);
+    };
+    if driver.mode != DeviceMode::MassStorage {
+        return Err(Error::MassStorageUnavailable);
+    }
+    let blocks = buffer.len() / usb_msc::SECTOR_SIZE;
+    if blocks == 0 {
+        return Ok(());
+    }
+    let blocks_u32 = u32::try_from(blocks).map_err(|_| Error::MassStorageInvalidRead)?;
+    if lba
+        .checked_add(blocks_u32)
+        .filter(|end| *end <= driver.sector_count)
+        .is_none()
+    {
+        return Err(Error::MassStorageInvalidRead);
+    }
+    for (index, output) in buffer.chunks_exact_mut(usb_msc::SECTOR_SIZE).enumerate() {
+        let block_lba = lba
+            .checked_add(index as u32)
+            .ok_or(Error::MassStorageInvalidRead)?;
+        read_one_sector(driver, block_lba, output)?;
+    }
+    Ok(())
 }
 
 /// Configure PCI MSI first, then enable the primary xHCI interrupter.
@@ -354,6 +529,9 @@ pub fn enable_msi(vector: u8, destination_apic_id: u8) -> Result<MsiInfo, Interr
     let Some(driver) = (unsafe { addr_of_mut!(DRIVER).cast::<Driver>().as_mut() }) else {
         return Err(InterruptError::NotInitialized);
     };
+    if driver.mode != DeviceMode::Keyboard {
+        return Err(InterruptError::MsiUnavailable);
+    }
     if driver.msi_enabled {
         return Err(InterruptError::AlreadyEnabled);
     }
@@ -490,7 +668,7 @@ pub fn poll(output: &mut [u8]) -> usize {
     let Some(driver) = (unsafe { addr_of_mut!(DRIVER).cast::<Driver>().as_mut() }) else {
         return 0;
     };
-    if driver.msi_enabled {
+    if driver.mode != DeviceMode::Keyboard || driver.msi_enabled {
         return 0;
     }
     consume_events(driver, output, true).0
@@ -504,7 +682,7 @@ pub fn handle_interrupt(output: &mut [u8]) -> usize {
     let Some(driver) = (unsafe { addr_of_mut!(DRIVER).cast::<Driver>().as_mut() }) else {
         return 0;
     };
-    if !driver.msi_enabled {
+    if driver.mode != DeviceMode::Keyboard || !driver.msi_enabled {
         return 0;
     }
     driver.msi_interrupts = driver.msi_interrupts.saturating_add(1);
@@ -678,6 +856,11 @@ unsafe fn initialize_mapped_controller(
     let ep0_ring_address = unsafe { addr_of!(DMA.ep0_ring.0) as u64 };
     let control_buffer_address = unsafe { addr_of!(DMA.control_buffer.0) as u64 };
     let endpoint_ring_address = unsafe { addr_of!(DMA.interrupt_ring.0) as u64 };
+    let bulk_in_ring_address = unsafe { addr_of!(DMA.bulk_in_ring.0) as u64 };
+    let bulk_out_ring_address = unsafe { addr_of!(DMA.bulk_out_ring.0) as u64 };
+    let cbw_address = unsafe { addr_of!(DMA.cbw_buffer.0) as u64 };
+    let csw_address = unsafe { addr_of!(DMA.csw_buffer.0) as u64 };
+    let data_address = unsafe { addr_of!(DMA.data_buffer.0) as u64 };
     if [
         dcbaa_address,
         command_ring_address,
@@ -686,6 +869,11 @@ unsafe fn initialize_mapped_controller(
         ep0_ring_address,
         control_buffer_address,
         endpoint_ring_address,
+        bulk_in_ring_address,
+        bulk_out_ring_address,
+        cbw_address,
+        csw_address,
+        data_address,
     ]
     .iter()
     .any(|address| address & 0x3f != 0)
@@ -697,6 +885,8 @@ unsafe fn initialize_mapped_controller(
         initialize_link_trb(command_ring_address, COMMAND_TRB_COUNT);
         initialize_link_trb(ep0_ring_address, TRANSFER_TRB_COUNT);
         initialize_link_trb(endpoint_ring_address, TRANSFER_TRB_COUNT);
+        initialize_link_trb(bulk_in_ring_address, TRANSFER_TRB_COUNT);
+        initialize_link_trb(bulk_out_ring_address, TRANSFER_TRB_COUNT);
         let erst = addr_of_mut!(DMA.erst.0).cast::<u64>();
         write_volatile(erst, event_ring_address);
         write_volatile(erst.add(1), EVENT_TRB_COUNT as u64);
@@ -716,12 +906,23 @@ unsafe fn initialize_mapped_controller(
         speed: 0,
         slot: 0,
         endpoint: 0,
+        mode: DeviceMode::Keyboard,
+        interface_number: 0,
+        bulk_in_endpoint: 0,
+        bulk_out_endpoint: 0,
+        bulk_in_packet_size: 0,
+        bulk_out_packet_size: 0,
+        sector_count: 0,
+        bot_tag: 1,
+        bot_command_count: 0,
         max_packet_size: 0,
         event_index: 0,
         event_cycle: true,
         command_cursor: RingCursor::new(),
         ep0_cursor: RingCursor::new(),
         interrupt_cursor: RingCursor::new(),
+        bulk_in_cursor: RingCursor::new(),
+        bulk_out_cursor: RingCursor::new(),
         decoder: BootKeyboardDecoder::new(),
         transfer_timeout_injected: false,
         msi_enabled: false,
@@ -853,39 +1054,99 @@ unsafe fn initialize_mapped_controller(
     }
     fence(Ordering::Acquire);
     let descriptor_bytes = unsafe { core::slice::from_raw_parts(control_buffer, total_length) };
-    let keyboard = match usb_hid::find_boot_keyboard(descriptor_bytes) {
-        Ok(endpoint) => endpoint,
-        Err(DescriptorError::NoBootKeyboard) => return Err(Error::NoBootKeyboard),
-        Err(_) => return Err(Error::MalformedDescriptor),
-    };
-
-    unsafe {
-        control_transfer(
-            &mut driver,
-            SetupPacket::no_data(0x00, 9, keyboard.configuration_value as u16, 0),
-        )?;
-        control_transfer(
-            &mut driver,
-            SetupPacket::no_data(0x21, 0x0b, 0, keyboard.interface_number as u16),
-        )?;
-        control_transfer(
-            &mut driver,
-            SetupPacket::no_data(0x21, 0x0a, 0, keyboard.interface_number as u16),
-        )?;
-        configure_interrupt_endpoint(
-            &mut driver,
-            context_size,
-            input_context_address,
-            output_context_address,
-            endpoint_ring_address,
-            keyboard,
-        )?;
-        driver.endpoint = ((keyboard.endpoint_address & 0x0f) * 2)
-            | u8::from(keyboard.endpoint_address & 0x80 != 0);
-        if driver.endpoint == 0 || driver.endpoint > 31 {
-            return Err(Error::UnsupportedEndpoint);
+    match usb_hid::find_boot_keyboard(descriptor_bytes) {
+        Ok(keyboard) => {
+            // Preserve the original HID Boot Keyboard control and MSI path verbatim.
+            unsafe {
+                control_transfer(
+                    &mut driver,
+                    SetupPacket::no_data(0x00, 9, keyboard.configuration_value as u16, 0),
+                )?;
+                control_transfer(
+                    &mut driver,
+                    SetupPacket::no_data(0x21, 0x0b, 0, keyboard.interface_number as u16),
+                )?;
+                control_transfer(
+                    &mut driver,
+                    SetupPacket::no_data(0x21, 0x0a, 0, keyboard.interface_number as u16),
+                )?;
+                configure_interrupt_endpoint(
+                    &mut driver,
+                    context_size,
+                    input_context_address,
+                    output_context_address,
+                    endpoint_ring_address,
+                    keyboard,
+                )?;
+                driver.endpoint = ((keyboard.endpoint_address & 0x0f) * 2)
+                    | u8::from(keyboard.endpoint_address & 0x80 != 0);
+                if driver.endpoint == 0 || driver.endpoint > 31 {
+                    return Err(Error::UnsupportedEndpoint);
+                }
+                driver.interface_number = keyboard.interface_number;
+                queue_interrupt_transfer(&mut driver)?;
+            }
         }
-        queue_interrupt_transfer(&mut driver)?;
+        Err(DescriptorError::NoBootKeyboard) => {
+            let endpoints = match usb_msc::find_bot_endpoints(descriptor_bytes, speed) {
+                Ok(endpoints) => endpoints,
+                Err(usb_msc::DescriptorError::NoBotInterface)
+                    if !configuration_has_mass_storage_class(descriptor_bytes) =>
+                {
+                    return Err(
+                        if configuration_has_interface_class(descriptor_bytes, 0x03) {
+                            Error::NoBootKeyboard
+                        } else {
+                            Error::UnsupportedDeviceClass
+                        },
+                    );
+                }
+                Err(error) => {
+                    if configuration_has_mass_storage_class(descriptor_bytes) {
+                        unsafe {
+                            addr_of_mut!(MASS_STORAGE_PROBE)
+                                .write(MassStorageProbeStatus::Identified)
+                        };
+                        return Err(Error::MassStorageDescriptor);
+                    }
+                    return Err(match error {
+                        usb_msc::DescriptorError::Malformed => Error::MalformedDescriptor,
+                        usb_msc::DescriptorError::Unsupported
+                        | usb_msc::DescriptorError::NoBotInterface => Error::NoBootKeyboard,
+                    });
+                }
+            };
+            unsafe { addr_of_mut!(MASS_STORAGE_PROBE).write(MassStorageProbeStatus::Identified) };
+            unsafe {
+                control_transfer(
+                    &mut driver,
+                    SetupPacket::no_data(0x00, 9, endpoints.configuration_value as u16, 0),
+                )?;
+                control_transfer(
+                    &mut driver,
+                    SetupPacket::no_data(0x01, 11, 0, endpoints.interface_number as u16),
+                )?;
+                configure_bulk_endpoints(
+                    &mut driver,
+                    context_size,
+                    input_context_address,
+                    output_context_address,
+                    endpoints,
+                )?;
+            }
+            driver.mode = DeviceMode::MassStorage;
+            driver.interface_number = endpoints.interface_number;
+            driver.bulk_in_endpoint = endpoints.bulk_in_address;
+            driver.bulk_out_endpoint = endpoints.bulk_out_address;
+            driver.bulk_in_packet_size = endpoints.bulk_in_max_packet_size;
+            driver.bulk_out_packet_size = endpoints.bulk_out_max_packet_size;
+            driver.sector_count = initialize_mass_storage(&mut driver)?;
+        }
+        Err(_) if configuration_has_mass_storage_class(descriptor_bytes) => {
+            unsafe { addr_of_mut!(MASS_STORAGE_PROBE).write(MassStorageProbeStatus::Identified) };
+            return Err(Error::MassStorageDescriptor);
+        }
+        Err(_) => return Err(Error::MalformedDescriptor),
     }
     Ok(driver)
 }
@@ -1104,6 +1365,301 @@ unsafe fn configure_interrupt_endpoint(
     driver.endpoint = endpoint_id;
     driver.max_packet_size = endpoint.max_packet_size;
     Ok(())
+}
+
+fn configuration_has_mass_storage_class(configuration: &[u8]) -> bool {
+    configuration_has_interface_class(configuration, 0x08)
+}
+
+fn configuration_has_interface_class(configuration: &[u8], class: u8) -> bool {
+    if configuration.len() < 9 {
+        return false;
+    }
+    // Scan only bounded, complete interface-descriptor candidates. This deliberately
+    // errs toward claiming a malformed class-08 descriptor so it cannot trigger fallback.
+    (9..configuration.len().saturating_sub(8)).any(|offset| {
+        configuration[offset] >= 9
+            && configuration[offset + 1] == 4
+            && configuration[offset + 5] == class
+    })
+}
+
+unsafe fn configure_bulk_endpoints(
+    driver: &mut Driver,
+    context_size: usize,
+    input_context_address: u64,
+    output_context_address: u64,
+    endpoints: BulkEndpoints,
+) -> Result<(), Error> {
+    let in_id = (endpoints.bulk_in_address & 0x0f) * 2 + 1;
+    let out_id = (endpoints.bulk_out_address & 0x0f) * 2;
+    if in_id == 0 || out_id == 0 || in_id > 31 || out_id > 31 {
+        return Err(Error::UnsupportedEndpoint);
+    }
+    let max_endpoint_id = in_id.max(out_id);
+    let in_ring_address = unsafe { addr_of!(DMA.bulk_in_ring.0) as u64 };
+    let out_ring_address = unsafe { addr_of!(DMA.bulk_out_ring.0) as u64 };
+    let input = input_context_address as *mut u8;
+    let output = output_context_address as *const u8;
+    unsafe {
+        copy_nonoverlapping(output, input.add(context_size), context_size);
+        write_input_control_context(input, 1 | (1u32 << in_id) | (1u32 << out_id));
+        let slot = input.add(context_size).cast::<u32>();
+        let slot_dword0 = read_volatile(slot);
+        write_volatile(
+            slot,
+            (slot_dword0 & !(0x1f << 27)) | ((max_endpoint_id as u32) << 27),
+        );
+        write_bulk_endpoint_context(
+            input,
+            context_size,
+            in_id,
+            ENDPOINT_TYPE_BULK_IN,
+            endpoints.bulk_in_max_packet_size,
+            in_ring_address,
+        );
+        write_bulk_endpoint_context(
+            input,
+            context_size,
+            out_id,
+            ENDPOINT_TYPE_BULK_OUT,
+            endpoints.bulk_out_max_packet_size,
+            out_ring_address,
+        );
+        fence(Ordering::Release);
+        issue_command(
+            driver,
+            input_context_address,
+            0,
+            TRB_TYPE_CONFIGURE_ENDPOINT,
+            driver.slot,
+        )?;
+    }
+    driver.bulk_in_endpoint = endpoints.bulk_in_address;
+    driver.bulk_out_endpoint = endpoints.bulk_out_address;
+    driver.bulk_in_packet_size = endpoints.bulk_in_max_packet_size;
+    driver.bulk_out_packet_size = endpoints.bulk_out_max_packet_size;
+    Ok(())
+}
+
+unsafe fn write_bulk_endpoint_context(
+    input: *mut u8,
+    context_size: usize,
+    endpoint_id: u8,
+    endpoint_type: u32,
+    max_packet_size: u16,
+    ring_address: u64,
+) {
+    let endpoint = unsafe {
+        input
+            .add((1 + endpoint_id as usize) * context_size)
+            .cast::<u32>()
+    };
+    unsafe {
+        write_volatile(endpoint, 0); // Bulk endpoints have no periodic interval.
+        write_volatile(
+            endpoint.add(1),
+            (endpoint_type << 3) | (3 << 1) | ((max_packet_size as u32) << 16),
+        );
+        write_volatile(endpoint.add(2), ring_address as u32 | 1);
+        write_volatile(endpoint.add(3), (ring_address >> 32) as u32);
+        write_volatile(endpoint.add(4), max_packet_size as u32);
+    }
+}
+
+fn initialize_mass_storage(driver: &mut Driver) -> Result<u32, Error> {
+    let mut inquiry = [0u8; 36];
+    require_bot_passed(execute_bot_command(
+        driver,
+        &usb_msc::inquiry_cdb(),
+        Some(&mut inquiry),
+    )?)?;
+
+    match execute_bot_command(driver, &usb_msc::test_unit_ready_cdb(), None)? {
+        CswStatus::Passed => {}
+        CswStatus::Failed => {
+            let mut sense = [0u8; 18];
+            require_bot_passed(execute_bot_command(
+                driver,
+                &usb_msc::request_sense_cdb(),
+                Some(&mut sense),
+            )?)?;
+            return Err(Error::MassStorageCommandFailed);
+        }
+    }
+
+    let mut capacity = [0u8; 8];
+    require_bot_passed(execute_bot_command(
+        driver,
+        &usb_msc::read_capacity10_cdb(),
+        Some(&mut capacity),
+    )?)?;
+    usb_msc::parse_read_capacity10(&capacity).map_err(Error::MassStorageBot)
+}
+
+fn require_bot_passed(status: CswStatus) -> Result<(), Error> {
+    if status == CswStatus::Passed {
+        Ok(())
+    } else {
+        Err(Error::MassStorageCommandFailed)
+    }
+}
+
+fn execute_bot_command(
+    driver: &mut Driver,
+    cdb: &[u8],
+    data_in: Option<&mut [u8]>,
+) -> Result<CswStatus, Error> {
+    let data_length = data_in.as_ref().map_or(0, |data| data.len());
+    if data_length > usb_msc::SECTOR_SIZE {
+        return Err(Error::MassStorageInvalidRead);
+    }
+    let transfer_length = u32::try_from(data_length).map_err(|_| Error::MassStorageInvalidRead)?;
+    let tag = driver.bot_tag;
+    driver.bot_tag = driver.bot_tag.wrapping_add(1);
+    if driver.bot_tag == 0 {
+        driver.bot_tag = 1;
+    }
+    let cbw =
+        Cbw::new(tag, transfer_length, data_length != 0, 0, cdb).map_err(Error::MassStorageBot)?;
+    let cbw_ptr = unsafe { addr_of_mut!(DMA.cbw_buffer.0).cast::<u8>() };
+    for (index, byte) in cbw.as_bytes().iter().copied().enumerate() {
+        unsafe { write_volatile(cbw_ptr.add(index), byte) };
+    }
+    let result = (|| {
+        // Count only submitted commands; denied write/flush paths never reach here.
+        driver.bot_command_count = driver.bot_command_count.saturating_add(1);
+        bulk_transfer(driver, false, cbw_ptr, usb_msc::CBW_BYTES)?;
+
+        if let Some(data) = data_in {
+            let data_ptr = unsafe { addr_of_mut!(DMA.data_buffer.0).cast::<u8>() };
+            for index in 0..data.len() {
+                unsafe { write_volatile(data_ptr.add(index), 0) };
+            }
+            bulk_transfer(driver, true, data_ptr, data.len())?;
+            fence(Ordering::Acquire);
+            for (index, byte) in data.iter_mut().enumerate() {
+                *byte = unsafe { read_volatile(data_ptr.add(index)) };
+            }
+        }
+
+        let csw_ptr = unsafe { addr_of_mut!(DMA.csw_buffer.0).cast::<u8>() };
+        for index in 0..usb_msc::CSW_BYTES {
+            unsafe { write_volatile(csw_ptr.add(index), 0) };
+        }
+        bulk_transfer(driver, true, csw_ptr, usb_msc::CSW_BYTES)?;
+        fence(Ordering::Acquire);
+        let mut csw_bytes = [0u8; usb_msc::CSW_BYTES];
+        for (index, byte) in csw_bytes.iter_mut().enumerate() {
+            *byte = unsafe { read_volatile(csw_ptr.add(index)) };
+        }
+        let parsed =
+            usb_msc::parse_csw(&csw_bytes, tag, transfer_length).map_err(Error::MassStorageBot)?;
+        if parsed.status == CswStatus::Passed && parsed.residue != 0 {
+            return Err(Error::MassStorageBot(BotError::CswResidue));
+        }
+        Ok(parsed.status)
+    })();
+    match result {
+        Ok(status) => Ok(status),
+        Err(error) => {
+            recover_bot(driver).map_err(|_| Error::MassStorageRecoveryFailed)?;
+            Err(error)
+        }
+    }
+}
+
+fn bulk_transfer(
+    driver: &mut Driver,
+    data_in: bool,
+    buffer: *mut u8,
+    length: usize,
+) -> Result<(), Error> {
+    if length == 0 || length > 0x00ff_ffff {
+        return Err(Error::MassStorageInvalidRead);
+    }
+    let endpoint_id = if data_in {
+        if driver.bulk_in_packet_size == 0 {
+            return Err(Error::UnsupportedEndpoint);
+        }
+        (driver.bulk_in_endpoint & 0x0f) * 2 + 1
+    } else {
+        if driver.bulk_out_packet_size == 0 {
+            return Err(Error::UnsupportedEndpoint);
+        }
+        (driver.bulk_out_endpoint & 0x0f) * 2
+    };
+    let (ring, ring_base, cursor) = unsafe {
+        if data_in {
+            (
+                addr_of_mut!(DMA.bulk_in_ring.0).cast::<Trb>(),
+                addr_of!(DMA.bulk_in_ring.0) as u64,
+                &mut driver.bulk_in_cursor,
+            )
+        } else {
+            (
+                addr_of_mut!(DMA.bulk_out_ring.0).cast::<Trb>(),
+                addr_of!(DMA.bulk_out_ring.0) as u64,
+                &mut driver.bulk_out_cursor,
+            )
+        }
+    };
+    let trb = Trb {
+        parameter: buffer as u64,
+        status: length as u32,
+        control: (TRB_TYPE_NORMAL << TRB_TYPE_SHIFT) | TRB_IOC | if data_in { TRB_ISP } else { 0 },
+    };
+    let trb_address = unsafe { push_ring_trb(ring, ring_base, TRANSFER_TRB_COUNT, cursor, trb) };
+    unsafe {
+        fence(Ordering::Release);
+        ring_doorbell(driver.doorbells, driver.slot, endpoint_id as u32);
+    }
+    let event = unsafe { wait_for_transfer_event(driver, endpoint_id, false)? };
+    let completion = (event.status >> 24) as u8;
+    if event.parameter != trb_address {
+        return Err(Error::TransferFailed(completion));
+    }
+    if completion == COMPLETION_STALL {
+        return Err(Error::MassStorageStall);
+    }
+    if completion != COMPLETION_SUCCESS {
+        return Err(Error::TransferFailed(completion));
+    }
+    let residual = (event.status & 0x00ff_ffff) as usize;
+    if residual > length || length - residual != length {
+        return Err(Error::MassStorageTransferLength);
+    }
+    Ok(())
+}
+
+fn recover_bot(driver: &mut Driver) -> Result<(), Error> {
+    let interface_number = driver.interface_number;
+    let bulk_in_endpoint = driver.bulk_in_endpoint;
+    let bulk_out_endpoint = driver.bulk_out_endpoint;
+    unsafe {
+        control_transfer(
+            driver,
+            SetupPacket::no_data(0x21, 0xff, 0, interface_number as u16),
+        )?;
+        control_transfer(
+            driver,
+            SetupPacket::no_data(0x02, 1, 0, bulk_in_endpoint as u16),
+        )?;
+        control_transfer(
+            driver,
+            SetupPacket::no_data(0x02, 1, 0, bulk_out_endpoint as u16),
+        )?;
+    }
+    Ok(())
+}
+
+fn read_one_sector(driver: &mut Driver, lba: u32, output: &mut [u8]) -> Result<(), Error> {
+    let cdb = usb_msc::read10_cdb(lba, 1, driver.sector_count).map_err(Error::MassStorageBot)?;
+    if output.len() != usb_msc::SECTOR_SIZE {
+        return Err(Error::MassStorageInvalidRead);
+    }
+    let status = execute_bot_command(driver, &cdb, Some(output))?;
+    require_bot_passed(status)
 }
 
 unsafe fn update_ep0_max_packet(
