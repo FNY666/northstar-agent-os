@@ -163,7 +163,7 @@ def qemu_args(build: Path, case_dir: Path, topology: tuple[str, ...]):
     elif "xhci" in topology:
         args += ["-device", "qemu-xhci,id=xhci"]
     if "keyboard" in topology:
-        args += ["-device", "usb-kbd,bus=xhci.0,port=1"]
+        args += ["-device", "usb-kbd,id=northstar-kbd,bus=xhci.0,port=1"]
     if "mouse" in topology:
         args += ["-device", "usb-mouse,bus=xhci.0,port=1"]
     return args
@@ -370,9 +370,114 @@ def run_msi_positive():
         stop_case(case)
 
 
+def run_disconnect_case(label: str, topology: tuple[str, ...], msi: bool):
+    case = None
+    try:
+        case = start_case(label, "default", topology)
+        proc, client, serial = case
+        if msi:
+            cursor, output = wait_for(
+                proc, serial, b"readback=verified transport=interrupt\r\n"
+            )
+            if b"NORTHSTAR_XHCI_MSI_READY" not in output or b"NORTHSTAR_XHCI_KEYBOARD_READY" not in output:
+                raise RuntimeError(f"{label}: xHCI/MSI keyboard did not reach ready state: {output[-2200:]!r}")
+        else:
+            cursor, output = wait_for(
+                proc, serial, b"transport=polling interrupts=off dma=static\r\n"
+            )
+            if not re.search(
+                rb"NORTHSTAR_XHCI_KEYBOARD_READY port=\d+ slot=\d+ endpoint=\d+ "
+                rb"transport=polling interrupts=off dma=static\r\n",
+                output,
+            ):
+                raise RuntimeError(f"{label}: polling keyboard did not reach ready state: {output[-1800:]!r}")
+            cursor, output = wait_for(
+                proc, serial,
+                b"NORTHSTAR_XHCI_INTERRUPT_FALLBACK reason=msi_unavailable transport=polling\r\n",
+                cursor,
+            )
+        cursor = wait_shell(case)
+
+        # Prove the selected transport accepted an input before removing its device.
+        type_text(client, "help\n")
+        source = (
+            b"NORTHSTAR_KEYBOARD_INPUT_SOURCE source=xhci_msi"
+            if msi else
+            b"NORTHSTAR_KEYBOARD_INPUT_SOURCE source=xhci irq1=0 queue=bounded\r\n"
+        )
+        cursor, output = wait_for(proc, serial, source, cursor)
+        if msi:
+            cursor, output = wait_for(proc, serial, b"queue=bounded\r\n", cursor)
+            if not re.search(
+                rb"NORTHSTAR_KEYBOARD_INPUT_SOURCE source=xhci_msi handler=\d+ "
+                rb"events=\d+ lapic_eoi=\d+ queue=bounded\r\n",
+                output,
+            ):
+                raise RuntimeError(f"{label}: missing MSI delivery/EOI evidence: {output[-1800:]!r}")
+        cursor, output = wait_for(proc, serial, HELP_LINE, cursor)
+        cursor, output = wait_for(proc, serial, b"northstar# ", cursor)
+        baseline = serial_bytes(serial)
+        if baseline.count(HELP_LINE) != 1 or baseline.count(b"NORTHSTAR_KEYBOARD_INPUT_SOURCE") != 1:
+            raise RuntimeError(f"{label}: baseline keyboard input was not uniquely accepted: {baseline[-2400:]!r}")
+
+        qmp_call(client, "device_del", {"id": "northstar-kbd"})
+        _, output = wait_for(
+            proc, serial, b"dma=retained\r\n", len(baseline), seconds=20
+        )
+        transcript = serial_bytes(serial)
+        disconnect_record = re.compile(
+            rb"NORTHSTAR_XHCI_DEVICE_DISCONNECTED port=\d+ "
+            rb"source=port_status halted=1 bus_master=0 dma=retained\r\n"
+        )
+        records = disconnect_record.findall(transcript)
+        if len(records) != 1 or transcript.count(b"NORTHSTAR_XHCI_DEVICE_DISCONNECTED") != 1:
+            raise RuntimeError(
+                f"{label}: expected one Halted/BME-cleared/DMA-retained report, "
+                f"got records={records!r}; serial={transcript[-2400:]!r}"
+            )
+
+        # Try another line after the removal. It must not reach the shell through
+        # the removed xHCI device, and the guest must remain responsive and alive.
+        input_rejected = False
+        try:
+            type_text(client, "help\n")
+        except RuntimeError as exc:
+            if "Input handler not found for event type key" not in str(exc):
+                raise
+            input_rejected = True
+        deadline = time.monotonic() + 0.75
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"{label}: QEMU exited after detach: {serial_bytes(serial)[-2400:]!r}")
+            time.sleep(0.03)
+        transcript = serial_bytes(serial)
+        if transcript.count(HELP_LINE) != 1:
+            raise RuntimeError(f"{label}: post-detach keyboard input reached shell: {transcript[-2400:]!r}")
+        if transcript.count(b"NORTHSTAR_KEYBOARD_INPUT_SOURCE") != 1:
+            raise RuntimeError(f"{label}: keyboard input was reported after detach: {transcript[-2400:]!r}")
+        if transcript.count(b"NORTHSTAR_XHCI_DEVICE_DISCONNECTED") != 1:
+            raise RuntimeError(f"{label}: disconnect was reported more than once: {transcript[-2400:]!r}")
+        if b"PANIC" in transcript or b"NORTHSTAR_BOOT_FAIL" in transcript:
+            raise RuntimeError(f"{label}: panic/boot failure after detach: {transcript[-2400:]!r}")
+        status = qmp_call(client, "query-status")
+        if status.get("status") != "running":
+            raise RuntimeError(f"{label}: guest was not responsive after detach: {status!r}")
+        mode = "MSI" if msi else "polling"
+        rejection = "; QMP rejected key injection after device removal" if input_rejected else ""
+        print(
+            f"PASS: {label}: {mode} xHCI QMP device_del produced exactly one "
+            "halted=1 bus_master=0 dma=retained report; no post-detach keyboard input, panic, or hang"
+            f"{rejection}"
+        )
+    finally:
+        stop_case(case)
+
+
 def main():
     run_positive()
     run_msi_positive()
+    run_disconnect_case("disconnect-usb-keyboard", ("xhci", "keyboard"), False)
+    run_disconnect_case("disconnect-usb-keyboard-msi", ("xhci-msi", "keyboard"), True)
     run_boot_assertion(
         "no-controller", "default", (),
         b"NORTHSTAR_XHCI_KEYBOARD_UNAVAILABLE reason=no_controller fallback=ps2\r\n",
@@ -393,7 +498,7 @@ def main():
         "transfer-timeout", "transfer-timeout", ("xhci", "keyboard"),
         b"NORTHSTAR_XHCI_KEYBOARD_UNAVAILABLE reason=transfer_timeout fallback=ps2\r\n",
     )
-    print("NORTHSTAR_XHCI_KEYBOARD_QEMU_OK bios=1 polling=1 msi=1 i8042_off=1 shift=1 ordinary_keys=1 backspace=1 enter=1 exact_help=1 handler=1 event_ring=1 lapic_eoi=1 no_controller=1 empty_port=1 mouse_only=1 controller_timeout=1 transfer_timeout=1")
+    print("NORTHSTAR_XHCI_KEYBOARD_QEMU_OK bios=1 polling=1 msi=1 disconnect_polling=1 disconnect_msi=1 i8042_off=1 shift=1 ordinary_keys=1 backspace=1 enter=1 exact_help=1 handler=1 event_ring=1 lapic_eoi=1 no_controller=1 empty_port=1 mouse_only=1 controller_timeout=1 transfer_timeout=1")
 
 
 if __name__ == "__main__":

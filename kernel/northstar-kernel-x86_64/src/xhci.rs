@@ -4,8 +4,9 @@
 //! one xAPIC MSI after the IDT and Local APIC are ready; unsupported MSI keeps
 //! the existing TTY polling path. The DMA arena is static kernel BSS,
 //! identity-mapped, and retained for the controller's lifetime. This slice
-//! excludes hubs, general HID descriptors, hotplug guarantees, MSC writes/UAS/
-//! multiple LUNs, MSI-X, SMP, and x2APIC.
+//! supports fail-closed detach of the active device but excludes reconnection,
+//! hubs, general HID descriptors, MSC writes/UAS/multiple LUNs, MSI-X, SMP,
+//! and x2APIC.
 
 use core::mem::{size_of, MaybeUninit};
 use core::ptr::{
@@ -16,6 +17,10 @@ use core::sync::atomic::{fence, Ordering};
 use crate::pci::{self, PciAddress, PciDevice};
 use crate::usb_hid::{self, BootKeyboardDecoder, DescriptorError, KeyboardEndpoint};
 use crate::usb_msc::{self, BotError, BulkEndpoints, Cbw, CswStatus};
+use crate::xhci_safety::{
+    event_port_id, portsc_acknowledgement_value, stop_controller_sequence, ControllerStopStatus,
+    DeviceConnection, PORTSC_CCS, PORTSC_CHANGE_MASK,
+};
 
 const XHCI_CLASS_CODE: u32 = 0x0c_0330;
 const PCI_COMMAND: u8 = 0x04;
@@ -57,7 +62,6 @@ const USBSTS_CNR: u32 = 1 << 11;
 const USBCMD_RUN: u32 = 1 << 0;
 const USBCMD_HCRST: u32 = 1 << 1;
 const USBCMD_INTE: u32 = 1 << 2;
-const PORTSC_CCS: u32 = 1 << 0;
 const PORTSC_PED: u32 = 1 << 1;
 const PORTSC_PR: u32 = 1 << 4;
 const PORTSC_SPEED_MASK: u32 = 0x0f << 10;
@@ -137,6 +141,7 @@ pub enum Error {
     MassStorageRecoveryFailed,
     MassStorageInvalidRead,
     MassStorageStall,
+    DeviceDisconnected,
 }
 
 impl Error {
@@ -173,6 +178,7 @@ impl Error {
             Self::MassStorageRecoveryFailed => b"mass_storage_recovery_failed",
             Self::MassStorageInvalidRead => b"mass_storage_invalid_read",
             Self::MassStorageStall => b"mass_storage_stall",
+            Self::DeviceDisconnected => b"device_disconnected",
         }
     }
 }
@@ -231,6 +237,13 @@ pub struct DeviceInfo {
     pub bulk_in_endpoint: u8,
     pub bulk_out_endpoint: u8,
     pub sector_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DisconnectReport {
+    pub port: u8,
+    pub halted: bool,
+    pub bus_master_disabled: bool,
 }
 
 #[repr(C, align(16))]
@@ -321,6 +334,7 @@ struct Driver {
     original_command: u16,
     port_count: u8,
     port: u8,
+    connection: DeviceConnection,
     speed: u8,
     slot: u8,
     endpoint: u8,
@@ -356,6 +370,7 @@ enum DeviceMode {
 
 static mut DRIVER: MaybeUninit<Driver> = MaybeUninit::uninit();
 static mut DRIVER_READY: bool = false;
+static mut DISCONNECT_REPORT: Option<DisconnectReport> = None;
 
 #[derive(Clone, Copy)]
 enum MassStorageProbeStatus {
@@ -429,6 +444,12 @@ pub unsafe fn discover_and_initialize(
 
 pub fn is_initialized() -> bool {
     unsafe { addr_of!(DRIVER_READY).read() }
+}
+
+pub fn take_disconnect_report() -> Option<DisconnectReport> {
+    let report = unsafe { addr_of!(DISCONNECT_REPORT).read() };
+    unsafe { addr_of_mut!(DISCONNECT_REPORT).write(None) };
+    report
 }
 
 pub fn keyboard_ready() -> bool {
@@ -671,6 +692,9 @@ pub fn poll(output: &mut [u8]) -> usize {
     if driver.mode != DeviceMode::Keyboard || driver.msi_enabled {
         return 0;
     }
+    if ensure_device_connected(driver).is_err() {
+        return 0;
+    }
     consume_events(driver, output, true).0
 }
 
@@ -685,6 +709,9 @@ pub fn handle_interrupt(output: &mut [u8]) -> usize {
     if driver.mode != DeviceMode::Keyboard || !driver.msi_enabled {
         return 0;
     }
+    if ensure_device_connected(driver).is_err() {
+        return 0;
+    }
     driver.msi_interrupts = driver.msi_interrupts.saturating_add(1);
     let status = mmio_read32(driver.operational, OP_USBSTS);
     if status & USBSTS_EINT != 0 {
@@ -695,7 +722,7 @@ pub fn handle_interrupt(output: &mut [u8]) -> usize {
         unsafe { write_mmio32(driver.runtime, RT_IMAN, IMAN_IP | (iman & IMAN_IE)) };
     }
     if status & USBSTS_HSE != 0 {
-        stop_driver(driver);
+        stop_driver(driver, Error::ControllerNotReady);
         return 0;
     }
     let (written, events) = consume_events(driver, output, false);
@@ -717,8 +744,14 @@ fn consume_events(
         events += 1;
         let trb_type = (event.control >> TRB_TYPE_SHIFT) & 0x3f;
         if trb_type == TRB_TYPE_HOST_CONTROLLER_EVENT {
-            stop_driver(driver);
+            stop_driver(driver, Error::ControllerNotReady);
             break;
+        }
+        if trb_type == TRB_TYPE_PORT_STATUS_EVENT {
+            if handle_port_status_event(driver, event) {
+                break;
+            }
+            continue;
         }
         if trb_type != TRB_TYPE_TRANSFER_EVENT
             || ((event.control >> 24) & 0xff) as u8 != driver.slot
@@ -742,11 +775,13 @@ fn consume_events(
                 written += driver.decoder.feed(&report, &mut output[written..]);
             }
         } else {
-            stop_driver(driver);
+            stop_driver(driver, Error::TransferFailed(completion));
             break;
         }
-        if unsafe { queue_interrupt_transfer(driver) }.is_err() {
-            stop_driver(driver);
+        if let Err(error) = unsafe { queue_interrupt_transfer(driver) } {
+            if driver.connection.can_submit_io() {
+                stop_driver(driver, error);
+            }
             break;
         }
         // Only one interrupt-IN request is outstanding at a time. The next
@@ -764,11 +799,9 @@ unsafe fn initialize_device(
 ) -> Result<Driver, Error> {
     let (bar_base, bar_size, original_command) = unsafe { probe_bar0(device.address)? };
     if !map_mmio(bar_base, bar_size) {
-        restore_command(device.address, original_command & !PCI_COMMAND_BUS_MASTER);
         return Err(Error::MmioMapFailed);
     }
     if unsafe { pci::disable_message_signaled_interrupts(device.address) }.is_err() {
-        restore_command(device.address, original_command & !PCI_COMMAND_BUS_MASTER);
         return Err(Error::PciConfig);
     }
     let enabled_command =
@@ -777,14 +810,17 @@ unsafe fn initialize_device(
     let command_readback = match unsafe { pci::read_config(device.address, PCI_COMMAND) } {
         Ok(value) => value as u16,
         Err(_) => {
-            restore_command(device.address, original_command & !PCI_COMMAND_BUS_MASTER);
+            let _ = unsafe {
+                deactivate_controller(device.address, bar_base, bar_size, original_command)
+            };
             return Err(Error::PciConfig);
         }
     };
     if command_readback & (PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER | PCI_COMMAND_INTX_DISABLE)
         != (PCI_COMMAND_MEMORY | PCI_COMMAND_BUS_MASTER | PCI_COMMAND_INTX_DISABLE)
     {
-        restore_command(device.address, original_command & !PCI_COMMAND_BUS_MASTER);
+        let _ =
+            unsafe { deactivate_controller(device.address, bar_base, bar_size, original_command) };
         return Err(Error::PciConfig);
     }
 
@@ -903,6 +939,7 @@ unsafe fn initialize_mapped_controller(
         original_command: 0,
         port_count,
         port: 0,
+        connection: DeviceConnection::connected(),
         speed: 0,
         slot: 0,
         endpoint: 0,
@@ -1191,6 +1228,7 @@ impl SetupPacket {
 }
 
 unsafe fn control_transfer(driver: &mut Driver, setup: SetupPacket) -> Result<usize, Error> {
+    ensure_device_connected(driver)?;
     let ring = unsafe { addr_of_mut!(DMA.ep0_ring.0).cast::<Trb>() };
     let ring_base = ring as u64;
     let transfer_type = if setup.length == 0 {
@@ -1283,10 +1321,18 @@ unsafe fn wait_for_transfer_event(
     force_timeout: bool,
 ) -> Result<Trb, Error> {
     for _ in 0..TRANSFER_SPIN_LIMIT {
+        ensure_device_connected(driver)?;
         if let Some(event) = unsafe { take_event(driver) } {
             let trb_type = (event.control >> TRB_TYPE_SHIFT) & 0x3f;
             if trb_type == TRB_TYPE_HOST_CONTROLLER_EVENT {
+                stop_driver(driver, Error::ControllerNotReady);
                 return Err(Error::ControllerNotReady);
+            }
+            if trb_type == TRB_TYPE_PORT_STATUS_EVENT {
+                if handle_port_status_event(driver, event) {
+                    return Err(Error::DeviceDisconnected);
+                }
+                continue;
             }
             if trb_type == TRB_TYPE_TRANSFER_EVENT
                 && ((event.control >> 24) & 0xff) as u8 == driver.slot
@@ -1510,6 +1556,7 @@ fn execute_bot_command(
     cdb: &[u8],
     data_in: Option<&mut [u8]>,
 ) -> Result<CswStatus, Error> {
+    ensure_device_connected(driver)?;
     let data_length = data_in.as_ref().map_or(0, |data| data.len());
     if data_length > usb_msc::SECTOR_SIZE {
         return Err(Error::MassStorageInvalidRead);
@@ -1527,9 +1574,9 @@ fn execute_bot_command(
         unsafe { write_volatile(cbw_ptr.add(index), byte) };
     }
     let result = (|| {
-        // Count only submitted commands; denied write/flush paths never reach here.
-        driver.bot_command_count = driver.bot_command_count.saturating_add(1);
         bulk_transfer(driver, false, cbw_ptr, usb_msc::CBW_BYTES)?;
+        // Count only a CBW that reached the device, not a denied pre-submit path.
+        driver.bot_command_count = driver.bot_command_count.saturating_add(1);
 
         if let Some(data) = data_in {
             let data_ptr = unsafe { addr_of_mut!(DMA.data_buffer.0).cast::<u8>() };
@@ -1562,8 +1609,11 @@ fn execute_bot_command(
     })();
     match result {
         Ok(status) => Ok(status),
+        Err(Error::DeviceDisconnected) => Err(Error::DeviceDisconnected),
         Err(error) => {
-            recover_bot(driver).map_err(|_| Error::MassStorageRecoveryFailed)?;
+            if driver.connection.can_submit_io() {
+                recover_bot(driver).map_err(|_| Error::MassStorageRecoveryFailed)?;
+            }
             Err(error)
         }
     }
@@ -1575,6 +1625,7 @@ fn bulk_transfer(
     buffer: *mut u8,
     length: usize,
 ) -> Result<(), Error> {
+    ensure_device_connected(driver)?;
     if length == 0 || length > 0x00ff_ffff {
         return Err(Error::MassStorageInvalidRead);
     }
@@ -1726,6 +1777,7 @@ unsafe fn issue_command(
     trb_type: u32,
     slot: u8,
 ) -> Result<u8, Error> {
+    ensure_device_connected(driver)?;
     let ring = unsafe { addr_of_mut!(DMA.command_ring.0).cast::<Trb>() };
     let ring_base = ring as u64;
     let trb = Trb {
@@ -1747,10 +1799,18 @@ unsafe fn issue_command(
         ring_doorbell(driver.doorbells, 0, 0);
     }
     for _ in 0..TRANSFER_SPIN_LIMIT {
+        ensure_device_connected(driver)?;
         if let Some(event) = unsafe { take_event(driver) } {
             let event_type = (event.control >> TRB_TYPE_SHIFT) & 0x3f;
             if event_type == TRB_TYPE_HOST_CONTROLLER_EVENT {
+                stop_driver(driver, Error::ControllerNotReady);
                 return Err(Error::ControllerNotReady);
+            }
+            if event_type == TRB_TYPE_PORT_STATUS_EVENT {
+                if handle_port_status_event(driver, event) {
+                    return Err(Error::DeviceDisconnected);
+                }
+                continue;
             }
             if event_type == TRB_TYPE_COMMAND_COMPLETION_EVENT && event.parameter == command_address
             {
@@ -1767,6 +1827,7 @@ unsafe fn issue_command(
 }
 
 unsafe fn queue_interrupt_transfer(driver: &mut Driver) -> Result<(), Error> {
+    ensure_device_connected(driver)?;
     let ring = unsafe { addr_of_mut!(DMA.interrupt_ring.0).cast::<Trb>() };
     let ring_base = ring as u64;
     let report_buffer = unsafe { addr_of_mut!(DMA.report_buffer.0).cast::<u8>() };
@@ -1904,6 +1965,7 @@ unsafe fn find_and_reset_keyboard_port(
             return Err(Error::PortResetTimeout);
         }
         let final_status = mmio_read32(operational, offset);
+        unsafe { acknowledge_port_status_changes(operational, offset, final_status) };
         return Ok((port, ((final_status & PORTSC_SPEED_MASK) >> 10) as u8));
     }
     if saw_unsupported_speed {
@@ -2070,24 +2132,44 @@ unsafe fn deactivate_controller(
     bar_base: u64,
     bar_size: u32,
     original_command: u16,
-) {
+) -> ControllerStopStatus {
     if bar_size >= 0x20 && bar_base >= 0xc000_0000 && bar_base < 0x1_0000_0000 {
         let cap_length =
             unsafe { read_volatile((bar_base + CAP_CAPLENGTH as u64) as *const u8) } as u32;
         if cap_length >= 0x20 && cap_length as u64 + OP_USBSTS as u64 + 4 <= bar_size as u64 {
             let operational = bar_base + cap_length as u64;
-            let command = mmio_read32(operational, OP_USBCMD) & !(USBCMD_RUN | USBCMD_INTE);
-            unsafe { write_mmio32(operational, OP_USBCMD, command) };
-            for _ in 0..REGISTER_SPIN_LIMIT {
-                if mmio_read32(operational, OP_USBSTS) & USBSTS_HCH != 0 {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
+            return stop_controller_sequence(
+                || {
+                    let command = mmio_read32(operational, OP_USBCMD) & !(USBCMD_RUN | USBCMD_INTE);
+                    unsafe { write_mmio32(operational, OP_USBCMD, command) };
+                },
+                || {
+                    for _ in 0..REGISTER_SPIN_LIMIT {
+                        if mmio_read32(operational, OP_USBSTS) & USBSTS_HCH != 0 {
+                            return true;
+                        }
+                        core::hint::spin_loop();
+                    }
+                    false
+                },
+                || {
+                    let _ = unsafe { pci::disable_message_signaled_interrupts(address) };
+                    restore_command(
+                        address,
+                        original_command & !(PCI_COMMAND_BUS_MASTER | PCI_COMMAND_MEMORY),
+                    );
+                    matches!(
+                        unsafe { pci::read_config(address, PCI_COMMAND) },
+                        Ok(value) if value as u16 & PCI_COMMAND_BUS_MASTER == 0
+                    )
+                },
+            );
         }
     }
-    let disabled_command = original_command & !(PCI_COMMAND_BUS_MASTER | PCI_COMMAND_MEMORY);
-    restore_command(address, disabled_command);
+    ControllerStopStatus {
+        halted: false,
+        bus_master_disabled: false,
+    }
 }
 
 fn restore_command(address: PciAddress, command: u16) {
@@ -2127,15 +2209,80 @@ fn endpoint_context_interval(speed: u8, descriptor_interval: u8) -> Option<u32> 
     }
 }
 
-fn stop_driver(driver: &Driver) {
+fn stop_driver(driver: &mut Driver, reason: Error) -> ControllerStopStatus {
+    driver.connection.disable();
     unsafe {
-        deactivate_controller(
+        let status = deactivate_controller(
             driver.pci,
             driver.bar_base,
             driver.bar_size,
             driver.original_command,
         );
         addr_of_mut!(DRIVER_READY).write(false);
+        if driver.mode == DeviceMode::MassStorage {
+            addr_of_mut!(MASS_STORAGE_PROBE).write(MassStorageProbeStatus::Failed(reason));
+        }
+        status
+    }
+}
+
+fn disconnect_driver(driver: &mut Driver) {
+    let port = driver.port;
+    let status = stop_driver(driver, Error::DeviceDisconnected);
+    unsafe {
+        addr_of_mut!(DISCONNECT_REPORT).write(Some(DisconnectReport {
+            port,
+            halted: status.halted,
+            bus_master_disabled: status.bus_master_disabled,
+        }));
+    }
+}
+
+fn ensure_device_connected(driver: &mut Driver) -> Result<(), Error> {
+    if !driver.connection.can_submit_io() {
+        return Err(Error::DeviceDisconnected);
+    }
+    let offset = OP_PORTSC_BASE + (driver.port as u32 - 1) * OP_PORTSC_STRIDE;
+    let portsc = mmio_read32(driver.operational, offset);
+    if driver
+        .connection
+        .observe_port_connected(portsc & PORTSC_CCS != 0)
+    {
+        disconnect_driver(driver);
+        return Err(Error::DeviceDisconnected);
+    }
+    if driver.connection.can_submit_io() {
+        Ok(())
+    } else {
+        Err(Error::DeviceDisconnected)
+    }
+}
+
+fn handle_port_status_event(driver: &mut Driver, event: Trb) -> bool {
+    let trb_type = (event.control >> TRB_TYPE_SHIFT) & 0x3f;
+    let Some(port) = event_port_id(trb_type, TRB_TYPE_PORT_STATUS_EVENT, event.parameter) else {
+        return false;
+    };
+    if port > driver.port_count {
+        return false;
+    }
+    let offset = OP_PORTSC_BASE + (port as u32 - 1) * OP_PORTSC_STRIDE;
+    let portsc = mmio_read32(driver.operational, offset);
+    unsafe { acknowledge_port_status_changes(driver.operational, offset, portsc) };
+    if port == driver.port
+        && driver
+            .connection
+            .observe_port_connected(portsc & PORTSC_CCS != 0)
+    {
+        disconnect_driver(driver);
+        return true;
+    }
+    !driver.connection.can_submit_io()
+}
+
+unsafe fn acknowledge_port_status_changes(operational: u64, offset: u32, portsc: u32) {
+    if portsc & PORTSC_CHANGE_MASK != 0 {
+        unsafe { write_mmio32(operational, offset, portsc_acknowledgement_value(portsc)) };
     }
 }
 

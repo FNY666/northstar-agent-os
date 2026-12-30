@@ -40,6 +40,8 @@ mod usb_hid;
 mod usb_msc;
 #[cfg(any(northstar_serial_shell, northstar_fat16_boot))]
 mod xhci;
+#[cfg(any(northstar_serial_shell, northstar_fat16_boot))]
+mod xhci_safety;
 use frame_allocator::{
     decode_e820_entry, zero_frame, E820Header, FrameAllocator, MapError, PhysicalRange,
     E820_ENTRY_SIZE, FRAME_POOL_END, FRAME_POOL_START, MAX_E820_ENTRIES,
@@ -1987,6 +1989,19 @@ fn handle_tty_read_line(index: usize, address: u64, capacity: u64) -> i64 {
     let queue = unsafe { &mut *addr_of_mut!(KEYBOARD_QUEUE) };
     let mut usb_bytes = [0u8; 8];
     let usb_count = xhci::poll(&mut usb_bytes);
+    if let Some(report) = xhci::take_disconnect_report() {
+        serial_write(b"NORTHSTAR_XHCI_DEVICE_DISCONNECTED port=");
+        serial_write_u32(report.port as u32);
+        serial_write(b" source=port_status halted=");
+        serial_write_u32(u32::from(report.halted));
+        serial_write(b" bus_master=");
+        if report.bus_master_disabled {
+            serial_write(b"0");
+        } else {
+            serial_write(b"retained");
+        }
+        serial_write(b" dma=retained\r\n");
+    }
     if usb_count != 0 {
         for byte in &usb_bytes[..usb_count] {
             queue.push(*byte);
