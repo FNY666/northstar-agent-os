@@ -395,6 +395,15 @@ user_a_list_marker_done:
     movq $1, %rax
     movq $62, %rdi
     int $0x80
+    movq $35, %rax
+    movq $1, %rdi
+    movq $truncate_text_len, %rsi
+    int $0x80
+    cmpq $truncate_text_len, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $64, %rdi
+    int $0x80
     movq $12, %rax
     movq $1, %rdi
     int $0x80
@@ -408,17 +417,15 @@ user_a_list_marker_done:
     movq $11, %rax
     movq $1, %rdi
     leaq user_buffer(%rip), %rsi
-    movq $(write_text_len + 1), %rdx
+    movq $truncate_text_len, %rdx
     int $0x80
-    cmpq $(write_text_len + 1), %rax
+    cmpq $truncate_text_len, %rax
     jne user_a_unexpected_return
     leaq user_buffer(%rip), %rdi
-    leaq write_text(%rip), %rsi
-    movq $write_text_len, %rcx
+    leaq truncate_text(%rip), %rsi
+    movq $truncate_text_len, %rcx
     cld
     repe cmpsb
-    jne user_a_unexpected_return
-    cmpb $'!', (%rdi)
     jne user_a_unexpected_return
     movq $12, %rax
     movq $1, %rdi
@@ -464,17 +471,15 @@ user_a_cold_boot_readback:
     movq $11, %rax
     movq $1, %rdi
     leaq user_buffer(%rip), %rsi
-    movq $(write_text_len + 1), %rdx
+    movq $truncate_text_len, %rdx
     int $0x80
-    cmpq $(write_text_len + 1), %rax
+    cmpq $truncate_text_len, %rax
     jne user_a_unexpected_return
     leaq user_buffer(%rip), %rdi
-    leaq write_text(%rip), %rsi
-    movq $write_text_len, %rcx
+    leaq truncate_text(%rip), %rsi
+    movq $truncate_text_len, %rcx
     cld
     repe cmpsb
-    jne user_a_unexpected_return
-    cmpb $'!', (%rdi)
     jne user_a_unexpected_return
     movq $12, %rax
     movq $1, %rdi
@@ -482,10 +487,12 @@ user_a_cold_boot_readback:
     testq %rax, %rax
     jne user_a_unexpected_return
     movq $1, %rax
+    movq $65, %rdi
+    int $0x80
+    movq $1, %rax
     movq $54, %rdi
     int $0x80
 user_a_write_test_done:
-
     /* Fill four slots; the fifth open is bounded, and close permits reuse. */
     movq $10, %rax
     leaq probe_path(%rip), %rdi
@@ -507,7 +514,6 @@ user_a_write_test_done:
     int $0x80
     cmpq $-24, %rax
     jne user_a_unexpected_return
-
     movq $12, %rax
     movq $1, %rdi
     int $0x80
@@ -530,7 +536,6 @@ user_a_write_test_done:
     int $0x80
     cmpq $-9, %rax
     jne user_a_unexpected_return
-
     /* Report only after contents, EOF, capacity, close/reuse and errors pass. */
     movq $1, %rax
     movq $51, %rdi
@@ -594,6 +599,9 @@ write_text:
 .set write_text_len, .-write_text
 append_text:
     .ascii "!"
+truncate_text:
+    .ascii "Northstar ATA wri"
+.set truncate_text_len, .-truncate_text
 
 .section .data.probe,"aw",@progbits
 .align 8
@@ -604,6 +612,7 @@ user_data_probe:
 .align 16
 user_buffer:
     .skip 64
+.align 16
 .align 16
 user_list:
     .skip 32 * 11

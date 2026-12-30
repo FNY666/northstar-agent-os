@@ -286,6 +286,41 @@ impl CachedVolume<'_> {
         )
     }
 
+    /// Shorten a regular file and release clusters beyond the new end.
+    /// Extending files remains unsupported; callers must use append writes.
+    pub fn truncate_file<D: SectorDevice>(
+        &mut self,
+        device: &mut D,
+        file: &mut File,
+        new_size: usize,
+    ) -> Result<(), Error<D::Error>> {
+        self.volume
+            .truncate_file_io(device, self.cache, file, new_size, None)
+    }
+
+    /// Use caller-owned scratch for bounded FAT metadata writes.
+    pub fn truncate_file_with_scratch<D: SectorDevice>(
+        &mut self,
+        device: &mut D,
+        file: &mut File,
+        new_size: usize,
+        metadata_scratch: &mut [u8],
+    ) -> Result<(), Error<D::Error>> {
+        if metadata_scratch.len() < SECTOR_SIZE
+            || metadata_scratch.len() > MAX_WRITE_BYTES
+            || !metadata_scratch.len().is_multiple_of(SECTOR_SIZE)
+        {
+            return Err(Error::WriteTooLarge);
+        }
+        self.volume.truncate_file_io(
+            device,
+            self.cache,
+            file,
+            new_size,
+            Some(metadata_scratch),
+        )
+    }
+
     pub fn list_root_files<D: SectorDevice>(
         &mut self,
         device: &mut D,
@@ -1061,6 +1096,92 @@ impl Volume {
         file.start_cluster = start_cluster;
         file.size = new_size as u32;
         Ok(input.len())
+    }
+
+    fn truncate_file_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        file: &mut File,
+        new_size: usize,
+        mut metadata_scratch: Option<&mut [u8]>,
+    ) -> Result<(), Error<D::Error>> {
+        if new_size > file.len() {
+            return Err(Error::UnsupportedOperation);
+        }
+        self.validate_file_record_io(device, cache, *file)?;
+        let chain = self.validate_file_chain_io(device, cache, *file)?;
+        let cluster_bytes = usize::try_from(
+            self.sectors_per_cluster
+                .checked_mul(SECTOR_SIZE as u32)
+                .ok_or(Error::InvalidGeometry)?,
+        )
+        .map_err(|_| Error::InvalidGeometry)?;
+        let keep_count = new_size
+            .checked_add(cluster_bytes - 1)
+            .ok_or(Error::FileTooLarge)?
+            / cluster_bytes;
+        if keep_count > chain.count {
+            return Err(Error::UnsupportedOperation);
+        }
+
+        let mut directory = [0u8; SECTOR_SIZE];
+        cache.read(self, device, file.directory_lba, &mut directory)?;
+        let entry_offset = usize::from(file.directory_offset);
+        if entry_offset > SECTOR_SIZE - 32 || !entry_offset.is_multiple_of(32) {
+            return Err(Error::InvalidGeometry);
+        }
+        let current_entry = &directory[entry_offset..entry_offset + 32];
+        if current_entry[0] == 0
+            || current_entry[0] == 0xe5
+            || current_entry[11] & 0x19 != 0
+            || current_entry[..11] != file.short_name
+            || read_u16(current_entry, 26) != file.start_cluster
+            || read_u32(current_entry, 28) != file.size
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+
+        let mut old_fat = [0u16; MAX_FILE_CLUSTERS];
+        for (index, &cluster) in chain.clusters[..chain.count].iter().enumerate() {
+            old_fat[index] = self.fat_entry_io(device, cache, cluster)?;
+        }
+        if keep_count > 0 {
+            self.set_fat_entry_io(
+                device,
+                cache,
+                chain.clusters[keep_count - 1],
+                FAT16_EOC_MIN,
+            )?;
+        }
+        for &cluster in &chain.clusters[keep_count..chain.count] {
+            self.set_fat_entry_io(device, cache, cluster, 0)?;
+        }
+        if let Err(error) = self.commit_fat_batch_io(device, cache, metadata_scratch.as_deref_mut()) {
+            cache.clear();
+            for (index, &cluster) in chain.clusters[..chain.count].iter().enumerate() {
+                let _ = self.set_fat_entry_io(device, cache, cluster, old_fat[index]);
+            }
+            let _ = self.commit_fat_batch_io(device, cache, metadata_scratch.as_deref_mut());
+            return Err(error);
+        }
+
+        let mut directory_update = directory;
+        let entry = &mut directory_update[entry_offset..entry_offset + 32];
+        let start_cluster = if keep_count == 0 { 0 } else { chain.clusters[0] };
+        entry[26..28].copy_from_slice(&start_cluster.to_le_bytes());
+        entry[28..32].copy_from_slice(&(new_size as u32).to_le_bytes());
+        if let Err(error) = self.write_checked_io(device, cache, file.directory_lba, &directory_update) {
+            cache.clear();
+            for (index, &cluster) in chain.clusters[..chain.count].iter().enumerate() {
+                let _ = self.set_fat_entry_io(device, cache, cluster, old_fat[index]);
+            }
+            let _ = self.commit_fat_batch_io(device, cache, metadata_scratch.as_deref_mut());
+            return Err(error);
+        }
+        file.start_cluster = start_cluster;
+        file.size = new_size as u32;
+        Ok(())
     }
 
     fn validate_file_record<D: SectorDevice>(

@@ -88,6 +88,23 @@ impl FileTable {
         Ok(())
     }
 
+    pub fn complete_truncate(
+        &mut self,
+        descriptor: u64,
+        file: File,
+    ) -> Result<(), TableError> {
+        let index = descriptor_index(descriptor)?;
+        let entry = self.entries[index]
+            .as_mut()
+            .ok_or(TableError::BadDescriptor)?;
+        if !entry.writable {
+            return Err(TableError::NotWritable);
+        }
+        entry.file = file;
+        entry.offset = core::cmp::min(entry.offset, file.len());
+        Ok(())
+    }
+
     pub fn complete_positional_write(
         &mut self,
         descriptor: u64,
