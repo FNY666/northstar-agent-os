@@ -4,8 +4,6 @@
 use core::arch::asm;
 use core::mem::{size_of, MaybeUninit};
 use core::panic::PanicInfo;
-#[cfg(northstar_bios_large_kernel_test)]
-use core::ptr::read_volatile;
 use core::ptr::{
     addr_of, addr_of_mut, copy_nonoverlapping, read_volatile, write_bytes, write_volatile,
 };
@@ -88,6 +86,7 @@ const PAGE_PRESENT: u64 = 1;
 const PAGE_WRITABLE: u64 = 1 << 1;
 const PAGE_USER: u64 = 1 << 2;
 const PAGE_HUGE: u64 = 1 << 7;
+const CR4_MCE: u64 = 1 << 6;
 const CR4_SMEP: u64 = 1 << 20;
 const CR4_SMAP: u64 = 1 << 21;
 const USER_BASE: u64 = 0x4000_0000;
@@ -161,6 +160,7 @@ const IDT_SYSCALL_VECTOR: u64 = 128;
 const IDT_INVALID_OPCODE_VECTOR: u64 = 6;
 const IDT_NMI_VECTOR: u64 = 2;
 const IDT_DOUBLE_FAULT_VECTOR: u64 = 8;
+const IDT_MACHINE_CHECK_VECTOR: u64 = 18;
 const IDT_GENERAL_PROTECTION_VECTOR: u64 = 13;
 const IDT_PAGE_FAULT_VECTOR: u64 = 14;
 const PIT_INPUT_HZ: u32 = 1_193_182;
@@ -427,6 +427,18 @@ struct TssBytes([u8; 104]);
 struct DoubleFaultStack([u8; PAGE_SIZE]);
 #[repr(C, align(4096))]
 struct NmiStack([u8; PAGE_SIZE]);
+#[repr(C, align(4096))]
+struct MachineCheckStack([u8; PAGE_SIZE]);
+#[repr(C)]
+struct MachineCheckFrame {
+    vector: u64,
+    synthetic_error_code: u64,
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+    rsp: u64,
+    ss: u64,
+}
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 struct IdtEntry {
@@ -541,12 +553,19 @@ static mut E1000_TEST_IDT: [IdtEntry; 48] = [EMPTY_IDT_ENTRY; 48];
 static mut TSS_BYTES: TssBytes = TssBytes([0; 104]);
 static mut DOUBLE_FAULT_STACK: DoubleFaultStack = DoubleFaultStack([0; PAGE_SIZE]);
 static mut NMI_STACK: NmiStack = NmiStack([0; PAGE_SIZE]);
+static mut MACHINE_CHECK_STACK: MachineCheckStack = MachineCheckStack([0; PAGE_SIZE]);
 #[unsafe(no_mangle)]
 static mut NORTHSTAR_NMI_ENTRY_COUNT: u64 = 0;
 #[unsafe(no_mangle)]
 static mut NORTHSTAR_NMI_LAST_FRAME_RSP: u64 = 0;
 #[unsafe(no_mangle)]
 static mut NORTHSTAR_NMI_TEST_EXPECTED_RSP: u64 = 0;
+#[cfg(northstar_kernel_machine_check_test)]
+static mut NORTHSTAR_MCE_TEST_RSP0_BEFORE: u64 = 0;
+#[unsafe(no_mangle)]
+static mut NORTHSTAR_MCE_TEST_EXPECTED_RSP: u64 = 0;
+#[unsafe(no_mangle)]
+static mut NORTHSTAR_MCE_TEST_EXPECTED_RFLAGS: u64 = 0;
 static mut RUNTIME_TASKS: [RuntimeTask; MAX_RUNTIME_TASKS] =
     [EMPTY_RUNTIME_TASK; MAX_RUNTIME_TASKS];
 #[cfg(northstar_fat16_boot)]
@@ -841,6 +860,12 @@ unsafe extern "C" {
     fn northstar_nmi_test_wait_loop_begin();
     #[cfg(northstar_kernel_nmi_test)]
     fn northstar_nmi_test_wait_loop_end();
+    #[cfg(northstar_kernel_machine_check_test)]
+    fn northstar_machine_check_test_wait() -> !;
+    #[cfg(northstar_kernel_machine_check_test)]
+    fn northstar_machine_check_test_wait_loop_begin();
+    #[cfg(northstar_kernel_machine_check_test)]
+    fn northstar_machine_check_test_wait_loop_end();
     static __kernel_start: u8;
     static __kernel_end: u8;
     static __kernel_text_start: u8;
@@ -949,6 +974,70 @@ fn configure_smep() -> (bool, bool) {
     (supported, observed & CR4_SMEP != 0)
 }
 
+const IA32_MCG_CAP: u32 = 0x179;
+const IA32_MCG_STATUS: u32 = 0x17a;
+const IA32_MCG_CTL: u32 = 0x17b;
+const IA32_MC0_CTL: u32 = 0x400;
+const IA32_MC0_STATUS: u32 = 0x401;
+const IA32_MC0_ADDR: u32 = 0x402;
+const IA32_MC0_MISC: u32 = 0x403;
+const MCG_CAP_CTL_P: u64 = 1 << 8;
+const MCG_STATUS_RIPV: u64 = 1 << 0;
+const MCG_STATUS_MCIP: u64 = 1 << 2;
+const MCI_STATUS_VAL: u64 = 1 << 63;
+const MCI_STATUS_UC: u64 = 1 << 61;
+
+#[derive(Clone, Copy)]
+struct MachineCheckConfig {
+    mce_supported: bool,
+    mca_supported: bool,
+    mce_enabled: bool,
+    bank_count: u8,
+    global_control_supported: bool,
+}
+
+fn configure_machine_check() -> MachineCheckConfig {
+    let features = core::arch::x86_64::__cpuid(1).edx;
+    let mce_supported = features & (1 << 7) != 0;
+    let mca_supported = features & (1 << 14) != 0;
+    let mut bank_count = 0;
+    let mut global_control_supported = false;
+
+    // Do not touch MCA MSRs unless both architectural feature bits are present.
+    // Install the MCE IDT gate and its IST before enabling any bank reporting.
+    if mce_supported && mca_supported {
+        let capabilities = read_msr(IA32_MCG_CAP);
+        bank_count = (capabilities & 0xff) as u8;
+        global_control_supported = capabilities & MCG_CAP_CTL_P != 0;
+        if global_control_supported {
+            write_msr(IA32_MCG_CTL, u64::MAX);
+        }
+        for bank in 0..bank_count {
+            write_msr(IA32_MC0_CTL + u32::from(bank) * 4, u64::MAX);
+        }
+    }
+
+    let current: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) current, options(nomem, nostack, preserves_flags)) };
+    let desired = if mce_supported {
+        current | CR4_MCE
+    } else {
+        current & !CR4_MCE
+    };
+    if desired != current {
+        unsafe { asm!("mov cr4, {}", in(reg) desired, options(nomem, nostack, preserves_flags)) };
+    }
+    let observed: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) observed, options(nomem, nostack, preserves_flags)) };
+    MachineCheckConfig {
+        mce_supported,
+        mca_supported,
+        mce_enabled: observed & CR4_MCE != 0,
+        bank_count,
+        global_control_supported,
+    }
+}
+
 fn configure_smap() -> (bool, bool) {
     let maximum = core::arch::x86_64::__cpuid(0).eax;
     let supported = maximum >= 7 && core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 20) != 0;
@@ -1051,7 +1140,6 @@ struct LapicTimerCalibration {
     initial_count: u32,
 }
 
-#[cfg(not(northstar_e1000_test))]
 fn read_msr(index: u32) -> u64 {
     let low: u32;
     let high: u32;
@@ -1067,7 +1155,6 @@ fn read_msr(index: u32) -> u64 {
     ((high as u64) << 32) | low as u64
 }
 
-#[cfg(not(northstar_e1000_test))]
 fn write_msr(index: u32, value: u64) {
     unsafe {
         asm!(
@@ -1804,6 +1891,214 @@ fn run_nmi_ist_test() -> ! {
 
     serial_write(
         b"NORTHSTAR_NMI_IST_OK vector=2 ist=2 frame_on_ist2=1 hardware_error_code=none if=0 registers_restored=1 count=1 bytes=40 rsp0_unchanged=1\r\n",
+    );
+    exit_qemu(0x10)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn machine_check_dispatch(frame_ptr: *const MachineCheckFrame) -> ! {
+    #[cfg(northstar_kernel_machine_check_test)]
+    machine_check_ist_test_dispatch(frame_ptr);
+
+    #[cfg(not(northstar_kernel_machine_check_test))]
+    {
+        let _ = frame_ptr;
+        loop {
+            unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
+        }
+    }
+}
+
+#[cfg(northstar_kernel_machine_check_test)]
+const MACHINE_CHECK_STACK_CANARY: u64 = 0x4d43_4533_4953_5433;
+#[cfg(northstar_kernel_machine_check_test)]
+const MACHINE_CHECK_TEST_STATUS: u64 = MCI_STATUS_VAL | MCI_STATUS_UC;
+#[cfg(northstar_kernel_machine_check_test)]
+const MACHINE_CHECK_TEST_MCG_STATUS: u64 = MCG_STATUS_RIPV | MCG_STATUS_MCIP;
+#[cfg(northstar_kernel_machine_check_test)]
+const MACHINE_CHECK_TEST_ADDR: u64 = 0x1234_5000;
+
+#[cfg(northstar_kernel_machine_check_test)]
+fn machine_check_ist_test_fail(reason: &[u8]) -> ! {
+    serial_write(b"NORTHSTAR_MACHINE_CHECK_IST_FAIL reason=");
+    serial_write(reason);
+    serial_write(b"\r\n");
+    exit_qemu(0x11)
+}
+
+#[cfg(northstar_kernel_machine_check_test)]
+fn run_machine_check_ist_test() -> ! {
+    let stack_start = unsafe { addr_of!(MACHINE_CHECK_STACK.0) as u64 };
+    let stack_end = stack_start + PAGE_SIZE as u64;
+    let double_fault_start = unsafe { addr_of!(DOUBLE_FAULT_STACK.0) as u64 };
+    let double_fault_end = double_fault_start + PAGE_SIZE as u64;
+    let nmi_start = unsafe { addr_of!(NMI_STACK.0) as u64 };
+    let nmi_end = nmi_start + PAGE_SIZE as u64;
+    if stack_start & (PAGE_SIZE as u64 - 1) != 0
+        || (stack_start < double_fault_end && double_fault_start < stack_end)
+        || (stack_start < nmi_end && nmi_start < stack_end)
+    {
+        machine_check_ist_test_fail(b"stack_layout");
+    }
+    unsafe {
+        addr_of_mut!(MACHINE_CHECK_STACK.0)
+            .cast::<u64>()
+            .write_volatile(MACHINE_CHECK_STACK_CANARY);
+    }
+
+    let tss = unsafe { addr_of!(TSS_BYTES.0).cast::<u8>() };
+    let rsp0 = unsafe { tss.add(4).cast::<u64>().read_unaligned() };
+    let tss_ist1 = unsafe { tss.add(36).cast::<u64>().read_unaligned() };
+    let tss_ist2 = unsafe { tss.add(44).cast::<u64>().read_unaligned() };
+    let tss_ist3 = unsafe { tss.add(52).cast::<u64>().read_unaligned() };
+    let gate = unsafe {
+        addr_of!(IDT)
+            .cast::<IdtEntry>()
+            .add(IDT_MACHINE_CHECK_VECTOR as usize)
+            .read_unaligned()
+    };
+    let gate_handler = (gate.offset_low as u64)
+        | ((gate.offset_middle as u64) << 16)
+        | ((gate.offset_high as u64) << 32);
+    let expected_handler = unsafe {
+        addr_of!(isr_stub_table)
+            .cast::<u64>()
+            .add(IDT_MACHINE_CHECK_VECTOR as usize)
+            .read()
+    };
+    let cpuid_features = core::arch::x86_64::__cpuid(1).edx;
+    let mcg_cap = read_msr(IA32_MCG_CAP);
+    let mcg_status = read_msr(IA32_MCG_STATUS);
+    let mc0_status = read_msr(IA32_MC0_STATUS);
+    let cr4: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
+    let mce_supported = cpuid_features & (1 << 7) != 0;
+    let mca_supported = cpuid_features & (1 << 14) != 0;
+    let bank_count = (mcg_cap & 0xff) as u8;
+    let global_control_supported = mcg_cap & MCG_CAP_CTL_P != 0;
+    let global_control_enabled = global_control_supported && read_msr(IA32_MCG_CTL) == u64::MAX;
+    let bank0_control_enabled = read_msr(IA32_MC0_CTL) == u64::MAX;
+
+    if rsp0 == 0
+        || tss_ist1 != double_fault_end
+        || tss_ist2 != nmi_end
+        || tss_ist3 != stack_end
+        || gate.ist != 3
+        || gate.selector != KERNEL_CODE_SELECTOR
+        || gate.attributes != 0x8e
+        || gate_handler != expected_handler
+        || !mce_supported
+        || !mca_supported
+        || cr4 & CR4_MCE == 0
+        || bank_count == 0
+        || !global_control_enabled
+        || !bank0_control_enabled
+        || mcg_status & MCG_STATUS_MCIP != 0
+        || mc0_status != 0
+    {
+        machine_check_ist_test_fail(b"pre_injection_configuration");
+    }
+    unsafe {
+        addr_of_mut!(NORTHSTAR_MCE_TEST_RSP0_BEFORE).write_volatile(rsp0);
+    }
+
+    serial_write(b"NORTHSTAR_MACHINE_CHECK_IST_TEST_READY vector=18 ist=3 vcpu=1\r\n");
+    unsafe { northstar_machine_check_test_wait() }
+}
+
+#[cfg(northstar_kernel_machine_check_test)]
+fn machine_check_ist_test_dispatch(frame_ptr: *const MachineCheckFrame) -> ! {
+    if frame_ptr.is_null() {
+        machine_check_ist_test_fail(b"null_frame");
+    }
+    let frame = unsafe { &*frame_ptr };
+    let frame_start = frame_ptr as u64;
+    let frame_end = match frame_start.checked_add(size_of::<MachineCheckFrame>() as u64) {
+        Some(end) => end,
+        None => machine_check_ist_test_fail(b"frame_address_overflow"),
+    };
+    let stack_start = unsafe { addr_of!(MACHINE_CHECK_STACK.0) as u64 };
+    let stack_end = stack_start + PAGE_SIZE as u64;
+    let canary = unsafe {
+        addr_of!(MACHINE_CHECK_STACK.0)
+            .cast::<u64>()
+            .read_volatile()
+    };
+    let loop_begin = northstar_machine_check_test_wait_loop_begin as *const () as u64;
+    let loop_end = northstar_machine_check_test_wait_loop_end as *const () as u64;
+    let tss = unsafe { addr_of!(TSS_BYTES.0).cast::<u8>() };
+    let rsp0_before = unsafe { addr_of!(NORTHSTAR_MCE_TEST_RSP0_BEFORE).read_volatile() };
+    let rsp0_after = unsafe { tss.add(4).cast::<u64>().read_unaligned() };
+    let expected_rsp = unsafe { addr_of!(NORTHSTAR_MCE_TEST_EXPECTED_RSP).read_volatile() };
+    let expected_rflags = unsafe { addr_of!(NORTHSTAR_MCE_TEST_EXPECTED_RFLAGS).read_volatile() };
+    let mcg_cap = read_msr(IA32_MCG_CAP);
+    let mcg_status = read_msr(IA32_MCG_STATUS);
+    let mc0_status = read_msr(IA32_MC0_STATUS);
+    let mc0_addr = read_msr(IA32_MC0_ADDR);
+    let mc0_misc = read_msr(IA32_MC0_MISC);
+    let cr4: u64;
+    unsafe { asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
+
+    if frame.vector != IDT_MACHINE_CHECK_VECTOR || frame.synthetic_error_code != 0 {
+        machine_check_ist_test_fail(b"frame_vector_or_synthetic_error");
+    }
+    if frame_start < stack_start || frame_end > stack_end {
+        machine_check_ist_test_fail(b"frame_outside_ist3");
+    }
+    if !(loop_begin..loop_end).contains(&frame.rip) {
+        machine_check_ist_test_fail(b"frame_rip_outside_wait_loop");
+    }
+    if frame.cs != KERNEL_CODE_SELECTOR as u64 || frame.ss != 0x10 {
+        machine_check_ist_test_fail(b"frame_selectors");
+    }
+    if frame.rflags != expected_rflags {
+        serial_write(b"NORTHSTAR_MACHINE_CHECK_TEST_RFLAGS actual=");
+        serial_write_hex(frame.rflags);
+        serial_write(b" expected=");
+        serial_write_hex(expected_rflags);
+        serial_write(b"\r\n");
+        machine_check_ist_test_fail(b"frame_rflags");
+    }
+    if frame.rsp != expected_rsp
+        || expected_rsp == 0
+        || (stack_start..stack_end).contains(&expected_rsp)
+    {
+        serial_write(b"NORTHSTAR_MACHINE_CHECK_TEST_RSP actual=");
+        serial_write_hex(frame.rsp);
+        serial_write(b" expected=");
+        serial_write_hex(expected_rsp);
+        serial_write(b"\r\n");
+        machine_check_ist_test_fail(b"frame_rsp");
+    }
+    if rsp0_before == 0 || rsp0_after != rsp0_before {
+        machine_check_ist_test_fail(b"rsp0_changed");
+    }
+    if canary != MACHINE_CHECK_STACK_CANARY {
+        machine_check_ist_test_fail(b"ist3_canary");
+    }
+    if mcg_cap & 0xff == 0
+        || mcg_status != MACHINE_CHECK_TEST_MCG_STATUS
+        || mc0_status != MACHINE_CHECK_TEST_STATUS
+        || mc0_addr != MACHINE_CHECK_TEST_ADDR
+        || mc0_misc != 0
+    {
+        serial_write(b"NORTHSTAR_MACHINE_CHECK_TEST_MCA mcg_status=");
+        serial_write_hex(mcg_status);
+        serial_write(b" mc0_status=");
+        serial_write_hex(mc0_status);
+        serial_write(b" mc0_addr=");
+        serial_write_hex(mc0_addr);
+        serial_write(b" mc0_misc=");
+        serial_write_hex(mc0_misc);
+        serial_write(b"\r\n");
+        machine_check_ist_test_fail(b"mca_status");
+    }
+    if cr4 & CR4_MCE == 0 {
+        machine_check_ist_test_fail(b"cr4_mce_disabled");
+    }
+
+    serial_write(
+        b"NORTHSTAR_MACHINE_CHECK_IST_OK vector=18 ist=3 frame_on_ist3=1 hardware_error_code=none synthetic_error=0 mcg_mcip=1 mc0_val_uc=1 mc0_addr=0x12345000 mc0_misc=0 cr4_mce=1 rsp0_unchanged=1 bytes=56\r\n",
     );
     exit_qemu(0x10)
 }
@@ -7184,6 +7479,9 @@ fn install_tss_and_idt() {
             .cast::<u8>()
             .add(PAGE_SIZE) as u64;
         let nmi_stack_top = addr_of_mut!(NMI_STACK.0).cast::<u8>().add(PAGE_SIZE) as u64;
+        let machine_check_stack_top = addr_of_mut!(MACHINE_CHECK_STACK.0)
+            .cast::<u8>()
+            .add(PAGE_SIZE) as u64;
         tss_bytes
             .add(36)
             .cast::<u64>()
@@ -7192,6 +7490,10 @@ fn install_tss_and_idt() {
             .add(44)
             .cast::<u64>()
             .write_unaligned(nmi_stack_top);
+        tss_bytes
+            .add(52)
+            .cast::<u64>()
+            .write_unaligned(machine_check_stack_top);
         tss_bytes.add(102).cast::<u16>().write_unaligned(104u16);
         let base = tss_bytes as u64;
         let limit = (size_of::<TssBytes>() - 1) as u64;
@@ -7230,6 +7532,7 @@ fn install_idt() {
                 ist: match vector as u64 {
                     IDT_NMI_VECTOR => 2,
                     IDT_DOUBLE_FAULT_VECTOR => 1,
+                    IDT_MACHINE_CHECK_VECTOR => 3,
                     _ => 0,
                 },
                 attributes,
@@ -11559,6 +11862,24 @@ fn report_pci_e1000(functions: usize, result: &Result<Option<e1000::DeviceInfo>,
 #[allow(unreachable_code)]
 extern "C" fn kernel_main() -> ! {
     serial_init();
+    #[cfg(northstar_kernel_machine_check_test)]
+    {
+        let early_cr4: u64;
+        unsafe {
+            asm!(
+                "mov {}, cr4",
+                out(reg) early_cr4,
+                options(nomem, nostack, preserves_flags)
+            )
+        };
+        if early_cr4 & CR4_MCE != 0 {
+            serial_write(b"NORTHSTAR_MACHINE_CHECK_EARLY_CR4_MCE_FAIL cr4=");
+            serial_write_hex(early_cr4);
+            serial_write(b"\r\n");
+            exit_qemu(0x11);
+        }
+        serial_write(b"NORTHSTAR_MACHINE_CHECK_EARLY_CR4_MCE_OFF\r\n");
+    }
     #[cfg(northstar_bios_large_kernel_test)]
     verify_bios_large_kernel_probe();
     #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
@@ -11828,6 +12149,38 @@ extern "C" fn kernel_main() -> ! {
         exit_qemu(0x11);
     }
     install_tss_and_idt();
+    let machine_check = configure_machine_check();
+    if machine_check.mce_supported != machine_check.mce_enabled {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL machine_check_enable_readback\r\n");
+        exit_qemu(0x11);
+    }
+    serial_write(b"NORTHSTAR_MACHINE_CHECK_STATE mce_cpuid=");
+    serial_write_byte(if machine_check.mce_supported {
+        b'1'
+    } else {
+        b'0'
+    });
+    serial_write(b" mca_cpuid=");
+    serial_write_byte(if machine_check.mca_supported {
+        b'1'
+    } else {
+        b'0'
+    });
+    serial_write(b" cr4_mce=");
+    serial_write_byte(if machine_check.mce_enabled {
+        b'1'
+    } else {
+        b'0'
+    });
+    serial_write(b" banks=");
+    serial_write_u32(machine_check.bank_count as u32);
+    serial_write(b" global_ctl=");
+    serial_write_byte(if machine_check.global_control_supported {
+        b'1'
+    } else {
+        b'0'
+    });
+    serial_write(b" ist3=18\r\n");
     let (smep_supported, smep_enabled) = configure_smep();
     if smep_supported && !smep_enabled {
         serial_write(b"NORTHSTAR_KERNEL_FAIL smep_enable_readback\r\n");
@@ -11990,6 +12343,8 @@ extern "C" fn kernel_main() -> ! {
     }
     #[cfg(northstar_kernel_nmi_test)]
     run_nmi_ist_test();
+    #[cfg(northstar_kernel_machine_check_test)]
+    run_machine_check_ist_test();
     let first_frame = runtime_task(first_task_index).saved_frame;
     unsafe { enter_user_frame(first_frame) }
 }

@@ -92,6 +92,21 @@ mod tests {
     }
 
     #[test]
+    fn machine_check_has_no_cpu_error_code_and_uses_synthetic_zero() {
+        let machine_check = TrapFrame {
+            vector: 18,
+            error_code: 0,
+            ..zeroed_frame()
+        };
+        assert!(!exception_has_cpu_error_code(machine_check.vector));
+        assert!(normalized_error_slot_valid(
+            machine_check.vector,
+            machine_check.error_code
+        ));
+        assert!(!normalized_error_slot_valid(machine_check.vector, 1));
+    }
+
+    #[test]
     fn cpu_error_codes_for_gp_and_pf_are_preserved_in_the_frame() {
         let gp = TrapFrame {
             vector: 13,

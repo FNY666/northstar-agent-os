@@ -9,6 +9,9 @@
 .extern __kernel_boot_stack_top
 _start:
     cli
+    movl %cr4, %eax
+    andl $0xffffffbf, %eax       /* Disable firmware MCE before BIOS services run. */
+    movl %eax, %cr4
     cld
     xorw %ax, %ax
     movw %ax, %ds
@@ -141,6 +144,7 @@ protected_mode_entry:
     loop 1b
 
     movl %cr4, %eax
+    andl $0xffffffbf, %eax       /* BIOS services may have changed CR4.MCE again. */
     orl $0x20, %eax              /* CR4.PAE */
     movl %eax, %cr4
     movl $__pml4, %eax
@@ -431,7 +435,20 @@ ISR_ERR   14
 ISR_NOERR 15
 ISR_NOERR 16
 ISR_ERR   17
-ISR_NOERR 18
+.global isr_18
+.type isr_18,@function
+isr_18:
+    /* #MC has no hardware error code; normalize then enter a bounded fail-stop path. */
+    pushq $0
+    pushq $18
+    movq %rsp, %rdi
+    andq $-16, %rsp
+    call machine_check_dispatch
+.Lmachine_check_unexpected_return:
+    cli
+    hlt
+    jmp .Lmachine_check_unexpected_return
+.size isr_18, .-isr_18
 ISR_NOERR 19
 ISR_NOERR 20
 ISR_ERR   21
@@ -495,6 +512,22 @@ northstar_nmi_test_wait_loop_end:
     popq %rbx
     ret
 .size northstar_nmi_test_wait, .-northstar_nmi_test_wait
+
+.globl northstar_machine_check_test_wait
+.type northstar_machine_check_test_wait,@function
+northstar_machine_check_test_wait:
+    cli
+    pushfq
+    popq %rax
+    movq %rax, NORTHSTAR_MCE_TEST_EXPECTED_RFLAGS(%rip)
+    movq %rsp, NORTHSTAR_MCE_TEST_EXPECTED_RSP(%rip)
+.global northstar_machine_check_test_wait_loop_begin
+northstar_machine_check_test_wait_loop_begin:
+    pause
+    jmp northstar_machine_check_test_wait_loop_begin
+.global northstar_machine_check_test_wait_loop_end
+northstar_machine_check_test_wait_loop_end:
+.size northstar_machine_check_test_wait, .-northstar_machine_check_test_wait
 
 .globl isr_syscall
 .type isr_syscall,@function

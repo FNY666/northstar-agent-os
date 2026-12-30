@@ -8,6 +8,7 @@ E1000_TEST=${NORTHSTAR_E1000_TEST:-0}
 TCP_USER_API_TEST=${NORTHSTAR_TCP_USER_API_TEST:-0}
 UDP_USER_API_TEST=${NORTHSTAR_UDP_USER_API_TEST:-0}
 NMI_TEST=${NORTHSTAR_KERNEL_NMI_TEST:-0}
+MACHINE_CHECK_TEST=${NORTHSTAR_KERNEL_MACHINE_CHECK_TEST:-0}
 case "$COMPAT_BUILD" in
   0|1) ;;
   *) echo "NORTHSTAR_COMPAT_BUILD must be 0 or 1" >&2; exit 1 ;;
@@ -27,6 +28,10 @@ esac
 case "$NMI_TEST" in
   0|1) ;;
   *) echo "NORTHSTAR_KERNEL_NMI_TEST must be 0 or 1" >&2; exit 1 ;;
+esac
+case "$MACHINE_CHECK_TEST" in
+  0|1) ;;
+  *) echo "NORTHSTAR_KERNEL_MACHINE_CHECK_TEST must be 0 or 1" >&2; exit 1 ;;
 esac
 if [ "$TCP_USER_API_TEST" = 1 ] && [ "$UDP_USER_API_TEST" = 1 ]; then
   echo "TCP and UDP user API tests cannot be combined" >&2
@@ -61,6 +66,7 @@ if [ "$COMPAT_BUILD" != 1 ]; then
     || [ "${NORTHSTAR_KERNEL_EXCEPTION_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_KERNEL_DOUBLE_FAULT_TEST:-0}" = 1 ] \
     || [ "$NMI_TEST" = 1 ] \
+    || [ "$MACHINE_CHECK_TEST" = 1 ] \
     || [ "${NORTHSTAR_KERNEL_WX_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_KERNEL_SMEP_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_KERNEL_SMAP_TEST:-0}" = 1 ] \
