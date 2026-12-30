@@ -100,6 +100,22 @@ fn main() {
     } else {
         None
     };
+    let pci_msi_test = env::var("NORTHSTAR_PCI_MSI_TEST").ok().as_deref() == Some("1");
+    if let Ok(value) = env::var("NORTHSTAR_PCI_MSI_TEST") {
+        if !matches!(value.as_str(), "0" | "1") {
+            panic!("NORTHSTAR_PCI_MSI_TEST must be 0 or 1");
+        }
+    }
+    let pci_msi_test_scenario = if pci_msi_test {
+        let scenario =
+            env::var("NORTHSTAR_PCI_MSI_TEST_SCENARIO").unwrap_or_else(|_| "present".to_string());
+        if !matches!(scenario.as_str(), "present" | "absent") {
+            panic!("NORTHSTAR_PCI_MSI_TEST_SCENARIO must be present or absent");
+        }
+        Some(scenario)
+    } else {
+        None
+    };
     let bios_large_kernel_test =
         env::var("NORTHSTAR_BIOS_LARGE_KERNEL_TEST").ok().as_deref() == Some("1");
     if let Ok(value) = env::var("NORTHSTAR_BIOS_LARGE_KERNEL_TEST") {
@@ -180,6 +196,7 @@ fn main() {
         || demand_paging_test
         || brk_test
         || e1000_test
+        || pci_msi_test
         || ata_pio_test.is_some()
         || fat16_test.is_some()
         || fat32_test
@@ -267,6 +284,7 @@ fn main() {
         demand_paging_test,
         brk_test,
         e1000_test,
+        pci_msi_test,
         ata_pio_test.is_some(),
         fat32_test,
         fat32_user_abi_test,
@@ -380,6 +398,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BRK_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_E1000_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_E1000_TEST_SCENARIO");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_PCI_MSI_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_PCI_MSI_TEST_SCENARIO");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BIOS_LARGE_KERNEL_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_ATA_PIO_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_IOAPIC_LEGACY_ROUTES");
@@ -413,6 +433,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_demand_paging_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_brk_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_e1000_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_pci_msi_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_bios_large_kernel_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_ata_pio_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_ioapic_legacy_routes)");
@@ -490,6 +511,15 @@ fn main() {
                 .expect("validated e1000 test scenario")
         );
     }
+    if pci_msi_test {
+        println!("cargo:rustc-cfg=northstar_pci_msi_test");
+        println!(
+            "cargo:rustc-env=NORTHSTAR_PCI_MSI_TEST_SCENARIO={}",
+            pci_msi_test_scenario
+                .as_deref()
+                .expect("validated PCI MSI test scenario")
+        );
+    }
     if bios_large_kernel_test {
         println!("cargo:rustc-cfg=northstar_bios_large_kernel_test");
     }
@@ -543,7 +573,11 @@ fn main() {
     println!("cargo:rustc-link-arg=-T{}", linker_script.display());
     println!(
         "cargo:rustc-link-arg=--defsym=__northstar_bios_user_elf_staged={}",
-        if fat16_boot || e1000_test { 0 } else { 1 }
+        if fat16_boot || e1000_test || pci_msi_test {
+            0
+        } else {
+            1
+        }
     );
     println!("cargo:rustc-link-arg=-nostdlib");
     println!("cargo:rustc-link-arg=-static");

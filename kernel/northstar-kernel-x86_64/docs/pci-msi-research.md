@@ -1,0 +1,49 @@
+# PCI MSI milestone research
+
+## Selection
+
+The current baseline is `f1e61124a6580090387a23c3a407029f35085dd5`, immediately after CMOS RTC, ACPI reboot/S5, IOAPIC ISA routing, and machine-check IST3 work. Five kernel directions were independently reviewed against repository code and public technical sources: x86 SMP AP startup, PCI MSI/MSI-X delivery, a calibrated monotonic clocksource, ACPI S3 resume, and modern VirtIO block storage.
+
+Single-vector MSI is the selected next milestone. The baseline has PCI mechanism-1 configuration access, bounded capability walking, xAPIC setup, and an e1000 INTx path. It explicitly disables MSI/MSI-X on e1000 rather than composing a message and proving delivery. QEMU's EDU device provides a purpose-built test endpoint whose documented MMIO interrupt-raise and acknowledge registers can exercise the complete hardware path under BIOS/QEMU. This is an engineering choice based on a clear gap, a tightly bounded BSP/xAPIC implementation, and the ability to verify delivery rather than only configuration bits.
+
+The first scope is one fixed MSI vector targeted to the current xAPIC BSP, with message programming, PCI INTx disable, device trigger/acknowledge, handler evidence, and LAPIC EOI. MSI-X, multi-vector allocation/affinity, x2APIC, interrupt remapping, and migration of the existing e1000 driver are out of scope. The existing legacy e1000/INTx path remains a regression target.
+
+## Candidate comparison
+
+| Candidate | Baseline finding | Engineering decision |
+|---|---|---|
+| PCI MSI | PCI config access and xAPIC exist; enabled MSI composition/delivery is absent; QEMU EDU is a concrete endpoint. | Rank 1; smallest complete hardware-path test and a distinct capability gap. |
+| Monotonic clocksource | RTC wall-clock is new; LAPIC timer calibration exists but calibrates event frequency, not a stable TSC clocksource. CPU feature visibility and TCG behavior require strict validation. | Rank 2; valuable, but calibration and fallback semantics are a larger uncertainty. |
+| SMP AP startup | MADT parsing currently counts processors but does not preserve APIC IDs; scheduler, TSS/IST, and device state remain single-CPU assumptions. | Rank 3; strong foundation, but AP trampoline and per-CPU initialization raise risk. |
+| ACPI S3 | The kernel supports reset/S5, not FACS waking vectors, resume trampoline, context restoration, or general AML. | Rank 4; significant feature with high firmware and restore-state risk. |
+| VirtIO PCI block | Modern single-queue block support and BIOS/QEMU FAT validation are already in this baseline. | Rank 5; do not repeat an existing capability; later work may add independent host tests or negative paths. |
+
+The ranking is an engineering judgment based on user-visible gap, incremental feasibility on this checkout, and strict BIOS/QEMU testability. Research agents verified public pages and read candidate-specific repository evidence; no candidate QEMU test was run during research. The acceptance plan and completed verification results are separated below.
+
+## Public sources
+
+- [PCI Local Bus Specification 2.2 (public mirror), MSI capability and operation](https://ics.uci.edu/~iharris/ics216/pci/PCI_22.pdf) — MSI control, message address/data, and the requirement to sequence message programming safely. The public PDF's OCR is imperfect, so it is not used here for ambiguous field values.
+- [PCI-SIG MSI-X Engineering Change Notice](https://pcisig.com/PCIConventional/ECN/Base) — MSI-X table/PBA, per-vector messages, and masking; supports excluding MSI-X from this single-vector milestone.
+- [QEMU EDU device specification](https://www.qemu.org/docs/master/specs/edu.html) — PCI ID `1234:11e8`, MMIO interrupt raise at `0x60`, acknowledge at `0x64`, and documented MSI support; a purpose-built endpoint for end-to-end guest verification.
+- [Linux MSI Driver Guide HOWTO](https://www.kernel.org/doc/html/latest/PCI/msi-howto.html) — mature OS guidance on MSI/MSI-X vector allocation, limits, fallback, and driver behavior.
+- [Linux x86 APIC MSI composition](https://github.com/torvalds/linux/blob/master/arch/x86/kernel/apic/apic.c) — upstream example of fixed delivery, vector, and APIC destination encoding, including xAPIC destination-width caveats.
+- [ACPI 6.6 MADT](https://uefi.org/specs/ACPI/6.6/05_ACPI_Software_Programming_Model.html), [QEMU `-smp` documentation](https://qemu-project.gitlab.io/qemu/system/invocation.html), [Intel MultiProcessor Specification 1.4](https://ptacts.uspto.gov/ptacts/public-informations/petitions/1556550/download-documents?artifactId=icHRNf5hA338GVkXFfsOmDsGfnoT89K4y03gN-k8OjELE3feb4fhO60), and [Linux SMP boot code](https://raw.githubusercontent.com/torvalds/linux/master/arch/x86/kernel/smpboot.c) were consulted for the AP-startup alternative.
+- [Linux timekeeping](https://docs.kernel.org/timers/timekeeping.html), [x86 virtualization timekeeping](https://docs.kernel.org/virt/kvm/x86/timekeeping.html), [Linux x86 TSC source](https://github.com/torvalds/linux/blob/master/arch/x86/kernel/tsc.c), and [ACPI 6.6 hardware specification](https://uefi.org/specs/ACPI/6.6/04_ACPI_Hardware_Specification.html) informed the monotonic-clock alternative.
+- [ACPI 6.4 sleeping states](https://uefi.org/htmlspecs/ACPI_Spec_6_4_html/16_Waking_and_Sleeping/sleeping-states.html), [ACPI 6.6 software programming model/FACS](https://uefi.org/specs/ACPI/6.6/05_ACPI_Software_Programming_Model.html), [QEMU ACPI table builder](https://raw.githubusercontent.com/qemu/qemu/master/hw/i386/acpi-build.c), [QMP reference](https://qemu-project.gitlab.io/qemu/interop/qemu-qmp-ref.html), and [QEMU monitor commands](https://www.qemu.org/docs/master/system/monitor.html) informed the S3 alternative.
+- [OASIS VirtIO 1.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html), [QEMU PCI IDs](https://www.qemu.org/docs/master/specs/pci-ids.html), [QEMU virtio-blk guidance](https://www.qemu.org/2021/01/19/virtio-blk-scsi-configuration/), and [Linux virtio_blk](https://github.com/torvalds/linux/blob/master/drivers/block/virtio_blk.c) informed the already-implemented VirtIO alternative.
+
+## Planned BIOS/QEMU acceptance
+
+Use the real floppy BIOS boot chain under SeaBIOS/QEMU TCG and attach `-device edu`. The test must discover PCI `1234:11e8`, parse exactly one valid MSI capability, safely program a single message to a dedicated IDT vector and the current xAPIC BSP, read back the message and PCI command state, and keep the legacy e1000 path untouched. It must then write the EDU interrupt-raise register, observe the dedicated handler count change, acknowledge the EDU status, send LAPIC EOI, and exit with the harness's expected debug-exit status. Repeat triggers and assert the count for each. Also test absent EDU / absent MSI fail-closed behavior and run the existing e1000 INTx, timer-preemption, PCI host, and IOAPIC regressions. Configuration readback alone is not proof of interrupt delivery. QEMU TCG success is not physical hardware validation and does not imply support for arbitrary devices or firmware.
+
+## Implementation and observed results
+
+The implementation adds a bounded PCI capability walk with cycle/alignment/range checks and duplicate-MSI rejection; supports 32-bit and 64-bit MSI layouts and per-vector masking; constructs one fixed-delivery physical xAPIC message for the BSP; programs one vector with MME=0; keeps MSI disabled while writing and reading back the message; disables legacy INTx without writing PCI Status W1C bits; and rolls back MSI enable on failure. The BIOS test uses vector `0x60`, checks EDU command bits and message readback, triggers the device three times, checks handler/device-ack/LAPIC-EOI counts, and has absent-device and scenario-mismatch cases. The host suite contains 48 passing PCI/network tests.
+
+During the first BIOS attempt, EDU's interrupt status became pending but no APIC message arrived. Inspection of the pinned QEMU 8.2.2 sources showed why: [EDU's MSI path](https://github.com/qemu/qemu/blob/v8.2.2/hw/misc/edu.c) calls `msi_notify()`, while [PCI MSI triggering](https://github.com/qemu/qemu/blob/v8.2.2/hw/pci/pci.c) sends through `dev->bus_master_as`; the PCI bus-master region is disabled unless `PCI_COMMAND_MASTER` is set. The test had enabled Memory Space but not Bus Master. It now enables and reads back both command bits before triggering the device. This is a test-device prerequisite, not a relaxation of interrupt assertions. [QEMU's APIC implementation](https://github.com/qemu/qemu/blob/v8.2.2/hw/intc/apic.c) provides the matching xAPIC MSI decode path.
+
+The final matrix ran on QEMU 8.2.2 with SeaBIOS floppy boot, TCG, `-cpu max`, and EDU `1234:11e8`. The serial log reported a 64-bit MSI capability, BSP APIC ID 0, vector 96 (`0x60`), and INTx disabled. The positive case passed with `triggers=3`, `handler=3`, `device_ack=3`, and `lapic_eoi=3`; the absent-EDU success path reported `msi_programmed=0`; and both present/absent scenario mismatch cases failed with their expected reasons. The runner reported the full PCI MSI BIOS/QEMU matrix passed.
+
+The final post-format regression run also passed `run-pci-network-tests.sh` (48/48), ACPI host suites (17/17 and 11/11), IOAPIC host suites (17/17 and 5/5), ACPI power-control BIOS/QEMU, IOAPIC IRQ and fallback BIOS/QEMU, the e1000 absent/pair/link-timeout matrix, timer preemption with ACPI/LAPIC and no-ACPI/PIC, RTC host tests (14/14) and wall-clock BIOS/QEMU (4 cases), BIOS multi-stage and negative-image tests, and BIOS/QEMU exception, double-fault, NMI, machine-check, W^X, SMEP, and SMAP tests. Rust formatting, shell/Python syntax, and `git diff --check` passed.
+
+This establishes the selected guest-side behavior under the tested QEMU configuration only; it is not a test on physical PCI/MSI hardware. MSI-X, multiple vectors/affinity, x2APIC, interrupt remapping, and converting the e1000 driver to MSI remain out of scope.

@@ -700,6 +700,16 @@ isr_e1000_test:
     iretq
 .size isr_e1000_test, .-isr_e1000_test
 
+.section .text.pci_msi_test_irq,"ax"
+.code64
+.globl isr_pci_msi_test
+.type isr_pci_msi_test,@function
+isr_pci_msi_test:
+    pushq $0
+    pushq $96
+    jmp isr_common
+.size isr_pci_msi_test, .-isr_pci_msi_test
+
 .section .rodata.isr_stub_table,"a",@progbits
 .align 8
 .globl isr_stub_table

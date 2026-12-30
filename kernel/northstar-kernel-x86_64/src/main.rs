@@ -67,6 +67,8 @@ mod nvme;
 #[cfg(northstar_fat16_boot)]
 mod os_network;
 mod pci;
+#[cfg(northstar_pci_msi_test)]
+mod pci_msi_test;
 #[allow(dead_code)]
 mod tcp;
 mod virtio_blk;
@@ -10880,6 +10882,11 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     if vector == IDT_APIC_SPURIOUS_VECTOR {
         return frame_ptr;
     }
+    #[cfg(northstar_pci_msi_test)]
+    if vector == 0x60 && cs & 3 == 0 {
+        pci_msi_test::handle_interrupt();
+        return frame_ptr;
+    }
     if (IDT_PIC_IRQ_VECTOR_START..=IDT_PIC_IRQ_VECTOR_END).contains(&vector) {
         return handle_pic_irq_interrupt(frame_ptr, vector);
     }
@@ -12367,6 +12374,8 @@ extern "C" fn kernel_main() -> ! {
     serial_write(b" kernel_text=ro-x rodata=ro-nx data_bss=rw-nx boot_stack=rw-nx\r\n");
 
     initialize_frame_allocator();
+    #[cfg(northstar_pci_msi_test)]
+    pci_msi_test::run();
     let (pci_functions, e1000_result) = unsafe { e1000::discover_and_initialize(map_pci_mmio) };
     report_pci_e1000(pci_functions, &e1000_result);
     let network_timer_enabled =

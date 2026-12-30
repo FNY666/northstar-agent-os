@@ -5,6 +5,7 @@ BUILD_DIR=${NORTHSTAR_KERNEL_BUILD_DIR:-"$ROOT/build"}
 TARGET=x86_64-unknown-none
 COMPAT_BUILD=${NORTHSTAR_COMPAT_BUILD:-0}
 E1000_TEST=${NORTHSTAR_E1000_TEST:-0}
+PCI_MSI_TEST=${NORTHSTAR_PCI_MSI_TEST:-0}
 TCP_USER_API_TEST=${NORTHSTAR_TCP_USER_API_TEST:-0}
 UDP_USER_API_TEST=${NORTHSTAR_UDP_USER_API_TEST:-0}
 NMI_TEST=${NORTHSTAR_KERNEL_NMI_TEST:-0}
@@ -16,6 +17,10 @@ esac
 case "$E1000_TEST" in
   0|1) ;;
   *) echo "NORTHSTAR_E1000_TEST must be 0 or 1" >&2; exit 1 ;;
+esac
+case "$PCI_MSI_TEST" in
+  0|1) ;;
+  *) echo "NORTHSTAR_PCI_MSI_TEST must be 0 or 1" >&2; exit 1 ;;
 esac
 case "$TCP_USER_API_TEST" in
   0|1) ;;
@@ -42,6 +47,13 @@ if [ "$E1000_TEST" = 1 ]; then
   case "$E1000_SCENARIO" in
     absent|pair|link_timeout) ;;
     *) echo "NORTHSTAR_E1000_TEST_SCENARIO must be absent, pair, or link_timeout" >&2; exit 1 ;;
+  esac
+fi
+if [ "$PCI_MSI_TEST" = 1 ]; then
+  PCI_MSI_SCENARIO=${NORTHSTAR_PCI_MSI_TEST_SCENARIO:-present}
+  case "$PCI_MSI_SCENARIO" in
+    present|absent) ;;
+    *) echo "NORTHSTAR_PCI_MSI_TEST_SCENARIO must be present or absent" >&2; exit 1 ;;
   esac
 fi
 ROOT_SHELL_BUILD=0
@@ -74,7 +86,8 @@ if [ "$COMPAT_BUILD" != 1 ]; then
     || [ "${NORTHSTAR_HIGH_FRAME_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_DEMAND_PAGING_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_BRK_TEST:-0}" = 1 ] \
-    || [ "$E1000_TEST" = 1 ]; then
+    || [ "$E1000_TEST" = 1 ] \
+    || [ "$PCI_MSI_TEST" = 1 ]; then
     ROOT_SHELL_BUILD=0
   else
     ROOT_SHELL_BUILD=1
@@ -96,6 +109,9 @@ if [ "$FAT16_BOOT_BUILD" = 1 ] \
   BIOS_STAGE_USER_ELF=0
 fi
 if [ "$E1000_TEST" = 1 ]; then
+  BIOS_STAGE_USER_ELF=0
+fi
+if [ "$PCI_MSI_TEST" = 1 ]; then
   BIOS_STAGE_USER_ELF=0
 fi
 
