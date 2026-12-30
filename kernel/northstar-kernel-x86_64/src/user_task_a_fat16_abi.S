@@ -265,9 +265,9 @@ user_a_list_marker_done:
     testq %rax, %rax
     jne user_a_unexpected_return
 
-    /* Probe persisted rename state through the new name. */
+    /* Probe persisted delete/reuse state through the replacement file. */
     movl $10, %eax
-    leaq rename_path(%rip), %rdi
+    leaq delete_path(%rip), %rdi
     int $0x80
     cmpq $-2, %rax
     je user_a_create_initial_file
@@ -560,8 +560,41 @@ user_a_check_zero_chunk:
     int $0x80
     cmpq $-17, %rax
     jne user_a_unexpected_return
+    movl $37, %eax
+    leaq rename_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq rename_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movl $19, %eax
+    leaq delete_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movl $33, %eax
+    movl $1, %edi
+    leaq cluster_fill(%rip), %rsi
+    movl $cluster_fill_len, %edx
+    xorq %rcx, %rcx
+    int $0x80
+    cmpq $cluster_fill_len, %rax
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movl $1, %edi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
     movl $1, %eax
     movl $76, %edi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $1, %eax
+    movl $77, %edi
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
@@ -571,78 +604,58 @@ user_a_check_zero_chunk:
     jmp user_a_write_test_done
 
 user_a_cold_boot_readback:
-    /* A fresh QEMU process starts here only if RENAMED.TXT survived the prior boot. */
-    movq $34, %rax
-    leaq rename_path(%rip), %rdi
+    /* A fresh QEMU process must retain deletion and the replacement file. */
+    movl $34, %eax
+    leaq delete_path(%rip), %rdi
     int $0x80
     cmpq $1, %rax
     jne user_a_unexpected_return
-    movq $31, %rax
-    movq $1, %rdi
+    movl $31, %eax
+    movl $1, %edi
     leaq user_stat(%rip), %rsi
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
-    cmpq $1, user_stat+16(%rip)
+    cmpq $512, user_stat(%rip)
     jne user_a_unexpected_return
     movq $1, %rax
     movq $61, %rdi
     int $0x80
-    movq $1, %rax
-    movq $63, %rdi
-    int $0x80
-    movq $12, %rax
-    movq $1, %rdi
+    movl $12, %eax
+    movl $1, %edi
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
-    movq $10, %rax
+    movl $10, %eax
     leaq rename_path(%rip), %rdi
     int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq delete_path(%rip), %rdi
+    int $0x80
     cmpq $1, %rax
     jne user_a_unexpected_return
-    movq $11, %rax
-    movq $1, %rdi
+    movl $11, %eax
+    movl $1, %edi
     leaq user_buffer(%rip), %rsi
-    movq $truncate_text_len, %rdx
+    movl $cluster_fill_len, %edx
     int $0x80
-    cmpq $truncate_text_len, %rax
+    cmpq $cluster_fill_len, %rax
     jne user_a_unexpected_return
     leaq user_buffer(%rip), %rdi
-    leaq truncate_text(%rip), %rsi
-    movq $truncate_text_len, %rcx
+    movl $0x52, %eax
+    movl $cluster_fill_len, %ecx
     cld
-    repe cmpsb
+    repe scasb
     jne user_a_unexpected_return
-    movq $12, %rax
-    movq $1, %rdi
-    int $0x80
-    testq %rax, %rax
-    jne user_a_unexpected_return
-    movq $10, %rax
-    leaq reuse_path(%rip), %rdi
-    int $0x80
-    cmpq $1, %rax
-    jne user_a_unexpected_return
-    movq $11, %rax
-    movq $1, %rdi
-    leaq user_buffer(%rip), %rsi
-    movq $1, %rdx
-    int $0x80
-    cmpq $1, %rax
-    jne user_a_unexpected_return
-    cmpb $0x52, user_buffer(%rip)
-    jne user_a_unexpected_return
-    movq $12, %rax
-    movq $1, %rdi
+    movl $12, %eax
+    movl $1, %edi
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
     movq $1, %rax
-    movq $65, %rdi
-    int $0x80
-    movq $1, %rax
-    movq $54, %rdi
+    movq $78, %rdi
     int $0x80
 user_a_write_test_done:
     /* Fill four slots; the fifth open is bounded, and close permits reuse. */
@@ -746,6 +759,8 @@ write_path:
     .asciz "NEW.TXT"
 rename_path:
     .asciz "RENAMED.TXT"
+delete_path:
+    .asciz "DELETE.TXT"
 reuse_path:
     .asciz "REUSE.TXT"
 probe_text:

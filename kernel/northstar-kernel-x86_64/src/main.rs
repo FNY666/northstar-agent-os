@@ -161,6 +161,8 @@ const SYS_FS_TRUNCATE: u64 = 35;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_RENAME: u64 = 36;
 #[cfg(northstar_fat16_boot)]
+const SYS_FS_DELETE: u64 = 37;
+#[cfg(northstar_fat16_boot)]
 const MAX_TTY_LINE_BYTES: usize = 128;
 #[cfg(northstar_fat16_boot)]
 const MAX_TTY_WRITE_BYTES: usize = 512;
@@ -2429,6 +2431,52 @@ fn handle_fs_rename(index: usize, old_address: u64, new_address: u64) -> i64 {
 }
 
 #[cfg(northstar_fat16_boot)]
+fn handle_fs_delete(index: usize, path_address: u64) -> i64 {
+    let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
+    if runtime.task_id.get() != current_id() {
+        return ABI_BAD_DESCRIPTOR;
+    }
+    let (path_bytes, path_len) = match read_user_path(index, path_address) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = match core::str::from_utf8(&path_bytes[..path_len]) {
+        Ok(path) => path,
+        Err(_) => return ABI_INVALID_ARGUMENT,
+    };
+    let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
+    if sector_count == 0 {
+        return ABI_IO_ERROR;
+    }
+    let mut device = AtaFatDisk { sector_count };
+    let _guard = FatFsGuard::acquire();
+    let metadata_scratch = unsafe { &mut *addr_of_mut!(FAT16_READ_SCRATCH) };
+    let cache = fat16_sector_cache();
+    let mut volume = match fat16::Volume::mount_cached(&mut device, cache) {
+        Ok(volume) => volume,
+        Err(error) => return fat16_error_code(error),
+    };
+    let (directory_lba, directory_offset) = match volume.delete_file(
+        &mut device,
+        path,
+        metadata_scratch,
+    ) {
+        Ok(result) => result,
+        Err(error) => return fat16_error_code(error),
+    };
+    runtime
+        .file_table
+        .delete_file(directory_lba, directory_offset);
+    unsafe {
+        addr_of_mut!(RUNTIME_TASKS)
+            .cast::<RuntimeTask>()
+            .add(index)
+            .write(runtime);
+    }
+    0
+}
+
+#[cfg(northstar_fat16_boot)]
 fn handle_fs_close(index: usize, descriptor: u64) -> i64 {
     let mut runtime = unsafe { addr_of!(RUNTIME_TASKS).read()[index] };
     if runtime.task_id.get() != current_id() {
@@ -3846,6 +3894,21 @@ fn verify_fat16_cross_cluster_reuse(file_name: &str) -> bool {
     new_cluster.checked_add(1) == Some(reuse_cluster)
 }
 
+#[cfg(northstar_fat16_user_abi_test)]
+#[inline(never)]
+fn verify_fat16_delete_reuse() -> bool {
+    if verify_fat16_file("RENAMED.TXT", 17).is_some() {
+        return false;
+    }
+    let Some(delete_cluster) = verify_fat16_file("DELETE.TXT", 512) else {
+        return false;
+    };
+    let Some(reuse_cluster) = verify_fat16_file("REUSE.TXT", 512) else {
+        return false;
+    };
+    delete_cluster.checked_add(1) == Some(reuse_cluster)
+}
+
 fn emit_marker(task_index: usize, marker: u64) -> i64 {
     match (task_index, marker) {
         (0, 1) => {
@@ -4007,6 +4070,25 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         (0, 76) => {
             unsafe { addr_of_mut!(OBSERVED_FS_TRUNCATE).write(true) };
             serial_write(b"NORTHSTAR_FS_RENAME_OK task=2 old=NEW.TXT new=RENAMED.TXT content=17 old_missing=1 target_exists=1 unchanged=1 persisted=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 77) => {
+            if !verify_fat16_delete_reuse() {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL fat16_delete_cluster_reuse\r\n");
+                return -1;
+            }
+            unsafe { addr_of_mut!(OBSERVED_FS_TRUNCATE).write(true) };
+            serial_write(b"NORTHSTAR_FS_DELETE_OK task=2 file=RENAMED.TXT deleted=1 old_missing=1 released_clusters=1 reused_cluster=1 content=512 unchanged=1 persisted=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 78) => {
+            unsafe {
+                addr_of_mut!(OBSERVED_FS_COLD_BOOT_READBACK).write(true);
+                addr_of_mut!(OBSERVED_FS_TRUNCATE).write(true);
+            }
+            serial_write(b"NORTHSTAR_FS_DELETE_COLD_OK task=2 deleted=1 old_missing=1 reuse_file=DELETE.TXT content=512 exact=1 persisted=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]
@@ -5498,6 +5580,11 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         #[cfg(northstar_fat16_boot)]
         SYS_FS_RENAME => {
             frame.rax = handle_fs_rename(index, frame.rdi, frame.rsi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(northstar_fat16_boot)]
+        SYS_FS_DELETE => {
+            frame.rax = handle_fs_delete(index, frame.rdi) as u64;
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]

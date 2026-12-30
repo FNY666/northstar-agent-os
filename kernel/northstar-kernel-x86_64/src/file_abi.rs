@@ -136,6 +136,17 @@ impl FileTable {
         }
     }
 
+    pub fn delete_file(&mut self, directory_lba: u32, directory_offset: u16) {
+        for entry in &mut self.entries {
+            if entry.as_ref().is_some_and(|open| {
+                open.file.directory_lba() == directory_lba
+                    && open.file.directory_offset() == directory_offset
+            }) {
+                *entry = None;
+            }
+        }
+    }
+
     pub fn close(&mut self, descriptor: u64) -> Result<(), TableError> {
         let index = descriptor_index(descriptor)?;
         self.entries[index]

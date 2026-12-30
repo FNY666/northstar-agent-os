@@ -241,6 +241,23 @@ impl CachedVolume<'_> {
             .rename_file_io(device, self.cache, old_path, new_path)
     }
 
+    /// Delete a regular file in the fixed root directory and release its FAT chain.
+    pub fn delete_file<D: SectorDevice>(
+        &mut self,
+        device: &mut D,
+        path: &str,
+        metadata_scratch: &mut [u8],
+    ) -> Result<(u32, u16), Error<D::Error>> {
+        if metadata_scratch.len() < SECTOR_SIZE
+            || metadata_scratch.len() > MAX_WRITE_BYTES
+            || !metadata_scratch.len().is_multiple_of(SECTOR_SIZE)
+        {
+            return Err(Error::WriteTooLarge);
+        }
+        self.volume
+            .delete_file_io(device, self.cache, path, Some(metadata_scratch))
+    }
+
     pub fn create_file<D: SectorDevice>(
         &mut self,
         device: &mut D,
@@ -803,6 +820,98 @@ impl Volume {
         entry[..11].copy_from_slice(&new_name);
         self.write_checked_io(device, cache, directory_lba, &sector)?;
         Ok((new_name, directory_lba, directory_offset))
+    }
+
+    #[inline(never)]
+    fn delete_file_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        path: &str,
+        mut metadata_scratch: Option<&mut [u8]>,
+    ) -> Result<(u32, u16), Error<D::Error>> {
+        let name = short_name(path)?;
+        let (start_cluster, size, directory_lba, directory_offset) =
+            self.find_root_file_io(device, cache, &name)?;
+        let file = File {
+            start_cluster,
+            size,
+            directory_lba,
+            directory_offset,
+            short_name: name,
+        };
+        self.validate_file_record_io(device, cache, file)?;
+        let chain = self.validate_file_chain_io(device, cache, file)?;
+        let mut old_fat = [0u16; MAX_FILE_CLUSTERS];
+        for (index, &cluster) in chain.clusters[..chain.count].iter().enumerate() {
+            old_fat[index] = self.fat_entry_io(device, cache, cluster)?;
+            self.set_fat_entry_io(device, cache, cluster, 0)?;
+        }
+        if let Err(error) = self.commit_fat_batch_io(
+            device,
+            cache,
+            metadata_scratch.as_deref_mut(),
+        ) {
+            cache.clear();
+            self.restore_fat_chain_io(
+                device,
+                cache,
+                &chain.clusters[..chain.count],
+                &old_fat[..chain.count],
+                metadata_scratch.as_deref_mut(),
+            );
+            return Err(error);
+        }
+
+        let mut directory = [0u8; SECTOR_SIZE];
+        cache.clear();
+        if let Err(error) = cache.read(self, device, directory_lba, &mut directory) {
+            cache.clear();
+            self.restore_fat_chain_io(
+                device,
+                cache,
+                &chain.clusters[..chain.count],
+                &old_fat[..chain.count],
+                metadata_scratch.as_deref_mut(),
+            );
+            return Err(error);
+        }
+        let offset = usize::from(directory_offset);
+        if offset > SECTOR_SIZE - 32 || !offset.is_multiple_of(32) {
+            return Err(Error::InvalidGeometry);
+        }
+        let mut deleted = directory;
+        deleted[offset] = 0xe5;
+        if let Err(error) = self.write_checked_io(device, cache, directory_lba, &deleted) {
+            cache.clear();
+            self.restore_fat_chain_io(
+                device,
+                cache,
+                &chain.clusters[..chain.count],
+                &old_fat[..chain.count],
+                metadata_scratch,
+            );
+            return Err(error);
+        }
+        Ok((directory_lba, directory_offset))
+    }
+
+    #[inline(never)]
+    fn restore_fat_chain_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        clusters: &[u16],
+        values: &[u16],
+        metadata_scratch: Option<&mut [u8]>,
+    ) {
+        for (&cluster, &value) in clusters.iter().zip(values.iter()) {
+            if self.set_fat_entry_io(device, cache, cluster, value).is_err() {
+                return;
+            }
+        }
+        let _ = self.commit_fat_batch_io(device, cache, metadata_scratch);
+        cache.clear();
     }
 
     /// Create a regular file in the fixed root directory; existing names are rejected.
