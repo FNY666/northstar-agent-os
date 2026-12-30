@@ -1399,6 +1399,223 @@ rm_recursive:
     jmp fileop_failed
 
 check_mv_prefix:
+    jmp check_fat32_remove_prefix
+check_fat32_remove_prefix:
+    cmpq $13, %r12
+    jb check_fat32_rmdir_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq fat32_rm_tree_literal(%rip), %rsi
+    movq $13, %rcx
+    repe cmpsb
+    jne check_fat32_rmdir_prefix
+    cmpq $13, %r12
+    je fat32_rm_tree_usage
+    cmpb $' ', input_buffer+13(%rip)
+    jne unknown_command
+    movq $67, %r14
+    leaq input_buffer+14(%rip), %r13
+    jmp fat32_remove_parse_path
+check_fat32_rmdir_prefix:
+    cmpq $11, %r12
+    jb check_fat32_rm_prefix
+    leaq input_buffer(%rip), %rdi
+    leaq fat32_rmdir_literal(%rip), %rsi
+    movq $11, %rcx
+    repe cmpsb
+    jne check_fat32_rm_prefix
+    cmpq $11, %r12
+    je fat32_rmdir_usage
+    cmpb $' ', input_buffer+11(%rip)
+    jne unknown_command
+    movq $66, %r14
+    leaq input_buffer+12(%rip), %r13
+    jmp fat32_remove_parse_path
+check_fat32_rm_prefix:
+    cmpq $8, %r12
+    jb check_mv_command
+    leaq input_buffer(%rip), %rdi
+    leaq fat32_rm_literal(%rip), %rsi
+    movq $8, %rcx
+    repe cmpsb
+    jne check_mv_command
+    cmpq $8, %r12
+    je fat32_rm_usage
+    cmpb $' ', input_buffer+8(%rip)
+    jne unknown_command
+    movq $64, %r14
+    leaq input_buffer+9(%rip), %r13
+fat32_remove_parse_path:
+    leaq input_buffer(%rip), %rbx
+    addq %r12, %rbx
+    cmpq %rbx, %r13
+    jae fat32_remove_usage
+    cmpb $'"', (%r13)
+    je fat32_remove_quoted_path
+    movq %r13, %rdi
+    movq %rbx, %rcx
+    subq %r13, %rcx
+    movb $' ', %al
+    repne scasb
+    jne fat32_remove_check_components
+    jmp fat32_remove_usage
+fat32_remove_quoted_path:
+    incq %r13
+    movq %rbx, %rcx
+    subq %r13, %rcx
+    movq %r13, %rdi
+    movb $'"', %al
+    repne scasb
+    jne fat32_remove_usage
+    leaq -1(%rdi), %rax
+    cmpq %r13, %rax
+    je fat32_remove_usage
+    movb $0, (%rax)
+    movq %rdi, %r15
+fat32_remove_check_quote_tail:
+    cmpq %rbx, %r15
+    jae fat32_remove_check_components
+    cmpb $' ', (%r15)
+    jne fat32_remove_usage
+    incq %r15
+    jmp fat32_remove_check_quote_tail
+fat32_remove_check_components:
+    movq %r13, %rsi
+fat32_remove_component_start:
+    cmpq %rbx, %rsi
+    jae fat32_remove_invoke
+    cmpb $'/', (%rsi)
+    jne fat32_remove_component_scan
+    incq %rsi
+    jmp fat32_remove_component_start
+fat32_remove_component_scan:
+    movq %rsi, %rax
+fat32_remove_component_loop:
+    cmpq %rbx, %rsi
+    jae fat32_remove_component_check
+    cmpb $'/', (%rsi)
+    je fat32_remove_component_check
+    incq %rsi
+    jmp fat32_remove_component_loop
+fat32_remove_component_check:
+    movq %rsi, %rdx
+    subq %rax, %rdx
+    cmpq $1, %rdx
+    jne fat32_remove_check_parent_dot
+    cmpb $'.', (%rax)
+    je fat32_remove_invalid_path
+fat32_remove_check_parent_dot:
+    cmpq $2, %rdx
+    jne fat32_remove_component_next
+    cmpb $'.', (%rax)
+    jne fat32_remove_component_next
+    cmpb $'.', 1(%rax)
+    je fat32_remove_invalid_path
+fat32_remove_component_next:
+    cmpq %rbx, %rsi
+    jae fat32_remove_invoke
+    incq %rsi
+    jmp fat32_remove_component_start
+fat32_remove_invoke:
+    movq %r14, %rax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jnz fat32_remove_failed
+    cmpq $64, %r14
+    je fat32_unlink_success
+    cmpq $66, %r14
+    je fat32_rmdir_success
+    jmp fat32_remove_tree_success
+fat32_remove_usage:
+    cmpq $64, %r14
+    je fat32_rm_usage
+    cmpq $66, %r14
+    je fat32_rmdir_usage
+    jmp fat32_rm_tree_usage
+fat32_remove_failed:
+    cmpq $-2, %rax
+    je file_not_found
+    cmpq $-13, %rax
+    je fat32_remove_denied
+    cmpq $-20, %rax
+    je fileop_not_directory
+    cmpq $-21, %rax
+    je fat32_remove_is_directory
+    cmpq $-28, %rax
+    je fat32_remove_no_space
+    cmpq $-36, %rax
+    je fat32_remove_path_too_long
+    cmpq $-39, %rax
+    je fileop_not_empty
+    cmpq $-22, %rax
+    je fat32_remove_invalid_path
+    cmpq $-7, %rax
+    je fat32_remove_too_large
+    leaq fat32_remove_error_text(%rip), %rdi
+    movq $fat32_remove_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fat32_remove_is_directory:
+    leaq fat32_remove_is_directory_text(%rip), %rdi
+    movq $fat32_remove_is_directory_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fat32_remove_invalid_path:
+    leaq fat32_remove_invalid_path_text(%rip), %rdi
+    movq $fat32_remove_invalid_path_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fat32_remove_path_too_long:
+    leaq fat32_remove_path_too_long_text(%rip), %rdi
+    movq $fat32_remove_path_too_long_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fat32_remove_denied:
+    leaq fat32_remove_denied_text(%rip), %rdi
+    movq $fat32_remove_denied_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fat32_remove_no_space:
+    leaq fat32_remove_no_space_text(%rip), %rdi
+    movq $fat32_remove_no_space_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fat32_remove_too_large:
+    leaq fat32_remove_too_large_text(%rip), %rdi
+    movq $fat32_remove_too_large_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fat32_unlink_success:
+    leaq fat32_unlink_success_text(%rip), %rdi
+    movq $fat32_unlink_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fat32_rmdir_success:
+    leaq fat32_rmdir_success_text(%rip), %rdi
+    movq $fat32_rmdir_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fat32_remove_tree_success:
+    leaq fat32_remove_tree_success_text(%rip), %rdi
+    movq $fat32_remove_tree_success_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fat32_rm_usage:
+    leaq fat32_rm_usage_text(%rip), %rdi
+    movq $fat32_rm_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fat32_rmdir_usage:
+    leaq fat32_rmdir_usage_text(%rip), %rdi
+    movq $fat32_rmdir_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+fat32_rm_tree_usage:
+    leaq fat32_rm_tree_usage_text(%rip), %rdi
+    movq $fat32_rm_tree_usage_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+check_mv_command:
     cmpq $2, %r12
     jb check_rename_prefix
     leaq input_buffer(%rip), %rdi
@@ -1779,6 +1996,9 @@ fileop_no_space:
 show_help:
     leaq help_text(%rip), %rdi
     movq $help_text_command_len, %rsi
+    call tty_write
+    leaq help_text_fat32_commands(%rip), %rdi
+    movq $help_text_fat32_commands_len, %rsi
     call tty_write
     leaq help_text_network(%rip), %rdi
     movq $help_text_network_len, %rsi
@@ -2436,6 +2656,12 @@ mv_literal:
     .ascii "mv"
 rename_literal:
     .ascii "rename"
+fat32_rm_literal:
+    .ascii "fat32-rm"
+fat32_rmdir_literal:
+    .ascii "fat32-rmdir"
+fat32_rm_tree_literal:
+    .ascii "fat32-rm-tree"
 truncate_literal:
     .ascii "truncate"
 chmod_literal:
@@ -2445,6 +2671,9 @@ touch_literal:
 help_text:
     .ascii "Commands: help, df, pwd, cd [PATH], list [PATH], stat PATH, cat FILE.TXT, cp SRC DST, cp -r SRC DST, touch PATH, write FILE.TXT TEXT, append FILE.TXT TEXT, pwrite FILE OFFSET TEXT, truncate PATH, chmod +/-w PATH, mkdir PATH, mkdir -p PATH, rm FILE, rm -r DIR, rmdir DIR, mv SRC DST, rename SRC DST, run NAME.ELF [ARGS], http-get URL [FILE.EXT], http-serve, dhcp, route, dns HOSTNAME, ping IPv4, udp-send IPv4 SRC DST TEXT, udp-recv PORT, tcp-echo IPv4 PORT TEXT, tcp-serve PORT [PEERS 1|2]\r\n"
 .set help_text_command_len, .-help_text
+help_text_fat32_commands:
+    .ascii "FAT32 (OS_ROOT-only): fat32-rm FILE unlinks files; fat32-rmdir DIR removes empty directories; fat32-rm-tree DIR removes trees (256 entries, 16 levels, 512 clusters). UTF-8 LFN/8.3, quoted spaces, absolute or cwd-relative paths.\r\n"
+.set help_text_fat32_commands_len, .-help_text_fat32_commands
 help_text_network:
     .ascii "Network starts at 192.0.2.0/24; dhcp installs address, subnet, default gateway and DNS. route shows kernel IPv4 configuration.\r\n"
 .set help_text_network_len, .-help_text_network
@@ -2471,6 +2700,7 @@ help_text_rest_4:
 help_text_rest_5:
     .ascii "rm -r, rmdir and mv accept ASCII LFN/8.3 directory paths up to four components; rm removes files, rm -r removes up to 256-entry trees, rmdir removes empty directories, and mv moves closed files or directories without overwriting.\r\n"
     .ascii "rename moves FAT32 UTF-8 LFN/8.3 files or directories without overwriting; quote either path to preserve spaces. Serial-console input accepts UTF-8; lines remain limited to 640 bytes.\r\n"
+    .ascii "fat32-rm FILE, fat32-rmdir DIR and fat32-rm-tree DIR operate on FAT32 (UTF-8 LFN/8.3; quote paths with spaces); tree removal is limited to 256 entries, 16 levels and 512 clusters.\r\n"
     .ascii "cat streams text files up to 61440 bytes; list [PATH] paginates FAT16 directory entries (ASCII LFN/8.3 path defaults to the current directory; directories end in /); stat PATH reports a regular file's byte size or identifies a directory.\r\n"
     .ascii "df reports allocatable FAT16 data bytes and free clusters after checking all FAT copies.\r\n"
     .ascii "run PATH.ELF [ARGS] launches an ELF; ARGS is one unparsed byte string of up to 128 bytes, passed in RDI/RSI to the child entry.\r\n"
@@ -2642,6 +2872,45 @@ rename_path_too_long_text:
 rename_denied_text:
     .ascii "error: FAT32 rename requires OS_ROOT\r\n"
 .set rename_denied_text_len, .-rename_denied_text
+fat32_rm_usage_text:
+    .ascii "usage: fat32-rm FILE (FAT32 regular file; quote paths with spaces)\r\n"
+.set fat32_rm_usage_text_len, .-fat32_rm_usage_text
+fat32_rmdir_usage_text:
+    .ascii "usage: fat32-rmdir DIR (empty FAT32 directory only; quote paths with spaces)\r\n"
+.set fat32_rmdir_usage_text_len, .-fat32_rmdir_usage_text
+fat32_rm_tree_usage_text:
+    .ascii "usage: fat32-rm-tree DIR (FAT32 tree; at most 256 entries, 16 levels, 512 clusters)\r\n"
+.set fat32_rm_tree_usage_text_len, .-fat32_rm_tree_usage_text
+fat32_unlink_success_text:
+    .ascii "FAT32 file removed\r\n"
+.set fat32_unlink_success_text_len, .-fat32_unlink_success_text
+fat32_rmdir_success_text:
+    .ascii "FAT32 empty directory removed\r\n"
+.set fat32_rmdir_success_text_len, .-fat32_rmdir_success_text
+fat32_remove_tree_success_text:
+    .ascii "FAT32 directory tree removed\r\n"
+.set fat32_remove_tree_success_text_len, .-fat32_remove_tree_success_text
+fat32_remove_error_text:
+    .ascii "error: FAT32 removal failed; check the volume and retry\r\n"
+.set fat32_remove_error_text_len, .-fat32_remove_error_text
+fat32_remove_is_directory_text:
+    .ascii "error: fat32-rm removes files only; use fat32-rmdir or fat32-rm-tree for directories\r\n"
+.set fat32_remove_is_directory_text_len, .-fat32_remove_is_directory_text
+fat32_remove_invalid_path_text:
+    .ascii "error: invalid FAT32 path; root, . and .. cannot be removed\r\n"
+.set fat32_remove_invalid_path_text_len, .-fat32_remove_invalid_path_text
+fat32_remove_path_too_long_text:
+    .ascii "error: FAT32 path exceeds the removal limit\r\n"
+.set fat32_remove_path_too_long_text_len, .-fat32_remove_path_too_long_text
+fat32_remove_denied_text:
+    .ascii "error: FAT32 removal requires OS_ROOT\r\n"
+.set fat32_remove_denied_text_len, .-fat32_remove_denied_text
+fat32_remove_no_space_text:
+    .ascii "error: FAT32 removal failed because the volume reports no space\r\n"
+.set fat32_remove_no_space_text_len, .-fat32_remove_no_space_text
+fat32_remove_too_large_text:
+    .ascii "error: FAT32 tree exceeds the safe removal bounds; nothing was removed\r\n"
+.set fat32_remove_too_large_text_len, .-fat32_remove_too_large_text
 fileop_exists_text:
     .ascii "error: path already exists (moves do not overwrite)\r\n"
 .set fileop_exists_text_len, .-fileop_exists_text
