@@ -6,9 +6,14 @@ BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-fat32-qemu.XXXXXX")
 QEMU=${QEMU:-qemu-system-x86_64}
 TIMEOUT=${NORTHSTAR_QEMU_TIMEOUT:-30s}
 FAT32_USER_ABI_TEST=${NORTHSTAR_FAT32_USER_ABI_TEST:-0}
+VIRTIO_BLK_TEST=${NORTHSTAR_VIRTIO_BLK_TEST:-0}
 case "$FAT32_USER_ABI_TEST" in
   0|1) ;;
   *) echo "NORTHSTAR_FAT32_USER_ABI_TEST must be 0 or 1" >&2; exit 1 ;;
+esac
+case "$VIRTIO_BLK_TEST" in
+  0|1) ;;
+  *) echo "NORTHSTAR_VIRTIO_BLK_TEST must be 0 or 1" >&2; exit 1 ;;
 esac
 trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
 
@@ -41,12 +46,14 @@ fi
 FLOPPY="$BUILD_DIR/build/northstar-kernel.img"
 DISK="$BUILD_DIR/fat32-primary-master.raw"
 SERIAL="$BUILD_DIR/kernel.serial"
-python3 - "$DISK" <<'PY'
+python3 - "$DISK" "$FAT32_USER_ABI_TEST" <<'PY'
 from pathlib import Path
 import struct
 import sys
+import zlib
 
 image_path = Path(sys.argv[1])
+enable_journal = sys.argv[2] == "1"
 SECTOR = 512
 VOLUME_START = 2048
 RESERVED = 32
@@ -114,6 +121,18 @@ struct.pack_into("<I", fsinfo, 492, 0xFFFFFFFF)
 fsinfo[510:512] = b"\x55\xaa"
 write_sector(VOLUME_START + 1, fsinfo)
 write_sector(VOLUME_START + 7, fsinfo)
+
+if enable_journal:
+    # Provision the opt-in V2 redo journal in reserved sectors 2–15 so the
+    # user-ABI mutation path exercises real device FLUSH requests. Keep the
+    # paired markers byte-identical and leave the descriptor/images zeroed.
+    marker = bytearray(SECTOR)
+    marker[:8] = b"NSFATJNL"
+    struct.pack_into("<HHHHH", marker, 8, 2, 4, 8, 8, 8)
+    struct.pack_into("<I", marker, 508, zlib.crc32(marker[:508]))
+    write_sector(VOLUME_START + 2, bytes(marker))
+    write_sector(VOLUME_START + 3, bytes(marker))
+    print("Provisioned matching FAT32 V2 journal markers at relative sectors 2 and 3")
 
 fat = bytearray(FAT_SECTORS * SECTOR)
 fat_values = {
@@ -215,19 +234,36 @@ PY
 
 BEFORE=$(sha256sum "$DISK" | awk '{print $1}')
 set +e
-timeout "$TIMEOUT" "$QEMU" \
-  -machine pc,accel=tcg \
-  -cpu max \
-  -m 64M \
-  -drive "file=$FLOPPY,format=raw,if=floppy" \
-  -drive "file=$DISK,format=raw,if=ide,index=0" \
-  -boot order=a \
-  -serial "file:$SERIAL" \
-  -monitor none \
-  -display none \
-  -no-reboot \
-  -no-shutdown \
-  -device isa-debug-exit,iobase=0xf4,iosize=0x04
+if [ "$VIRTIO_BLK_TEST" = 1 ]; then
+  timeout "$TIMEOUT" "$QEMU" \
+    -machine pc,accel=tcg \
+    -cpu max \
+    -m 64M \
+    -drive "file=$FLOPPY,format=raw,if=floppy" \
+    -drive "file=$DISK,format=raw,if=none,id=northstar_disk,cache=writeback" \
+    -device virtio-blk-pci,drive=northstar_disk,disable-legacy=on \
+    -boot order=a \
+    -serial "file:$SERIAL" \
+    -monitor none \
+    -display none \
+    -no-reboot \
+    -no-shutdown \
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04
+else
+  timeout "$TIMEOUT" "$QEMU" \
+    -machine pc,accel=tcg \
+    -cpu max \
+    -m 64M \
+    -drive "file=$FLOPPY,format=raw,if=floppy" \
+    -drive "file=$DISK,format=raw,if=ide,index=0" \
+    -boot order=a \
+    -serial "file:$SERIAL" \
+    -monitor none \
+    -display none \
+    -no-reboot \
+    -no-shutdown \
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04
+fi
 STATUS=$?
 set -e
 
@@ -236,6 +272,17 @@ cat "$SERIAL"
 if [ "$STATUS" -ne 33 ]; then
   echo "QEMU FAT32 BIOS test exited with status $STATUS (expected 33)" >&2
   exit 1
+fi
+if [ "$VIRTIO_BLK_TEST" = 1 ]; then
+  if ! grep -Fq 'NORTHSTAR_VIRTIO_BLK_READY' "$SERIAL"; then
+    echo "modern-only VirtIO block device did not initialize" >&2
+    exit 1
+  fi
+else
+  if ! grep -Fq 'NORTHSTAR_STORAGE_BACKEND_READY kind=ata_pio' "$SERIAL"; then
+    echo "ATA fallback backend did not initialize" >&2
+    exit 1
+  fi
 fi
 if [ "$FAT32_USER_ABI_TEST" = 1 ]; then
   for marker in \
@@ -248,6 +295,10 @@ if [ "$FAT32_USER_ABI_TEST" = 1 ]; then
       exit 1
     fi
   done
+  if [ "$VIRTIO_BLK_TEST" = 1 ] && ! grep -Eq 'virtio_flushes=[1-9][0-9]*' "$SERIAL"; then
+    echo "FAT32 user ABI mutation did not complete any VirtIO FLUSH requests" >&2
+    exit 1
+  fi
 else
   if ! grep -Fq 'NORTHSTAR_FAT32_QEMU_OK start_lba=2048 root_cluster=7 unicode_path=1 directory_pagination=1 nested_lookup=1 cross_cluster_read=1 readonly=1' "$SERIAL"; then
     echo "required FAT32 BIOS verification marker missing" >&2

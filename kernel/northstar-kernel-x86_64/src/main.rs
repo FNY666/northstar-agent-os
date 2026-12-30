@@ -57,6 +57,7 @@ mod os_network;
 mod pci;
 #[allow(dead_code)]
 mod tcp;
+mod virtio_blk;
 use ata_pio::{AtaError, DeviceInfo};
 #[allow(dead_code)]
 mod fat16;
@@ -343,11 +344,19 @@ static BIOS_LARGE_KERNEL_PROBE: [u8; 16] = [0xa5; 16];
 struct Page([u8; PAGE_SIZE]);
 
 #[repr(C, align(4096))]
+#[derive(Clone, Copy)]
 struct PciPageTable([u64; 512]);
 
+const PCI_MMIO_PT_CAPACITY: usize = 16;
 static mut PCI_MMIO_PD: PciPageTable = PciPageTable([0; 512]);
-static mut PCI_MMIO_PT: PciPageTable = PciPageTable([0; 512]);
+static mut PCI_MMIO_PTS: [PciPageTable; PCI_MMIO_PT_CAPACITY] =
+    [PciPageTable([0; 512]); PCI_MMIO_PT_CAPACITY];
+static mut PCI_MMIO_PD_INDICES: [usize; PCI_MMIO_PT_CAPACITY] = [usize::MAX; PCI_MMIO_PT_CAPACITY];
+static mut PCI_MMIO_PT_COUNT: usize = 0;
 static mut PCI_MMIO_MAPPING_READY: bool = false;
+static mut PCI_MMIO_LAST_FAILURE_REASON: u8 = 0;
+static mut PCI_MMIO_LAST_FAILURE_BASE: u64 = 0;
+static mut PCI_MMIO_LAST_FAILURE_SIZE: u32 = 0;
 
 #[repr(C, align(4096))]
 struct ElfPageSet([[u8; PAGE_SIZE]; MAX_ELF_PAGES]);
@@ -1338,49 +1347,93 @@ unsafe fn build_address_space(pml4: *mut u64, pdpt: *mut u64, pd: *mut u64, pt: 
     }
 }
 
-/// Install a single PCI BAR within the 3–4 GiB identity-map slot. A dedicated
-/// 4 KiB page table maps only the BAR's pages with PCD+PWT (UC) and supervisor
-/// permissions; no large-page WB alias is created for device registers.
+/// Install PCI BAR pages within the 3–4 GiB identity-map slot. Device registers
+/// remain supervisor-only and uncached. A bounded table pool covers distinct
+/// 2 MiB windows without replacing earlier BAR mappings.
+fn reject_pci_mmio_mapping(base: u64, size: u32, reason: u8) -> bool {
+    unsafe {
+        addr_of_mut!(PCI_MMIO_LAST_FAILURE_REASON).write(reason);
+        addr_of_mut!(PCI_MMIO_LAST_FAILURE_BASE).write(base);
+        addr_of_mut!(PCI_MMIO_LAST_FAILURE_SIZE).write(size);
+    }
+    false
+}
+
 fn map_pci_mmio(base: u64, size: u32) -> bool {
+    unsafe { addr_of_mut!(PCI_MMIO_LAST_FAILURE_REASON).write(0) };
     let Some(end) = base.checked_add(size as u64) else {
-        return false;
+        return reject_pci_mmio_mapping(base, size, 1);
     };
     if base < 0xc000_0000
         || end > 0x1_0000_0000
-        || size < 0x6000
+        || size == 0
         || base & 0xfff != 0
         || size & 0xfff != 0
         || ((base >> 21) != ((end - 1) >> 21))
         || (base >> 30) != 3
     {
-        return false;
+        return reject_pci_mmio_mapping(base, size, 2);
     }
     let pd_index = ((base >> 21) & 0x1ff) as usize;
     let first_pt_index = ((base >> 12) & 0x1ff) as usize;
     let page_count = (size as usize) / PAGE_SIZE;
-    if first_pt_index + page_count > 512 {
-        return false;
+    if page_count == 0 || first_pt_index + page_count > 512 {
+        return reject_pci_mmio_mapping(base, size, 3);
     }
     unsafe {
         let pd = addr_of_mut!(PCI_MMIO_PD.0).cast::<u64>();
-        let pt = addr_of_mut!(PCI_MMIO_PT.0).cast::<u64>();
-        write_bytes(pd, 0, 512);
-        write_bytes(pt, 0, 512);
-        pd.add(pd_index).write(pt as u64 | 0x3);
+        let pts = addr_of_mut!(PCI_MMIO_PTS).cast::<PciPageTable>();
+        let pd_indices = addr_of_mut!(PCI_MMIO_PD_INDICES).cast::<usize>();
+        let shared_pdpt = addr_of_mut!(__pdpt).cast::<u64>();
+        let expected_pdpt = addr_of!(PCI_MMIO_PD.0) as u64 | 0x3;
+        if !addr_of!(PCI_MMIO_MAPPING_READY).read() {
+            if shared_pdpt.add(3).read() != 0 {
+                return reject_pci_mmio_mapping(base, size, 5);
+            }
+            write_bytes(pd, 0, 512);
+            write_bytes(pts.cast::<u64>(), 0, PCI_MMIO_PT_CAPACITY * 512);
+            for slot in 0..PCI_MMIO_PT_CAPACITY {
+                pd_indices.add(slot).write(usize::MAX);
+            }
+            addr_of_mut!(PCI_MMIO_PT_COUNT).write(0);
+            shared_pdpt.add(3).write(expected_pdpt);
+            addr_of_mut!(PCI_MMIO_MAPPING_READY).write(true);
+        } else if shared_pdpt.add(3).read() & !(1 << 5) != expected_pdpt {
+            return reject_pci_mmio_mapping(base, size, 4);
+        }
+
+        let mut slot = 0;
+        let mut pt_count = addr_of!(PCI_MMIO_PT_COUNT).read();
+        while slot < pt_count && pd_indices.add(slot).read() != pd_index {
+            slot += 1;
+        }
+        if slot == pt_count {
+            if pt_count >= PCI_MMIO_PT_CAPACITY {
+                return reject_pci_mmio_mapping(base, size, 7);
+            }
+            let pt = pts.add(slot).cast::<u64>();
+            pd_indices.add(slot).write(pd_index);
+            pd.add(pd_index).write(pt as u64 | 0x3);
+            pt_count += 1;
+            addr_of_mut!(PCI_MMIO_PT_COUNT).write(pt_count);
+        }
+        let pt = pts.add(slot).cast::<u64>();
         for page in 0..page_count {
             let physical = base + (page * PAGE_SIZE) as u64;
+            let mapping = physical | 0x1 | 0x2 | 0x8 | 0x10;
+            let existing = pt.add(first_pt_index + page).read();
+            if existing != 0 && existing & !((1 << 5) | (1 << 6)) != mapping {
+                return reject_pci_mmio_mapping(base, size, 6);
+            }
+        }
+        for page in 0..page_count {
+            let physical = base + (page * PAGE_SIZE) as u64;
+            let index = first_pt_index + page;
+            let existing = pt.add(index).read();
             // P=1, RW=1, PWT=1, PCD=1, US=0: supervisor uncached MMIO.
-            pt.add(first_pt_index + page)
-                .write(physical | 0x1 | 0x2 | 0x8 | 0x10);
+            pt.add(index)
+                .write(physical | 0x1 | 0x2 | 0x8 | 0x10 | (existing & 0x60));
         }
-        let shared_pdpt = addr_of_mut!(__pdpt).cast::<u64>();
-        if shared_pdpt.add(3).read() != 0 {
-            return false;
-        }
-        shared_pdpt
-            .add(3)
-            .write(addr_of!(PCI_MMIO_PD.0) as u64 | 0x3);
-        addr_of_mut!(PCI_MMIO_MAPPING_READY).write(true);
         let cr3: u64;
         asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
         asm!("mov cr3, {}", in(reg) cr3, options(nomem, nostack, preserves_flags));
@@ -2224,13 +2277,40 @@ fn boot_user_elf_bytes() -> Option<&'static [u8]> {
 }
 
 #[cfg(any(northstar_fat16_boot, northstar_fat32_test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StorageBackend {
+    Ata,
+    Virtio,
+}
+
+#[cfg(any(northstar_fat16_boot, northstar_fat32_test))]
+static mut STORAGE_BACKEND: StorageBackend = StorageBackend::Ata;
+
+#[cfg(any(northstar_fat16_boot, northstar_fat32_test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StorageError {
+    Ata(AtaError),
+    Virtio(virtio_blk::Error),
+}
+
+#[cfg(any(northstar_fat16_boot, northstar_fat32_test))]
+impl StorageError {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ata(error) => error.as_str(),
+            Self::Virtio(error) => error.as_str(),
+        }
+    }
+}
+
+#[cfg(any(northstar_fat16_boot, northstar_fat32_test))]
 struct AtaFatDisk {
     sector_count: u32,
 }
 
 #[cfg(any(northstar_fat16_boot, northstar_fat32_test))]
 impl fat16::SectorDevice for AtaFatDisk {
-    type Error = AtaError;
+    type Error = StorageError;
 
     fn sector_count(&self) -> u32 {
         self.sector_count
@@ -2241,7 +2321,12 @@ impl fat16::SectorDevice for AtaFatDisk {
         lba: u32,
         sector: &mut [u8; fat16::SECTOR_SIZE],
     ) -> Result<(), Self::Error> {
-        ata_pio::read_sector(lba, sector)
+        match unsafe { addr_of!(STORAGE_BACKEND).read() } {
+            StorageBackend::Ata => ata_pio::read_sector(lba, sector).map_err(StorageError::Ata),
+            StorageBackend::Virtio => {
+                virtio_blk::read_sector(lba, sector).map_err(StorageError::Virtio)
+            }
+        }
     }
 
     fn write_sector(
@@ -2249,19 +2334,103 @@ impl fat16::SectorDevice for AtaFatDisk {
         lba: u32,
         sector: &[u8; fat16::SECTOR_SIZE],
     ) -> Result<(), Self::Error> {
-        ata_pio::write_sector(lba, sector)
+        match unsafe { addr_of!(STORAGE_BACKEND).read() } {
+            StorageBackend::Ata => ata_pio::write_sector(lba, sector).map_err(StorageError::Ata),
+            StorageBackend::Virtio => {
+                virtio_blk::write_sector(lba, sector).map_err(StorageError::Virtio)
+            }
+        }
     }
 
     fn read_sectors(&mut self, lba: u32, buffer: &mut [u8]) -> Result<(), Self::Error> {
-        ata_pio::read_sectors(lba, buffer)
+        match unsafe { addr_of!(STORAGE_BACKEND).read() } {
+            StorageBackend::Ata => ata_pio::read_sectors(lba, buffer).map_err(StorageError::Ata),
+            StorageBackend::Virtio => {
+                virtio_blk::read_sectors(lba, buffer).map_err(StorageError::Virtio)
+            }
+        }
     }
 
     fn write_sectors(&mut self, lba: u32, buffer: &[u8]) -> Result<(), Self::Error> {
-        ata_pio::write_sectors(lba, buffer)
+        match unsafe { addr_of!(STORAGE_BACKEND).read() } {
+            StorageBackend::Ata => ata_pio::write_sectors(lba, buffer).map_err(StorageError::Ata),
+            StorageBackend::Virtio => {
+                virtio_blk::write_sectors(lba, buffer).map_err(StorageError::Virtio)
+            }
+        }
     }
 
     fn flush(&mut self) -> Result<(), Self::Error> {
-        ata_pio::flush_cache()
+        match unsafe { addr_of!(STORAGE_BACKEND).read() } {
+            StorageBackend::Ata => ata_pio::flush_cache().map_err(StorageError::Ata),
+            StorageBackend::Virtio => virtio_blk::flush().map_err(StorageError::Virtio),
+        }
+    }
+}
+
+#[cfg(any(northstar_fat16_boot, northstar_fat32_test))]
+fn initialize_storage_device() -> Result<DeviceInfo, StorageError> {
+    match unsafe { virtio_blk::discover_and_initialize(map_pci_mmio) } {
+        Ok(Some(info)) => {
+            unsafe { addr_of_mut!(STORAGE_BACKEND).write(StorageBackend::Virtio) };
+            serial_write(b"NORTHSTAR_VIRTIO_BLK_READY bdf=");
+            serial_write_u32(info.pci.bus as u32);
+            serial_write_byte(b':');
+            serial_write_u32(info.pci.device as u32);
+            serial_write_byte(b'.');
+            serial_write_u32(info.pci.function as u32);
+            serial_write(b" sectors=");
+            serial_write_u32(info.sector_count);
+            serial_write(b" sector_bytes=512 flush=enabled queue=split8\r\n");
+            Ok(DeviceInfo {
+                sector_count: info.sector_count,
+            })
+        }
+        Ok(None) => {
+            unsafe { addr_of_mut!(STORAGE_BACKEND).write(StorageBackend::Ata) };
+            let info = initialize_ata_primary_master().map_err(StorageError::Ata)?;
+            serial_write(b"NORTHSTAR_STORAGE_BACKEND_READY kind=ata_pio\r\n");
+            Ok(info)
+        }
+        Err(error) => {
+            serial_write(b"NORTHSTAR_VIRTIO_BLK_INIT_ERROR reason=");
+            serial_write(error.as_str().as_bytes());
+            serial_write(b" code=");
+            serial_write_u32(error.code() as u32);
+            if let virtio_blk::Error::MalformedCapabilityListAt { offset, header } = error {
+                serial_write(b" cap_offset=");
+                serial_write_u32(offset as u32);
+                serial_write(b" cap_header=");
+                serial_write_hex(header as u64);
+            }
+            if let virtio_blk::Error::MmioMapFailed = &error {
+                let (reason, base, size) = unsafe {
+                    (
+                        addr_of!(PCI_MMIO_LAST_FAILURE_REASON).read(),
+                        addr_of!(PCI_MMIO_LAST_FAILURE_BASE).read(),
+                        addr_of!(PCI_MMIO_LAST_FAILURE_SIZE).read(),
+                    )
+                };
+                serial_write(b" map_reject=");
+                serial_write_u32(reason as u32);
+                serial_write(b" bar=");
+                serial_write_hex(base);
+                serial_write(b" size=");
+                serial_write_u32(size);
+                serial_write(b" pd=");
+                serial_write_u32(((base >> 21) & 0x1ff) as u32);
+                serial_write(b" pt=");
+                serial_write_u32(((base >> 12) & 0x1ff) as u32);
+                serial_write(b" pdpt3=");
+                serial_write_hex(unsafe { addr_of!(__pdpt).cast::<u64>().add(3).read() });
+                serial_write(b" want=");
+                serial_write_hex(unsafe { addr_of!(PCI_MMIO_PD.0) as u64 | 0x3 });
+                serial_write(b" map_ready=");
+                serial_write_u32(unsafe { addr_of!(PCI_MMIO_MAPPING_READY).read() as u32 });
+            }
+            serial_write(b"\r\n");
+            Err(StorageError::Virtio(error))
+        }
     }
 }
 
@@ -2296,8 +2465,8 @@ fn crc32(bytes: &[u8]) -> u32 {
 }
 
 #[cfg(all(northstar_fat16_boot, not(northstar_fat32_user_abi_test)))]
-fn load_fat16_user_elf() -> Result<&'static [u8], fat16::Error<AtaError>> {
-    let info = initialize_ata_primary_master().map_err(fat16::Error::Device)?;
+fn load_fat16_user_elf() -> Result<&'static [u8], fat16::Error<StorageError>> {
+    let info = initialize_storage_device().map_err(fat16::Error::Device)?;
     unsafe { addr_of_mut!(FAT16_DEVICE_SECTORS).write(info.sector_count) };
     let mut device = AtaFatDisk {
         sector_count: info.sector_count,
@@ -2320,11 +2489,11 @@ fn load_fat16_user_elf() -> Result<&'static [u8], fat16::Error<AtaError>> {
 }
 
 #[cfg(northstar_fat16_boot)]
-fn report_fat16_rejection(error: fat16::Error<AtaError>) -> ! {
+fn report_fat16_rejection(error: fat16::Error<StorageError>) -> ! {
     serial_write(b"NORTHSTAR_FAT16_REJECTED reason=");
     serial_write(error.as_str().as_bytes());
     if let fat16::Error::Device(device_error) = error {
-        serial_write(b" ata=");
+        serial_write(b" device=");
         serial_write(device_error.as_str().as_bytes());
     }
     serial_write(b"\r\n");
@@ -2353,10 +2522,10 @@ fn fat32_test_name_is(entry: &fat16::UnicodeLongDirectoryEntry, expected: &[u8])
 
 #[cfg(northstar_fat32_test)]
 fn run_fat32_boot_test() -> ! {
-    let info = match initialize_ata_primary_master() {
+    let info = match initialize_storage_device() {
         Ok(info) => info,
         Err(error) => {
-            serial_write(b"NORTHSTAR_FAT32_QEMU_FAIL reason=ata_");
+            serial_write(b"NORTHSTAR_FAT32_QEMU_FAIL reason=device_");
             serial_write(error.as_str().as_bytes());
             serial_write(b"\r\n");
             exit_qemu(0x14);
@@ -2503,10 +2672,10 @@ fn run_fat32_boot_test() -> ! {
 
 #[cfg(northstar_fat32_user_abi_test)]
 fn prepare_fat32_user_abi_test() {
-    let info = match initialize_ata_primary_master() {
+    let info = match initialize_storage_device() {
         Ok(info) => info,
         Err(error) => {
-            serial_write(b"NORTHSTAR_FAT32_USER_ABI_FAIL reason=ata_");
+            serial_write(b"NORTHSTAR_FAT32_USER_ABI_FAIL reason=device_");
             serial_write(error.as_str().as_bytes());
             serial_write(b"\r\n");
             exit_qemu(0x14);
@@ -2726,7 +2895,7 @@ fn read_user_normalized_path(
 }
 
 #[cfg(northstar_fat16_boot)]
-fn fat16_error_code(error: fat16::Error<AtaError>) -> i64 {
+fn fat16_error_code(error: fat16::Error<StorageError>) -> i64 {
     match error {
         fat16::Error::InvalidPath => ABI_INVALID_ARGUMENT,
         fat16::Error::InvalidOffset => ABI_INVALID_ARGUMENT,
@@ -8933,7 +9102,9 @@ extern "C" fn kernel_schedule_finished() -> ! {
     });
     let no_unexpected_fault = !unsafe { addr_of!(OBSERVED_USER_FAULT).read() };
     if root_completed && untrusted_completed && no_unexpected_fault {
-        serial_write(b"NORTHSTAR_FAT32_USER_ABI_KERNEL_OK root_exit=0 untrusted_exit=0 root_authorized=1 untrusted_denied=1 fault=0\r\n");
+        serial_write(b"NORTHSTAR_FAT32_USER_ABI_KERNEL_OK root_exit=0 untrusted_exit=0 root_authorized=1 untrusted_denied=1 fault=0 virtio_flushes=");
+        serial_write_u32(virtio_blk::flush_count());
+        serial_write(b"\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_FAT32_USER_ABI_KERNEL_FAIL root_exit=");
