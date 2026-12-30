@@ -91,6 +91,7 @@ if [ "$COMPAT_BUILD" != 1 ]; then
     || [ "${NORTHSTAR_FRAME_ALLOCATOR_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_HIGH_FRAME_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_DEMAND_PAGING_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_ANON_RECLAIM_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_BRK_TEST:-0}" = 1 ] \
     || [ "$E1000_TEST" = 1 ] \
     || [ "$PCI_MSI_TEST" = 1 ]; then
@@ -197,6 +198,12 @@ elif [ "${NORTHSTAR_ELF_PAGE_PERMISSIONS_TEST:-0}" = 1 ]; then
 elif [ "${NORTHSTAR_BRK_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-brk.o"
   as --64 "$ROOT/src/user_task_a_brk.S" -o "$USER_OBJ"
+  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+    -T "$ROOT/user_elf_compact.ld" --build-id=none \
+    -o "$USER_ELF" "$USER_OBJ"
+elif [ "${NORTHSTAR_ANON_RECLAIM_TEST:-0}" = 1 ]; then
+  USER_OBJ="$BUILD_DIR/user-task-a-anon-reclaim.o"
+  as --64 "$ROOT/src/user_task_a_anonymous_reclaim.S" -o "$USER_OBJ"
   ld -m elf_x86_64 -s -z max-page-size=0x200 \
     -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"

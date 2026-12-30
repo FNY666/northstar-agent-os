@@ -92,6 +92,8 @@ fn main() {
         env::var("NORTHSTAR_FRAME_ALLOCATOR_TEST").ok().as_deref() == Some("1");
     let high_frame_test = env::var("NORTHSTAR_HIGH_FRAME_TEST").ok().as_deref() == Some("1");
     let demand_paging_test = env::var("NORTHSTAR_DEMAND_PAGING_TEST").ok().as_deref() == Some("1");
+    let anonymous_reclaim_test =
+        env::var("NORTHSTAR_ANON_RECLAIM_TEST").ok().as_deref() == Some("1");
     let brk_test = env::var("NORTHSTAR_BRK_TEST").ok().as_deref() == Some("1");
     let e1000_test = env::var("NORTHSTAR_E1000_TEST").ok().as_deref() == Some("1");
     if let Ok(value) = env::var("NORTHSTAR_E1000_TEST") {
@@ -220,6 +222,7 @@ fn main() {
         || frame_allocator_test
         || high_frame_test
         || demand_paging_test
+        || anonymous_reclaim_test
         || brk_test
         || e1000_test
         || pci_msi_test
@@ -312,6 +315,7 @@ fn main() {
         kernel_smap_test,
         frame_allocator_test,
         demand_paging_test,
+        anonymous_reclaim_test,
         brk_test,
         e1000_test,
         pci_msi_test,
@@ -346,6 +350,8 @@ fn main() {
         "src/user_tasks_timer.S"
     } else if brk_test {
         "src/user_tasks_brk.S"
+    } else if anonymous_reclaim_test {
+        "src/user_tasks_anonymous_reclaim.S"
     } else {
         "src/user_tasks.S"
     });
@@ -426,6 +432,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FRAME_ALLOCATOR_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_HIGH_FRAME_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_DEMAND_PAGING_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_ANON_RECLAIM_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BRK_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_E1000_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_E1000_TEST_SCENARIO");
@@ -464,6 +471,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_frame_allocator_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_high_frame_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_demand_paging_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_anon_reclaim_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_brk_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_e1000_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_pci_msi_test)");
@@ -535,6 +543,9 @@ fn main() {
     }
     if demand_paging_test {
         println!("cargo:rustc-cfg=northstar_demand_paging_test");
+    }
+    if anonymous_reclaim_test {
+        println!("cargo:rustc-cfg=northstar_anon_reclaim_test");
     }
     if brk_test {
         println!("cargo:rustc-cfg=northstar_brk_test");

@@ -36,11 +36,13 @@ const EMPTY_REGION: Region = Region {
 struct Page {
     virtual_address: u64,
     physical_address: u64,
+    reclaimed: bool,
 }
 
 const EMPTY_PAGE: Page = Page {
     virtual_address: 0,
     physical_address: 0,
+    reclaimed: false,
 };
 
 /// Per-task virtual reservations and the physical frames committed by page faults.
@@ -103,6 +105,7 @@ impl MmapState {
             self.pages[slot] = Page {
                 virtual_address: start + offset as u64 * PAGE_SIZE,
                 physical_address: 0,
+                reclaimed: false,
             };
         }
         Ok(())
@@ -124,6 +127,18 @@ impl MmapState {
             .map(|slot| self.pages[slot].physical_address)
     }
 
+    /// Return a reserved page slot's VA and recorded frame, including lazy pages.
+    pub fn page_at_slot(&self, slot: usize) -> Option<(u64, u64)> {
+        let page = self.pages.get(slot)?;
+        (page.virtual_address != 0).then_some((page.virtual_address, page.physical_address))
+    }
+
+    /// Whether this page was previously evicted as a clean zero-fill page.
+    pub fn was_reclaimed(&self, page_address: u64) -> bool {
+        self.page_slot(page_address)
+            .is_some_and(|slot| self.pages[slot].reclaimed)
+    }
+
     /// Record a successfully allocated private frame for one still-lazy page.
     pub fn record_frame(&mut self, page_address: u64, physical_address: u64) -> bool {
         if physical_address == 0 || physical_address & (PAGE_SIZE - 1) != 0 {
@@ -136,6 +151,23 @@ impl MmapState {
             return false;
         }
         self.pages[slot].physical_address = physical_address;
+        self.pages[slot].reclaimed = false;
+        true
+    }
+
+    /// Return an accounted frame to the lazy state after kernel PTE teardown.
+    pub fn unrecord_frame(&mut self, page_address: u64, physical_address: u64) -> bool {
+        if physical_address == 0 || physical_address & (PAGE_SIZE - 1) != 0 {
+            return false;
+        }
+        let Some(slot) = self.page_slot(page_address) else {
+            return false;
+        };
+        if self.pages[slot].physical_address != physical_address {
+            return false;
+        }
+        self.pages[slot].physical_address = 0;
+        self.pages[slot].reclaimed = true;
         true
     }
 

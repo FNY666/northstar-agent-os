@@ -57,6 +57,8 @@ use elf_loader::{
 };
 mod demand_page;
 use demand_page::{candidate_page, MAX_DEMAND_PAGES};
+mod anonymous_reclaim;
+use anonymous_reclaim::clean_zero_page_candidate;
 mod anonymous_mmap;
 mod brk;
 use anonymous_mmap::{MappingError, MmapState, MAX_MMAP_PAGES, MMAP_BASE, MMAP_END};
@@ -150,9 +152,17 @@ const FAT16_CHILD_KERNEL_STACK_PAGES: usize = PROCESS_KERNEL_STACK_PAGES;
 const MAX_OWNED_KERNEL_STACK_PAGES: usize = PROCESS_KERNEL_STACK_PAGES;
 #[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
 const USER_FAULT_TEST_KERNEL_STACK_PAGES: usize = 16;
+#[cfg(all(not(northstar_fat16_boot), northstar_anon_reclaim_test))]
+const ANON_RECLAIM_TEST_KERNEL_STACK_PAGES: usize = 4;
 #[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
 const MAX_OWNED_KERNEL_STACK_PAGES: usize = USER_FAULT_TEST_KERNEL_STACK_PAGES;
-#[cfg(all(not(northstar_fat16_boot), not(northstar_user_fault_test)))]
+#[cfg(all(not(northstar_fat16_boot), northstar_anon_reclaim_test))]
+const MAX_OWNED_KERNEL_STACK_PAGES: usize = ANON_RECLAIM_TEST_KERNEL_STACK_PAGES;
+#[cfg(all(
+    not(northstar_fat16_boot),
+    not(northstar_user_fault_test),
+    not(northstar_anon_reclaim_test)
+))]
 const MAX_OWNED_KERNEL_STACK_PAGES: usize = 1;
 // Keep full fixed capacity for page tables, user pages, kernel stacks, and
 // the separate anonymous-mmap page table at each supported task limit.
@@ -164,6 +174,7 @@ const MAX_TASK_OWNED_FRAMES: usize = MAX_ELF_PAGES
     + MAX_MMAP_PAGES
     + 1;
 const FRAME_TEST_POOL_FRAMES: usize = 24;
+const ANON_RECLAIM_TEST_POOL_FRAMES: usize = 32;
 #[cfg(northstar_high_frame_test)]
 const HIGH_FRAME_TEST_LOW_END: u64 = 0x0400_0000;
 #[cfg(any(not(northstar_fat16_boot), northstar_fat32_user_abi_test))]
@@ -517,6 +528,7 @@ struct RuntimeTask {
     cr3: u64,
     heap_break: u64,
     heap_frames: [u64; MAX_DEMAND_PAGES],
+    heap_reclaimed: [bool; MAX_DEMAND_PAGES],
     kernel_stack_top: u64,
     user_entry: u64,
     saved_frame: *mut TrapFrame,
@@ -555,6 +567,7 @@ const EMPTY_RUNTIME_TASK: RuntimeTask = RuntimeTask {
     cr3: 0,
     heap_break: USER_HEAP_START,
     heap_frames: [0; MAX_DEMAND_PAGES],
+    heap_reclaimed: [false; MAX_DEMAND_PAGES],
     kernel_stack_top: 0,
     user_entry: 0,
     saved_frame: core::ptr::null_mut(),
@@ -876,6 +889,32 @@ static mut OBSERVED_IDLE_ALL_USER_BLOCKED: bool = false;
 static mut OBSERVED_IDLE_TICK: bool = false;
 static mut OBSERVED_IDLE_WAKE: bool = false;
 static mut OBSERVED_IDLE_USER_RESUMED: bool = false;
+#[cfg(northstar_anon_reclaim_test)]
+static mut OBSERVED_ANON_RECLAIM_BASE_FREE: usize = 0;
+#[cfg(northstar_anon_reclaim_test)]
+static mut OBSERVED_ANON_MMAP_FREE_BEFORE: usize = 0;
+#[cfg(northstar_anon_reclaim_test)]
+static mut OBSERVED_ANON_MMAP_FREE_AFTER: usize = 0;
+#[cfg(northstar_anon_reclaim_test)]
+static mut OBSERVED_ANON_HEAP_RECLAIMS_BEFORE_MMAP: u16 = 0;
+#[cfg(northstar_anon_reclaim_test)]
+static mut OBSERVED_ANON_HEAP_BASE_FRAMES: [u64; 2] = [0; 2];
+#[cfg(northstar_anon_reclaim_test)]
+static mut OBSERVED_ANON_HEAP_RECLAIMS: u16 = 0;
+#[cfg(northstar_anon_reclaim_test)]
+static mut OBSERVED_ANON_MMAP_RECLAIMS: u16 = 0;
+#[cfg(northstar_anon_reclaim_test)]
+static mut OBSERVED_ANON_HEAP_REFAULTS: u16 = 0;
+#[cfg(northstar_anon_reclaim_test)]
+static mut OBSERVED_ANON_MMAP_REFAULTS: u16 = 0;
+#[cfg(northstar_anon_reclaim_test)]
+static mut OBSERVED_ANON_HEAP_DIRTY_PRESERVED: bool = false;
+#[cfg(northstar_anon_reclaim_test)]
+static mut OBSERVED_ANON_MMAP_DIRTY_PRESERVED: bool = false;
+#[cfg(northstar_anon_reclaim_test)]
+static mut OBSERVED_ANON_CR3_ISOLATION: bool = false;
+#[cfg(northstar_anon_reclaim_test)]
+static mut OBSERVED_ANON_RECLAIM_FINAL_CHECK: bool = false;
 #[cfg(any(northstar_demand_paging_test, northstar_brk_test))]
 static mut OBSERVED_DEMAND_PAGE_COUNTS: [u8; MAX_RUNTIME_TASKS] = [0; MAX_RUNTIME_TASKS];
 #[cfg(northstar_brk_test)]
@@ -3368,6 +3407,251 @@ fn user_page_table_entry(pt: *const u64, virtual_address: u64) -> u64 {
     unsafe { pt.add(index).read() }
 }
 
+fn anonymous_table_entry_matches(entry: u64, child_frame: u64) -> bool {
+    const ALLOWED: u64 = 0x000f_ffff_ffff_f000 | 0x27; // address, P/RW/US, Accessed
+    child_frame != 0
+        && child_frame & (PAGE_SIZE as u64 - 1) == 0
+        && entry & 0x000f_ffff_ffff_f000 == child_frame
+        && entry & 0x7 == 0x7
+        && entry & !ALLOWED == 0
+}
+
+fn active_anonymous_leaf(runtime: &RuntimeTask, page_address: u64, mmap: bool) -> Option<*mut u64> {
+    let owned = &runtime.owned_frames;
+    if runtime.cr3 == 0
+        || owned.count < PAGE_TABLE_FRAME_COUNT
+        || owned.count > MAX_TASK_OWNED_FRAMES
+        || page_address & (PAGE_SIZE as u64 - 1) != 0
+        || (mmap && !(USER_MMAP_BASE..USER_MMAP_END).contains(&page_address))
+        || (!mmap && !(USER_HEAP_START..USER_HEAP_END).contains(&page_address))
+    {
+        return None;
+    }
+
+    let root_frame = owned.addresses[0];
+    let pdpt_frame = owned.addresses[1];
+    let directory_frame = owned.addresses[2];
+    let leaf_frame = if mmap {
+        runtime.mmap_page_table_frame
+    } else {
+        owned.addresses[3]
+    };
+    if runtime.cr3 & 0x000f_ffff_ffff_f000 != root_frame
+        || (0..PAGE_TABLE_FRAME_COUNT).any(|index| {
+            let frame = owned.addresses[index];
+            frame == 0
+                || frame & (PAGE_SIZE as u64 - 1) != 0
+                || owned.addresses[..owned.count]
+                    .iter()
+                    .filter(|candidate| **candidate == frame)
+                    .count()
+                    != 1
+                || !frame_allocator_mut().is_allocated_address(frame)
+        })
+        || !owned.addresses[..owned.count].contains(&leaf_frame)
+        || owned.addresses[..owned.count]
+            .iter()
+            .filter(|candidate| **candidate == leaf_frame)
+            .count()
+            != 1
+        || !frame_allocator_mut().is_allocated_address(leaf_frame)
+    {
+        return None;
+    }
+
+    let active_cr3: u64;
+    unsafe { asm!("mov {}, cr3", out(reg) active_cr3, options(nomem, nostack, preserves_flags)) };
+    if active_cr3 & 0x000f_ffff_ffff_f000 != root_frame {
+        return None;
+    }
+
+    let pml4_index = ((page_address >> 39) & 0x1ff) as usize;
+    let pdpt_index = ((page_address >> 30) & 0x1ff) as usize;
+    let directory_index = ((page_address >> 21) & 0x1ff) as usize;
+    let leaf_index = ((page_address >> 12) & 0x1ff) as usize;
+    let root = root_frame as *const u64;
+    let pdpt = pdpt_frame as *const u64;
+    let directory = directory_frame as *const u64;
+    if !anonymous_table_entry_matches(unsafe { root.add(pml4_index).read_volatile() }, pdpt_frame)
+        || !anonymous_table_entry_matches(
+            unsafe { pdpt.add(pdpt_index).read_volatile() },
+            directory_frame,
+        )
+        || !anonymous_table_entry_matches(
+            unsafe { directory.add(directory_index).read_volatile() },
+            leaf_frame,
+        )
+    {
+        return None;
+    }
+    Some((leaf_frame as *mut u64).wrapping_add(leaf_index))
+}
+
+fn anonymous_owned_frame_occurrences(runtime: &RuntimeTask, frame: u64) -> Option<usize> {
+    let index = current_index();
+    if index >= MAX_RUNTIME_TASKS || frame == 0 {
+        return None;
+    }
+    let tasks = unsafe { addr_of!(RUNTIME_TASKS).read() };
+    let active_owner = &tasks[index];
+    if active_owner.task_id != runtime.task_id
+        || active_owner.cr3 != runtime.cr3
+        || runtime.owned_frames.count > MAX_TASK_OWNED_FRAMES
+    {
+        return None;
+    }
+    let mut occurrences = 0usize;
+    for (task_index, task) in tasks.iter().enumerate() {
+        let owned_frames = if task_index == index {
+            &runtime.owned_frames
+        } else {
+            &task.owned_frames
+        };
+        if owned_frames.count > MAX_TASK_OWNED_FRAMES {
+            return None;
+        }
+        occurrences += owned_frames.addresses[..owned_frames.count]
+            .iter()
+            .filter(|owned_frame| **owned_frame == frame)
+            .count();
+    }
+    Some(occurrences)
+}
+
+fn reclaim_anonymous_page(runtime: &mut RuntimeTask, page_address: u64, mmap: bool) -> bool {
+    let Some(leaf) = active_anonymous_leaf(runtime, page_address, mmap) else {
+        return false;
+    };
+    let leaf_entry = unsafe { leaf.read_volatile() };
+    let (accounted_frame, ledger_valid) = if mmap {
+        let accounted = runtime.mmap_state.physical_for_page(page_address);
+        (accounted.unwrap_or(0), accounted.is_some())
+    } else {
+        let slot = ((page_address - USER_HEAP_START) / PAGE_SIZE as u64) as usize;
+        let accounted = runtime.heap_frames.get(slot).copied().unwrap_or(0);
+        (
+            accounted,
+            slot < MAX_DEMAND_PAGES && !runtime.heap_reclaimed[slot],
+        )
+    };
+    let Some(occurrences) = anonymous_owned_frame_occurrences(runtime, accounted_frame) else {
+        return false;
+    };
+    let candidate_valid = clean_zero_page_candidate(
+        leaf_entry,
+        accounted_frame,
+        unsafe { addr_of!(NX_ENABLED).read() },
+        occurrences,
+    );
+    let owned =
+        runtime.owned_frames.addresses[..runtime.owned_frames.count].contains(&accounted_frame);
+    let allocated = frame_allocator_mut().is_allocated_address(accounted_frame);
+    let indexed = FrameAllocator::frame_index(accounted_frame).is_some();
+    if !ledger_valid || !candidate_valid || !owned || !allocated || !indexed {
+        return false;
+    }
+
+    unsafe {
+        leaf.write_volatile(0);
+        asm!("invlpg [{}]", in(reg) page_address, options(nostack, preserves_flags));
+    }
+    let ledger_updated = if mmap {
+        runtime
+            .mmap_state
+            .unrecord_frame(page_address, accounted_frame)
+    } else {
+        let slot = ((page_address - USER_HEAP_START) / PAGE_SIZE as u64) as usize;
+        runtime.heap_frames[slot] = 0;
+        runtime.heap_reclaimed[slot] = true;
+        true
+    };
+    if !ledger_updated || !remove_owned_frame_set(&mut runtime.owned_frames, &[accounted_frame]) {
+        unsafe {
+            leaf.write_volatile(leaf_entry);
+            asm!("invlpg [{}]", in(reg) page_address, options(nostack, preserves_flags));
+        }
+        if mmap {
+            let _ = runtime
+                .mmap_state
+                .record_frame(page_address, accounted_frame);
+        } else {
+            let slot = ((page_address - USER_HEAP_START) / PAGE_SIZE as u64) as usize;
+            runtime.heap_frames[slot] = accounted_frame;
+            runtime.heap_reclaimed[slot] = false;
+        }
+        serial_write(b"NORTHSTAR_KERNEL_FAIL anonymous_reclaim_ledger\r\n");
+        exit_qemu(0x11);
+    }
+
+    unsafe { clear_physical_frame(accounted_frame) };
+    let Some(frame_index) = FrameAllocator::frame_index(accounted_frame) else {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL anonymous_reclaim_frame_index\r\n");
+        exit_qemu(0x11);
+    };
+    if frame_allocator_mut().release(frame_index).is_err() {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL anonymous_reclaim_release\r\n");
+        exit_qemu(0x11);
+    }
+
+    #[cfg(northstar_anon_reclaim_test)]
+    unsafe {
+        if mmap {
+            let count = addr_of_mut!(OBSERVED_ANON_MMAP_RECLAIMS);
+            count.write(count.read().saturating_add(1));
+        } else {
+            let count = addr_of_mut!(OBSERVED_ANON_HEAP_RECLAIMS);
+            count.write(count.read().saturating_add(1));
+        }
+    }
+    serial_write(b"NORTHSTAR_ANON_RECLAIM kind=");
+    serial_write(if mmap { b"mmap" } else { b"heap" });
+    serial_write(b" va=");
+    serial_write_hex(page_address);
+    serial_write(b" frame=");
+    serial_write_hex(accounted_frame);
+    serial_write(b" dirty=0 zeroed=1\r\n");
+    true
+}
+
+fn reclaim_one_clean_anonymous_page(runtime: &mut RuntimeTask) -> bool {
+    if runtime.heap_break >= USER_HEAP_START && runtime.heap_break <= USER_HEAP_END {
+        let mut address = USER_HEAP_START;
+        while address < runtime.heap_break {
+            let slot = ((address - USER_HEAP_START) / PAGE_SIZE as u64) as usize;
+            if slot < MAX_DEMAND_PAGES
+                && runtime.heap_frames[slot] != 0
+                && !runtime.heap_reclaimed[slot]
+                && reclaim_anonymous_page(runtime, address, false)
+            {
+                return true;
+            }
+            address += PAGE_SIZE as u64;
+        }
+    }
+    for slot in 0..MAX_MMAP_PAGES {
+        let Some((address, frame)) = runtime.mmap_state.page_at_slot(slot) else {
+            continue;
+        };
+        if frame != 0
+            && (USER_MMAP_BASE..USER_MMAP_END).contains(&address)
+            && reclaim_anonymous_page(runtime, address, true)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn allocate_anonymous_zero_frame(runtime: &mut RuntimeTask) -> Option<u64> {
+    allocate_owned_frame(&mut runtime.owned_frames).or_else(|| {
+        if reclaim_one_clean_anonymous_page(runtime) {
+            allocate_owned_frame(&mut runtime.owned_frames)
+        } else {
+            None
+        }
+    })
+}
+
 fn user_stack_guard_layout_valid(pt: *const u64) -> bool {
     user_page_table_entry(pt, USER_STACK_PAGE) & 0x7 == 0x7
         && user_page_table_entry(pt, USER_STACK_GUARD_PAGE) == 0
@@ -3431,11 +3715,13 @@ fn resolve_demand_zero_page(
         return false;
     }
     let page_table = table_frame as *mut u64;
-    let old_entry = unsafe { page_table.add(index).read() };
+    let old_entry = unsafe { page_table.add(index).read_volatile() };
     if old_entry != 0 {
         return false;
     }
-    let Some(physical_address) = allocate_owned_frame(&mut runtime.owned_frames) else {
+    #[cfg(northstar_anon_reclaim_test)]
+    let was_reclaimed = runtime.heap_reclaimed[heap_slot];
+    let Some(physical_address) = allocate_anonymous_zero_frame(runtime) else {
         return false;
     };
     let mut entry = physical_address | 0x7; // present + writable + user; allocate_owned_frame zeroed it
@@ -3443,10 +3729,28 @@ fn resolve_demand_zero_page(
         entry |= 1u64 << 63;
     }
     unsafe {
-        page_table.add(index).write(entry);
+        page_table.add(index).write_volatile(entry);
         asm!("invlpg [{}]", in(reg) page_address, options(nostack, preserves_flags));
     }
     runtime.heap_frames[heap_slot] = physical_address;
+    runtime.heap_reclaimed[heap_slot] = false;
+    #[cfg(northstar_anon_reclaim_test)]
+    if page_address == USER_HEAP_START {
+        let task_index = current_index();
+        if task_index < 2 {
+            unsafe {
+                let frames = addr_of_mut!(OBSERVED_ANON_HEAP_BASE_FRAMES);
+                frames.cast::<u64>().add(task_index).write(physical_address);
+            }
+        }
+    }
+    #[cfg(northstar_anon_reclaim_test)]
+    if was_reclaimed {
+        unsafe {
+            let count = addr_of_mut!(OBSERVED_ANON_HEAP_REFAULTS);
+            count.write(count.read().saturating_add(1));
+        }
+    }
     #[cfg(any(northstar_demand_paging_test, northstar_brk_test))]
     unsafe {
         let task_index = current_index();
@@ -3623,14 +3927,23 @@ fn resolve_anonymous_mmap_fault(
     {
         return false;
     }
-    let Some(page_table) = ensure_mmap_page_table(runtime) else {
-        return false;
+    #[cfg(northstar_anon_reclaim_test)]
+    let was_reclaimed = runtime.mmap_state.was_reclaimed(page_address);
+    let page_table = match ensure_mmap_page_table(runtime) {
+        Some(table) => table,
+        None if reclaim_one_clean_anonymous_page(runtime) => {
+            let Some(table) = ensure_mmap_page_table(runtime) else {
+                return false;
+            };
+            table
+        }
+        None => return false,
     };
     let index = ((page_address - USER_MMAP_BASE) / PAGE_SIZE as u64) as usize;
-    if index >= 512 || unsafe { page_table.add(index).read() } != 0 {
+    if index >= 512 || unsafe { page_table.add(index).read_volatile() } != 0 {
         return false;
     }
-    let Some(physical_address) = allocate_owned_frame(&mut runtime.owned_frames) else {
+    let Some(physical_address) = allocate_anonymous_zero_frame(runtime) else {
         return false;
     };
     let Some(entry) = user_leaf_entry(physical_address, PF_R | PF_W, true) else {
@@ -3644,6 +3957,13 @@ fn resolve_anonymous_mmap_fault(
         serial_write(b"NORTHSTAR_KERNEL_FAIL mmap_frame_accounting\r\n");
         exit_qemu(0x11);
     }
+    #[cfg(northstar_anon_reclaim_test)]
+    if was_reclaimed {
+        unsafe {
+            let count = addr_of_mut!(OBSERVED_ANON_MMAP_REFAULTS);
+            count.write(count.read().saturating_add(1));
+        }
+    }
     #[cfg(northstar_brk_test)]
     unsafe {
         let counts = addr_of_mut!(OBSERVED_MMAP_FRAME_COUNTS);
@@ -3651,7 +3971,7 @@ fn resolve_anonymous_mmap_fault(
         slot.write(slot.read().saturating_add(1));
     }
     unsafe {
-        page_table.add(index).write(entry);
+        page_table.add(index).write_volatile(entry);
         asm!("invlpg [{}]", in(reg) page_address, options(nostack, preserves_flags));
     }
     serial_write(b"NORTHSTAR_MMAP_ZERO_MAP task=");
@@ -3942,6 +4262,8 @@ fn initialize_frame_allocator() {
     ];
     let test_limit = if cfg!(northstar_frame_allocator_test) {
         Some(FRAME_TEST_POOL_FRAMES)
+    } else if cfg!(northstar_anon_reclaim_test) {
+        Some(ANON_RECLAIM_TEST_POOL_FRAMES)
     } else {
         None
     };
@@ -4060,7 +4382,11 @@ fn allocate_owned_frame(owned: &mut OwnedFrames) -> Option<u64> {
     Some(physical_address)
 }
 
-#[cfg(any(northstar_fat16_boot, northstar_user_fault_test))]
+#[cfg(any(
+    northstar_fat16_boot,
+    northstar_user_fault_test,
+    northstar_anon_reclaim_test
+))]
 fn allocate_owned_contiguous_frames(owned: &mut OwnedFrames, count: usize) -> bool {
     if count == 0 || owned.count.saturating_add(count) > MAX_TASK_OWNED_FRAMES {
         return false;
@@ -6918,6 +7244,7 @@ fn spawn_fat16_child(
         cr3,
         heap_break: USER_HEAP_START,
         heap_frames: [0; MAX_DEMAND_PAGES],
+        heap_reclaimed: [false; MAX_DEMAND_PAGES],
         kernel_stack_top: kernel_stack + (FAT16_CHILD_KERNEL_STACK_PAGES * PAGE_SIZE) as u64,
         user_entry: loaded.entry,
         saved_frame: core::ptr::null_mut(),
@@ -7069,7 +7396,13 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
         };
     #[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
     let a_frame_count = PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1;
-    #[cfg(all(not(northstar_fat16_boot), not(northstar_user_fault_test)))]
+    #[cfg(all(not(northstar_fat16_boot), northstar_anon_reclaim_test))]
+    let a_frame_count = PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1;
+    #[cfg(all(
+        not(northstar_fat16_boot),
+        not(northstar_user_fault_test),
+        not(northstar_anon_reclaim_test)
+    ))]
     let a_frame_count = PAGE_TABLE_FRAME_COUNT + loaded.page_count + 2;
     if allocate_owned_frames(&mut a_frames, a_frame_count).is_err() {
         return false;
@@ -7081,6 +7414,11 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     }
     #[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
     if !allocate_owned_contiguous_frames(&mut a_frames, USER_FAULT_TEST_KERNEL_STACK_PAGES) {
+        let _ = release_owned_frames(&mut a_frames);
+        return false;
+    }
+    #[cfg(all(not(northstar_fat16_boot), northstar_anon_reclaim_test))]
+    if !allocate_owned_contiguous_frames(&mut a_frames, ANON_RECLAIM_TEST_KERNEL_STACK_PAGES) {
         let _ = release_owned_frames(&mut a_frames);
         return false;
     }
@@ -7169,7 +7507,14 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     #[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
     let a_kernel_stack_top = a_frames.addresses[a_kernel_stack_index]
         + (USER_FAULT_TEST_KERNEL_STACK_PAGES * PAGE_SIZE) as u64;
-    #[cfg(all(not(northstar_fat16_boot), not(northstar_user_fault_test)))]
+    #[cfg(all(not(northstar_fat16_boot), northstar_anon_reclaim_test))]
+    let a_kernel_stack_top = a_frames.addresses[a_kernel_stack_index]
+        + (ANON_RECLAIM_TEST_KERNEL_STACK_PAGES * PAGE_SIZE) as u64;
+    #[cfg(all(
+        not(northstar_fat16_boot),
+        not(northstar_user_fault_test),
+        not(northstar_anon_reclaim_test)
+    ))]
     let a_kernel_stack_top = a_frames.addresses[a_kernel_stack_index] + PAGE_SIZE as u64;
 
     #[cfg(any(
@@ -7184,7 +7529,13 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     let b_frame_count = PAGE_TABLE_FRAME_COUNT + 3;
     #[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
     let b_frame_count = PAGE_TABLE_FRAME_COUNT + 3;
-    #[cfg(all(not(northstar_fat16_boot), not(northstar_user_fault_test)))]
+    #[cfg(all(not(northstar_fat16_boot), northstar_anon_reclaim_test))]
+    let b_frame_count = PAGE_TABLE_FRAME_COUNT + 3;
+    #[cfg(all(
+        not(northstar_fat16_boot),
+        not(northstar_user_fault_test),
+        not(northstar_anon_reclaim_test)
+    ))]
     let b_frame_count = PAGE_TABLE_FRAME_COUNT + 4;
     if allocate_owned_frames(&mut b_frames, b_frame_count).is_err() {
         release_owned_frames(&mut a_frames);
@@ -7198,6 +7549,12 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     }
     #[cfg(northstar_fat16_boot)]
     if !allocate_owned_contiguous_frames(&mut b_frames, PROCESS_KERNEL_STACK_PAGES) {
+        let _ = release_owned_frames(&mut b_frames);
+        let _ = release_owned_frames(&mut a_frames);
+        return false;
+    }
+    #[cfg(all(not(northstar_fat16_boot), northstar_anon_reclaim_test))]
+    if !allocate_owned_contiguous_frames(&mut b_frames, ANON_RECLAIM_TEST_KERNEL_STACK_PAGES) {
         let _ = release_owned_frames(&mut b_frames);
         let _ = release_owned_frames(&mut a_frames);
         return false;
@@ -7258,7 +7615,14 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     #[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
     let b_kernel_stack_top = b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 3]
         + (USER_FAULT_TEST_KERNEL_STACK_PAGES * PAGE_SIZE) as u64;
-    #[cfg(all(not(northstar_fat16_boot), not(northstar_user_fault_test)))]
+    #[cfg(all(not(northstar_fat16_boot), northstar_anon_reclaim_test))]
+    let b_kernel_stack_top = b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 3]
+        + (ANON_RECLAIM_TEST_KERNEL_STACK_PAGES * PAGE_SIZE) as u64;
+    #[cfg(all(
+        not(northstar_fat16_boot),
+        not(northstar_user_fault_test),
+        not(northstar_anon_reclaim_test)
+    ))]
     let b_kernel_stack_top = b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 3] + PAGE_SIZE as u64;
     let Some(a_code_index) = loaded.mappings[..loaded.page_count]
         .iter()
@@ -7291,6 +7655,7 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                 cr3: a_cr3,
                 heap_break: USER_HEAP_START,
                 heap_frames: [0; MAX_DEMAND_PAGES],
+                heap_reclaimed: [false; MAX_DEMAND_PAGES],
                 kernel_stack_top: a_kernel_stack_top,
                 user_entry: loaded.entry,
                 saved_frame: core::ptr::null_mut(),
@@ -7320,6 +7685,7 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                 cr3: b_cr3,
                 heap_break: USER_HEAP_START,
                 heap_frames: [0; MAX_DEMAND_PAGES],
+                heap_reclaimed: [false; MAX_DEMAND_PAGES],
                 kernel_stack_top: b_kernel_stack_top,
                 user_entry: USER_CODE,
                 saved_frame: core::ptr::null_mut(),
@@ -7572,6 +7938,7 @@ fn create_process_child(
         cr3,
         heap_break: USER_HEAP_START,
         heap_frames: [0; MAX_DEMAND_PAGES],
+        heap_reclaimed: [false; MAX_DEMAND_PAGES],
         kernel_stack_top: stack_top,
         user_entry: loaded.entry,
         saved_frame: core::ptr::null_mut(),
@@ -8136,6 +8503,43 @@ unsafe fn make_initial_frame(index: usize, user_rip: u64) -> *mut TrapFrame {
 
 fn emit_marker(task_index: usize, marker: u64) -> i64 {
     match (task_index, marker) {
+        #[cfg(northstar_anon_reclaim_test)]
+        (0, 50) => {
+            unsafe {
+                addr_of_mut!(OBSERVED_ANON_HEAP_DIRTY_PRESERVED).write(true);
+                addr_of_mut!(OBSERVED_ANON_MMAP_FREE_BEFORE)
+                    .write(frame_allocator_mut().free_count());
+                addr_of_mut!(OBSERVED_ANON_HEAP_RECLAIMS_BEFORE_MMAP)
+                    .write(addr_of!(OBSERVED_ANON_HEAP_RECLAIMS).read());
+            }
+            0
+        }
+        #[cfg(northstar_anon_reclaim_test)]
+        (0, 51) => {
+            let runtime = runtime_task(0);
+            let mmap_empty = runtime.mmap_state.is_empty() && runtime.mmap_page_table_frame == 0;
+            unsafe {
+                addr_of_mut!(OBSERVED_ANON_MMAP_DIRTY_PRESERVED).write(true);
+                addr_of_mut!(OBSERVED_ANON_MMAP_FREE_AFTER)
+                    .write(frame_allocator_mut().free_count());
+                addr_of_mut!(OBSERVED_ANON_RECLAIM_FINAL_CHECK).write(mmap_empty);
+            }
+            if mmap_empty {
+                0
+            } else {
+                -1
+            }
+        }
+        #[cfg(northstar_anon_reclaim_test)]
+        (0, 52) => {
+            unsafe { addr_of_mut!(OBSERVED_ANON_RECLAIM_FINAL_CHECK).write(true) };
+            0
+        }
+        #[cfg(northstar_anon_reclaim_test)]
+        (1, 60) => {
+            unsafe { addr_of_mut!(OBSERVED_ANON_CR3_ISOLATION).write(true) };
+            0
+        }
         (0, 1) => {
             unsafe {
                 addr_of_mut!(OBSERVED_RING3_MASK).write(addr_of!(OBSERVED_RING3_MASK).read() | 1);
@@ -11730,6 +12134,101 @@ extern "C" fn kernel_schedule_finished() -> ! {
     exit_qemu(0x11)
 }
 
+#[cfg(northstar_anon_reclaim_test)]
+#[unsafe(no_mangle)]
+extern "C" fn kernel_schedule_finished() -> ! {
+    let kernel = unsafe { kernel_mut() };
+    let task_a = runtime_task(0);
+    let task_b = runtime_task(1);
+    let task_a_exit = kernel.task_record(task_a.task_id);
+    let task_b_exit = kernel.task_record(task_b.task_id);
+    let states_ok = task_a_exit
+        .is_some_and(|task| task.state == TaskState::Exited && task.exit_code == Some(0))
+        && task_b_exit
+            .is_some_and(|task| task.state == TaskState::Exited && task.exit_code == Some(0));
+    let heap_reclaims = unsafe { addr_of!(OBSERVED_ANON_HEAP_RECLAIMS).read() };
+    let mmap_reclaims = unsafe { addr_of!(OBSERVED_ANON_MMAP_RECLAIMS).read() };
+    let heap_refaults = unsafe { addr_of!(OBSERVED_ANON_HEAP_REFAULTS).read() };
+    let mmap_refaults = unsafe { addr_of!(OBSERVED_ANON_MMAP_REFAULTS).read() };
+    let free_before = unsafe { addr_of!(OBSERVED_ANON_MMAP_FREE_BEFORE).read() };
+    let free_after = unsafe { addr_of!(OBSERVED_ANON_MMAP_FREE_AFTER).read() };
+    let heap_reclaims_before = unsafe { addr_of!(OBSERVED_ANON_HEAP_RECLAIMS_BEFORE_MMAP).read() };
+    let heap_reclaims_after = heap_reclaims.saturating_sub(heap_reclaims_before);
+    let expected_free_after = free_before.checked_add(heap_reclaims_after as usize);
+    let heap_frames_observed = unsafe { addr_of!(OBSERVED_ANON_HEAP_BASE_FRAMES).read() };
+    let dirty_preserved = unsafe {
+        addr_of!(OBSERVED_ANON_HEAP_DIRTY_PRESERVED).read()
+            && addr_of!(OBSERVED_ANON_MMAP_DIRTY_PRESERVED).read()
+    };
+    let isolation = unsafe { addr_of!(OBSERVED_ANON_CR3_ISOLATION).read() }
+        && task_a.heap_frames[0] != 0
+        && task_b.heap_frames[0] != 0
+        && task_a.heap_frames[0] != task_b.heap_frames[0]
+        && heap_frames_observed == [task_a.heap_frames[0], task_b.heap_frames[0]]
+        && owned_frames_are_disjoint(&task_a.owned_frames, &task_b.owned_frames);
+    let mappings_cleaned = task_a.mmap_state.is_empty()
+        && task_b.mmap_state.is_empty()
+        && task_a.mmap_page_table_frame == 0
+        && task_b.mmap_page_table_frame == 0;
+    let final_user_checks = unsafe { addr_of!(OBSERVED_ANON_RECLAIM_FINAL_CHECK).read() };
+    let no_unexpected_fault = !unsafe { addr_of!(OBSERVED_USER_FAULT).read() };
+    let passed = states_ok
+        && task_a.heap_break == USER_HEAP_END
+        && task_b.heap_break == USER_HEAP_START + PAGE_SIZE as u64
+        && heap_reclaims != 0
+        && mmap_reclaims != 0
+        && heap_refaults != 0
+        && mmap_refaults != 0
+        && dirty_preserved
+        && isolation
+        && mappings_cleaned
+        && free_before == 0
+        && expected_free_after == Some(free_after)
+        && unsafe { addr_of!(OBSERVED_ANON_RECLAIM_BASE_FREE).read() != 0 }
+        && final_user_checks
+        && no_unexpected_fault;
+    if passed {
+        serial_write(b"NORTHSTAR_ANON_RECLAIM_OK heap_reclaims=");
+        serial_write_u32(heap_reclaims as u32);
+        serial_write(b" heap_refaults=");
+        serial_write_u32(heap_refaults as u32);
+        serial_write(b" mmap_reclaims=");
+        serial_write_u32(mmap_reclaims as u32);
+        serial_write(b" mmap_refaults=");
+        serial_write_u32(mmap_refaults as u32);
+        serial_write(b" dirty_preserved=1 cr3_private=1 munmap_frames_restored=1\r\n");
+        exit_qemu(0x10);
+    }
+    serial_write(b"NORTHSTAR_ANON_RECLAIM_FAIL states=");
+    serial_write_byte(if states_ok { b'1' } else { b'0' });
+    serial_write(b" heap_reclaims=");
+    serial_write_u32(heap_reclaims as u32);
+    serial_write(b" heap_refaults=");
+    serial_write_u32(heap_refaults as u32);
+    serial_write(b" mmap_reclaims=");
+    serial_write_u32(mmap_reclaims as u32);
+    serial_write(b" mmap_refaults=");
+    serial_write_u32(mmap_refaults as u32);
+    serial_write(b" free_before=");
+    serial_write_u32(free_before as u32);
+    serial_write(b" free_after=");
+    serial_write_u32(free_after as u32);
+    serial_write(b" expected_after=");
+    serial_write_u32(expected_free_after.unwrap_or(usize::MAX) as u32);
+    serial_write(b" dirty=");
+    serial_write_byte(if dirty_preserved { b'1' } else { b'0' });
+    serial_write(b" isolation=");
+    serial_write_byte(if isolation { b'1' } else { b'0' });
+    serial_write(b" mappings_cleaned=");
+    serial_write_byte(if mappings_cleaned { b'1' } else { b'0' });
+    serial_write(b" final_user_checks=");
+    serial_write_byte(if final_user_checks { b'1' } else { b'0' });
+    serial_write(b" unexpected_fault=");
+    serial_write_byte(if no_unexpected_fault { b'0' } else { b'1' });
+    serial_write(b"\r\n");
+    exit_qemu(0x11)
+}
+
 #[cfg(all(
     not(northstar_timer_preemption_test),
     not(northstar_timer_preemption_profile),
@@ -11740,7 +12239,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
     not(northstar_fat16_process_test),
     not(northstar_tcp_user_api_test),
     not(northstar_udp_user_api_test),
-    not(northstar_fat32_user_abi_test)
+    not(northstar_fat32_user_abi_test),
+    not(northstar_anon_reclaim_test)
 ))]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
@@ -12859,6 +13359,10 @@ extern "C" fn kernel_main() -> ! {
     if !initialize_runtime_tasks(task_a, task_b, &loaded) {
         serial_write(b"NORTHSTAR_KERNEL_FAIL user_task_image_setup\r\n");
         exit_qemu(0x11);
+    }
+    #[cfg(northstar_anon_reclaim_test)]
+    unsafe {
+        addr_of_mut!(OBSERVED_ANON_RECLAIM_BASE_FREE).write(frame_allocator_mut().free_count());
     }
     #[cfg(northstar_kernel_wx_test)]
     if !verify_kernel_wx_task_cr3(runtime_task(0).cr3)

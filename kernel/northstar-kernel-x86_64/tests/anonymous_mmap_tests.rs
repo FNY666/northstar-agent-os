@@ -64,10 +64,32 @@ fn lazy_page_accounting_starts_uncommitted_and_records_one_private_frame() {
     assert_eq!(state.physical_for_page(MMAP_BASE + PAGE_SIZE), Some(0));
     assert!(state.record_frame(MMAP_BASE, 0x1234_5000));
     assert_eq!(state.physical_for_page(MMAP_BASE), Some(0x1234_5000));
+    assert_eq!(
+        state.page_at_slot(state.page_slot(MMAP_BASE).unwrap()),
+        Some((MMAP_BASE, 0x1234_5000))
+    );
     assert_eq!(state.mapped_page_count(MMAP_BASE, 2 * PAGE_SIZE), Ok(1));
     assert!(!state.record_frame(MMAP_BASE, 0x1234_6000));
     assert!(!state.record_frame(MMAP_BASE + PAGE_SIZE, 0x1234_5001));
     assert!(!state.record_frame(MMAP_BASE + 3 * PAGE_SIZE, 0x1234_6000));
+}
+
+#[test]
+fn reclaimed_frame_must_match_the_exact_live_mapping_and_refault_clears_the_marker() {
+    let mut state = MmapState::empty();
+    assert_eq!(state.reserve(MMAP_BASE, PAGE_SIZE), Ok(()));
+    let frame = 0x1234_5000;
+    assert!(state.record_frame(MMAP_BASE, frame));
+    assert!(!state.was_reclaimed(MMAP_BASE));
+    assert!(!state.unrecord_frame(MMAP_BASE, frame + PAGE_SIZE));
+    assert!(!state.unrecord_frame(MMAP_BASE + PAGE_SIZE, frame));
+    assert!(state.unrecord_frame(MMAP_BASE, frame));
+    assert_eq!(state.physical_for_page(MMAP_BASE), Some(0));
+    assert!(state.was_reclaimed(MMAP_BASE));
+    assert!(!state.unrecord_frame(MMAP_BASE, frame));
+    assert!(state.record_frame(MMAP_BASE, frame));
+    assert!(!state.was_reclaimed(MMAP_BASE));
+    assert_eq!(state.mapped_page_count(MMAP_BASE, PAGE_SIZE), Ok(1));
 }
 
 #[test]

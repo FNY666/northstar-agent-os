@@ -335,6 +335,12 @@ impl FrameAllocator {
         frame < FRAME_COUNT && self.bit(&self.managed_bitmap, frame)
     }
 
+    /// Whether an aligned physical page is managed and currently allocated.
+    pub fn is_allocated_address(&self, physical_address: u64) -> bool {
+        Self::frame_index(physical_address)
+            .is_some_and(|frame| self.is_managed(frame) && !self.is_free(frame))
+    }
+
     /// Whether a physical page address belongs to the managed set.
     #[cfg(any(
         test,
@@ -374,7 +380,12 @@ impl FrameAllocator {
     ///
     /// The run is reserved only after a complete candidate has been found, so
     /// failure leaves the bitmap and free count unchanged.
-    #[cfg(any(northstar_fat16_boot, northstar_user_fault_test, test))]
+    #[cfg(any(
+        northstar_fat16_boot,
+        northstar_user_fault_test,
+        northstar_anon_reclaim_test,
+        test
+    ))]
     pub fn allocate_contiguous(&mut self, count: usize) -> Option<usize> {
         if count == 0 || count > self.free_count {
             return None;
@@ -523,5 +534,18 @@ mod tests {
         assert_eq!(allocator.free_count(), 1);
         assert_eq!(allocator.allocate_contiguous(0), None);
         assert_eq!(allocator.free_count(), 1);
+    }
+
+    #[test]
+    fn allocated_address_query_tracks_release_and_rejects_invalid_pages() {
+        let mut allocator = FrameAllocator::with_limit(2).unwrap();
+        let address = FrameAllocator::physical_address(0).unwrap();
+        assert!(!allocator.is_allocated_address(address));
+        assert!(!allocator.is_allocated_address(address + 1));
+        assert!(!allocator.is_allocated_address(address + 2 * super::PAGE_SIZE as u64));
+        assert_eq!(allocator.allocate(), Some(0));
+        assert!(allocator.is_allocated_address(address));
+        allocator.release(0).unwrap();
+        assert!(!allocator.is_allocated_address(address));
     }
 }
