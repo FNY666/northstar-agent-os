@@ -11,13 +11,16 @@ use core::slice::from_raw_parts;
 #[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::{AtomicBool, Ordering};
-#[cfg(all(not(northstar_timer_preemption_test), not(northstar_user_fault_test)))]
+#[cfg(all(
+    not(any(northstar_timer_preemption_test, northstar_timer_preemption_profile)),
+    not(northstar_user_fault_test)
+))]
 use northstar_kernel_core::AuditRecord;
 use northstar_kernel_core::{
     Kernel, KernelError, KernelReply, Syscall, SyscallContext, TaskClass, TaskId, TaskState,
     ROOT_PRINCIPAL_ID, ROOT_TASK_ID,
 };
-#[cfg(not(northstar_timer_preemption_test))]
+#[cfg(not(any(northstar_timer_preemption_test, northstar_timer_preemption_profile)))]
 use northstar_kernel_core::{Operation, Outcome};
 mod trap_frame;
 use trap_frame::{normalized_error_slot_valid, TrapFrame};
@@ -29,6 +32,7 @@ mod acpi_power;
 mod ioapic;
 #[allow(dead_code)]
 mod keyboard;
+mod timer_preemption;
 #[cfg(northstar_serial_shell)]
 use keyboard::{EditAction, KeyQueue, LineEditor, ScanCodeDecoder};
 mod frame_allocator;
@@ -8508,7 +8512,10 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         (0, 6) => {
-            if cfg!(northstar_timer_preemption_test) {
+            if cfg!(any(
+                northstar_timer_preemption_test,
+                northstar_timer_preemption_profile
+            )) {
                 unsafe { addr_of_mut!(OBSERVED_TIMER_A_DONE).write(true) };
                 unsafe { addr_of_mut!(OBSERVED_FPU_A_OK).write(true) };
                 serial_write(b"NORTHSTAR_TIMER_TASK_DONE task=2\r\n");
@@ -9110,7 +9117,11 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
 
     // In DHCP-enabled OS_ROOT builds the timer is needed for idle wakeups, not to
     // change the existing cooperative scheduling policy for running tasks.
-    if !cfg!(northstar_timer_preemption_test) {
+    let preemption_profile_enabled = cfg!(any(
+        northstar_timer_preemption_test,
+        northstar_timer_preemption_profile
+    ));
+    if !preemption_profile_enabled {
         return frame_ptr;
     }
 
@@ -9118,16 +9129,22 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     let next = (current + 1) % 2;
     let current_runtime = runtime_task(current);
     let next_runtime = runtime_task(next);
-    let runnable_peer = {
+    let (current_running, peer_ready) = {
         let kernel = unsafe { kernel_mut() };
-        kernel
+        let current_running = kernel
             .task_record(current_runtime.task_id)
-            .is_some_and(|task| task.state == TaskState::Running)
-            && kernel
-                .task_record(next_runtime.task_id)
-                .is_some_and(|task| task.state == TaskState::Ready)
+            .is_some_and(|task| task.state == TaskState::Running);
+        let peer_ready = kernel
+            .task_record(next_runtime.task_id)
+            .is_some_and(|task| task.state == TaskState::Ready);
+        (current_running, peer_ready)
     };
-    if !runnable_peer {
+    if !timer_preemption::should_preempt(
+        preemption_profile_enabled,
+        unsafe { (*frame_ptr).cs },
+        current_running,
+        peer_ready,
+    ) {
         return frame_ptr;
     }
 
@@ -11256,7 +11273,10 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     }
 }
 
-#[cfg(all(not(northstar_timer_preemption_test), not(northstar_user_fault_test)))]
+#[cfg(all(
+    not(any(northstar_timer_preemption_test, northstar_timer_preemption_profile)),
+    not(northstar_user_fault_test)
+))]
 fn audit_contains(
     kernel: &Kernel,
     operation: Operation,
@@ -11695,6 +11715,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
 
 #[cfg(all(
     not(northstar_timer_preemption_test),
+    not(northstar_timer_preemption_profile),
     not(northstar_idle_task_test),
     not(northstar_process_lifecycle_test),
     not(northstar_user_fault_test),
@@ -12036,7 +12057,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
     exit_qemu(0x11)
 }
 
-#[cfg(northstar_timer_preemption_test)]
+#[cfg(any(northstar_timer_preemption_test, northstar_timer_preemption_profile))]
 #[unsafe(no_mangle)]
 extern "C" fn kernel_schedule_finished() -> ! {
     let kernel = unsafe { kernel_mut() };
@@ -12063,7 +12084,10 @@ extern "C" fn kernel_schedule_finished() -> ! {
         serial_write_u32(preemptions);
         serial_write(b" core_preemptions=");
         serial_write_u32(core_preemptions.min(u32::MAX as u64) as u32);
+        #[cfg(northstar_timer_preemption_test)]
         serial_write(b"\r\nNORTHSTAR_TIMER_PREEMPTION_OK\r\n");
+        #[cfg(northstar_timer_preemption_profile)]
+        serial_write(b"\r\nNORTHSTAR_TIMER_PREEMPTION_PROFILE_OK\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL timer_final_invariant_check ticks=");
@@ -12939,6 +12963,7 @@ extern "C" fn kernel_main() -> ! {
     // only wake/schedule; the idle loop performs network I/O with IRQs disabled.
     initialize_pic_pit(
         cfg!(northstar_timer_preemption_test)
+            || cfg!(northstar_timer_preemption_profile)
             || cfg!(northstar_idle_task_test)
             || network_timer_enabled,
         cfg!(all(northstar_serial_shell, not(northstar_serial_console))),
@@ -13010,7 +13035,7 @@ extern "C" fn kernel_main() -> ! {
     unsafe {
         asm!("ud2", options(nomem, nostack));
     }
-    #[cfg(northstar_timer_preemption_test)]
+    #[cfg(any(northstar_timer_preemption_test, northstar_timer_preemption_profile))]
     let first_task_index = 0usize;
     #[cfg(northstar_user_fault_test)]
     let first_task_index = 0usize;
@@ -13022,6 +13047,7 @@ extern "C" fn kernel_main() -> ! {
     let first_task_index = 0usize;
     #[cfg(all(
         not(northstar_timer_preemption_test),
+        not(northstar_timer_preemption_profile),
         not(northstar_user_fault_test),
         not(northstar_elf_page_permissions_test),
         not(northstar_brk_test),

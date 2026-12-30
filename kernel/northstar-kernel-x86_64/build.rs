@@ -21,6 +21,15 @@ fn main() {
         }
     }
     let timer_test = env::var("NORTHSTAR_TIMER_PREEMPTION_TEST").ok().as_deref() == Some("1");
+    let timer_profile = env::var("NORTHSTAR_TIMER_PREEMPTION_PROFILE")
+        .ok()
+        .as_deref()
+        == Some("1");
+    if let Ok(value) = env::var("NORTHSTAR_TIMER_PREEMPTION_PROFILE") {
+        if !matches!(value.as_str(), "0" | "1") {
+            panic!("NORTHSTAR_TIMER_PREEMPTION_PROFILE must be 0 or 1");
+        }
+    }
     let idle_test = env::var("NORTHSTAR_IDLE_TASK_TEST").ok().as_deref() == Some("1");
     let process_lifecycle_test =
         env::var("NORTHSTAR_PROCESS_LIFECYCLE_TEST").ok().as_deref() == Some("1");
@@ -163,6 +172,14 @@ fn main() {
         || env::var("NORTHSTAR_SERIAL_SHELL").ok().as_deref() == Some("1")
         || serial_console_value.as_deref() == Some("1");
     let serial_shell_requested = serial_console || serial_shell_test;
+    if timer_profile
+        && (compat_build
+            || serial_shell_requested
+            || env::var("NORTHSTAR_FAT16_BOOT").ok().as_deref() == Some("1")
+            || env::var_os("NORTHSTAR_USER_ELF").is_some())
+    {
+        panic!("NORTHSTAR_TIMER_PREEMPTION_PROFILE requires the isolated two-task BIOS profile");
+    }
     let tcp_user_api_test = env::var("NORTHSTAR_TCP_USER_API_TEST").ok().as_deref() == Some("1");
     let tcp_time_wait_test = env::var("NORTHSTAR_TCP_TIME_WAIT_TEST").ok().as_deref() == Some("1");
     if let Ok(value) = env::var("NORTHSTAR_TCP_USER_API_TEST") {
@@ -188,6 +205,7 @@ fn main() {
         panic!("NORTHSTAR_UDP_USER_API_TEST requires the standard FAT16 OS_ROOT shell build");
     }
     let runtime_test_build = timer_test
+        || timer_profile
         || idle_test
         || process_lifecycle_test
         || user_fault_test_mode
@@ -280,6 +298,7 @@ fn main() {
     }
     if [
         timer_test,
+        timer_profile,
         idle_test,
         process_lifecycle_test,
         user_fault_test_mode,
@@ -323,7 +342,7 @@ fn main() {
         "src/user_tasks_fault.S"
     } else if elf_page_permissions_test {
         "src/user_tasks_permissions.S"
-    } else if timer_test {
+    } else if timer_test || timer_profile {
         "src/user_tasks_timer.S"
     } else if brk_test {
         "src/user_tasks_brk.S"
@@ -391,6 +410,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", linker_script.display());
     println!("cargo:rerun-if-changed={}", user_linker_script.display());
     println!("cargo:rerun-if-env-changed=NORTHSTAR_TIMER_PREEMPTION_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_TIMER_PREEMPTION_PROFILE");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_IDLE_TASK_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_PROCESS_LIFECYCLE_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_USER_FAULT_TEST");
@@ -429,6 +449,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_BOOT");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_COMPAT_BUILD");
     println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_profile)");
     println!("cargo:rustc-check-cfg=cfg(northstar_idle_task_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_process_lifecycle_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_user_fault_test)");
@@ -463,6 +484,9 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_boot)");
     if timer_test {
         println!("cargo:rustc-cfg=northstar_timer_preemption_test");
+    }
+    if timer_profile {
+        println!("cargo:rustc-cfg=northstar_timer_preemption_profile");
     }
     if idle_test {
         println!("cargo:rustc-cfg=northstar_idle_task_test");

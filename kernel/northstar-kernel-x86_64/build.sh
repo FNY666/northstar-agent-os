@@ -6,6 +6,7 @@ TARGET=x86_64-unknown-none
 COMPAT_BUILD=${NORTHSTAR_COMPAT_BUILD:-0}
 E1000_TEST=${NORTHSTAR_E1000_TEST:-0}
 PCI_MSI_TEST=${NORTHSTAR_PCI_MSI_TEST:-0}
+TIMER_PREEMPTION_PROFILE=${NORTHSTAR_TIMER_PREEMPTION_PROFILE:-0}
 TCP_USER_API_TEST=${NORTHSTAR_TCP_USER_API_TEST:-0}
 UDP_USER_API_TEST=${NORTHSTAR_UDP_USER_API_TEST:-0}
 NMI_TEST=${NORTHSTAR_KERNEL_NMI_TEST:-0}
@@ -21,6 +22,10 @@ esac
 case "$PCI_MSI_TEST" in
   0|1) ;;
   *) echo "NORTHSTAR_PCI_MSI_TEST must be 0 or 1" >&2; exit 1 ;;
+esac
+case "$TIMER_PREEMPTION_PROFILE" in
+  0|1) ;;
+  *) echo "NORTHSTAR_TIMER_PREEMPTION_PROFILE must be 0 or 1" >&2; exit 1 ;;
 esac
 case "$TCP_USER_API_TEST" in
   0|1) ;;
@@ -71,6 +76,7 @@ if [ "$COMPAT_BUILD" != 1 ]; then
     || [ "${NORTHSTAR_FAT16_PROCESS_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_ATA_PIO_TEST+x}" = x ] \
     || [ "${NORTHSTAR_TIMER_PREEMPTION_TEST:-0}" = 1 ] \
+    || [ "$TIMER_PREEMPTION_PROFILE" = 1 ] \
     || [ "${NORTHSTAR_IDLE_TASK_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_PROCESS_LIFECYCLE_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_USER_FAULT_TEST:-0}" = 1 ] \
@@ -218,7 +224,8 @@ elif [ "${NORTHSTAR_IDLE_TASK_TEST:-0}" = 1 ]; then
   ld -m elf_x86_64 -s -z max-page-size=0x200 \
     -T "$ROOT/user_elf_compact.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
-elif [ "${NORTHSTAR_TIMER_PREEMPTION_TEST:-0}" = 1 ]; then
+elif [ "${NORTHSTAR_TIMER_PREEMPTION_TEST:-0}" = 1 ] \
+  || [ "$TIMER_PREEMPTION_PROFILE" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-timer.o"
   as --64 "$ROOT/src/user_task_timer_a.S" -o "$USER_OBJ"
   ld -m elf_x86_64 -s -z max-page-size=0x200 \
