@@ -527,7 +527,7 @@ def _scrubbed_env(
             env[key] = value
     return env
 
-def _validate_request(request: SandboxRequest) -> None:
+def _validate_request_arguments_and_environment(request: SandboxRequest) -> None:
     if not request.argv:
         raise SandboxError("argv must not be empty")
     if len(request.argv) > DEFAULT_MAX_ARGV:
@@ -550,34 +550,44 @@ def _validate_request(request: SandboxRequest) -> None:
     )
     if env_bytes + host_env_bytes > MAX_ENV_BYTES:
         raise SandboxError(f"combined env total size exceeds {MAX_ENV_BYTES} bytes")
+
+
+def _validate_request_integer_limit(name: str, value: object, maximum: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= maximum):
+        raise SandboxError(f"{name} must be an integer in 1..{maximum}")
+
+
+def _validate_request_limits_and_scope(request: SandboxRequest) -> None:
     if request.network:
         raise SandboxError(
             "network=true is not offered yet: the bwrap backend always unshares the network "
             "namespace, and the process backend cannot honestly promise egress control"
         )
-    if isinstance(request.timeout_ms, bool) or not isinstance(request.timeout_ms, int) or not (1 <= request.timeout_ms <= MAX_TIMEOUT_MS):
-        raise SandboxError(f"timeout_ms must be an integer in 1..{MAX_TIMEOUT_MS}")
-    if isinstance(request.max_output_bytes, bool) or not isinstance(request.max_output_bytes, int) or not (1 <= request.max_output_bytes <= MAX_OUTPUT_BYTES):
-        raise SandboxError(f"max_output_bytes must be an integer in 1..{MAX_OUTPUT_BYTES}")
-    if isinstance(request.cpu_limit_seconds, bool) or not isinstance(request.cpu_limit_seconds, int) or not (1 <= request.cpu_limit_seconds <= MAX_CPU_SECONDS):
-        raise SandboxError(f"cpu_limit_seconds must be an integer in 1..{MAX_CPU_SECONDS}")
-    if isinstance(request.memory_limit_bytes, bool) or not isinstance(request.memory_limit_bytes, int) or not (1 <= request.memory_limit_bytes <= MAX_MEMORY_BYTES):
-        raise SandboxError(f"memory_limit_bytes must be an integer in 1..{MAX_MEMORY_BYTES}")
-    if isinstance(request.file_size_limit_bytes, bool) or not isinstance(request.file_size_limit_bytes, int) or not (1 <= request.file_size_limit_bytes <= MAX_FILE_SIZE_BYTES):
-        raise SandboxError(f"file_size_limit_bytes must be an integer in 1..{MAX_FILE_SIZE_BYTES}")
+    for name, value, maximum in (
+        ("timeout_ms", request.timeout_ms, MAX_TIMEOUT_MS),
+        ("max_output_bytes", request.max_output_bytes, MAX_OUTPUT_BYTES),
+        ("cpu_limit_seconds", request.cpu_limit_seconds, MAX_CPU_SECONDS),
+        ("memory_limit_bytes", request.memory_limit_bytes, MAX_MEMORY_BYTES),
+        ("file_size_limit_bytes", request.file_size_limit_bytes, MAX_FILE_SIZE_BYTES),
+    ):
+        _validate_request_integer_limit(name, value, maximum)
     if request.aggregate_resource_scope not in {"off", "systemd"}:
         raise SandboxError("aggregate_resource_scope must be off or systemd")
-    if isinstance(request.max_tasks, bool) or not isinstance(request.max_tasks, int) or not (1 <= request.max_tasks <= MAX_TASKS):
-        raise SandboxError(f"max_tasks must be an integer in 1..{MAX_TASKS}")
+    _validate_request_integer_limit("max_tasks", request.max_tasks, MAX_TASKS)
     if request.aggregate_resource_scope == "systemd":
         if (request.seccomp or "auto").strip().lower() == "off":
-            raise SandboxError("aggregate systemd scopes require seccomp to prevent workload access to the user/session control bus")
+            raise SandboxError(
+                "aggregate systemd scopes require seccomp to prevent workload access to the user/session control bus"
+            )
         from tools.systemd_scope import SystemdScopeError, validate_systemd_scope_host
 
         try:
             validate_systemd_scope_host()
         except SystemdScopeError as error:
             raise SandboxError(str(error)) from error
+
+
+def _validate_request_paths(request: SandboxRequest) -> None:
     workspace = Path(os.path.realpath(str(request.workspace)))
     cwd = Path(os.path.realpath(str(request.cwd)))
     try:
@@ -588,6 +598,9 @@ def _validate_request(request: SandboxRequest) -> None:
         raise SandboxError(f"cwd is not a directory: {cwd}")
     if not workspace.is_dir():
         raise SandboxError(f"workspace is not a directory: {workspace}")
+
+
+def _validate_request_security_modes(request: SandboxRequest) -> None:
     seccomp = (request.seccomp or "auto").strip().lower()
     if seccomp not in SECCOMP_MODES:
         raise SandboxError(
@@ -613,6 +626,13 @@ def _validate_request(request: SandboxRequest) -> None:
             validate_promises(request.pledges)
         except PledgeError as error:
             raise SandboxError(f"invalid pledges: {error}") from error
+
+
+def _validate_request(request: SandboxRequest) -> None:
+    _validate_request_arguments_and_environment(request)
+    _validate_request_limits_and_scope(request)
+    _validate_request_paths(request)
+    _validate_request_security_modes(request)
 
 
 def _read_capped(stream: Any, limit: int) -> tuple[bytes, bool]:
