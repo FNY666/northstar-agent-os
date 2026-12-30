@@ -134,6 +134,7 @@ impl MmapState {
     }
 
     /// Whether this page was previously evicted as a clean zero-fill page.
+    #[cfg(any(test, northstar_anon_reclaim_test))]
     pub fn was_reclaimed(&self, page_address: u64) -> bool {
         self.page_slot(page_address)
             .is_some_and(|slot| self.pages[slot].reclaimed)
