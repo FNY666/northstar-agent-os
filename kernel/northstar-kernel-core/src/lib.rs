@@ -2524,6 +2524,30 @@ mod tests {
     }
 
     #[test]
+    fn timer_ticks_saturate_and_wake_deadline_at_u64_boundary_without_wrapping() {
+        let mut kernel = Kernel::boot();
+        let sleeper = create_running_skill(&mut kernel);
+        kernel.timer_ticks = u64::MAX - 1;
+
+        assert_eq!(
+            kernel.dispatch(
+                SyscallContext::from_kernel_current_task(sleeper),
+                Syscall::SleepSelf { ticks: 1 },
+            ),
+            Ok(KernelReply::TaskBlocked(sleeper))
+        );
+        assert_eq!(kernel.timer_tick(), 1);
+        assert_eq!(kernel.timer_ticks(), u64::MAX);
+        assert_eq!(kernel.task_record(sleeper).unwrap().state, TaskState::Ready);
+
+        // A later hardware tick must leave the user-visible clock at MAX,
+        // rather than wrapping to zero and making monotonic reads decrease.
+        assert_eq!(kernel.timer_tick(), 0);
+        assert_eq!(kernel.timer_ticks(), u64::MAX);
+        assert_eq!(kernel.timer_wakeups(), 1);
+    }
+
+    #[test]
     fn root_services_can_sleep_but_kernel_control_task_cannot() {
         let mut kernel = Kernel::boot();
         assert_eq!(

@@ -338,6 +338,16 @@ const SYS_ACPI_POWEROFF: u64 = 82;
 // the syscall never rescans ACPI in its interrupt-disabled context.
 #[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
 const SYS_RTC_READ: u64 = 83;
+// MONOTONIC_TICKS ABI 84 returns the kernel's saturating u64 scheduler tick
+// count since boot, in nominal 100 Hz PIT ticks (not nanoseconds). SLEEP_UNTIL
+// ABI 85 takes an absolute tick deadline in RDI and returns immediately when
+// it is already reached, otherwise blocking until the timer reaches it. The
+// interrupt-gate syscall path keeps the tick check and sleeper registration
+// atomic with respect to timer IRQs. Neither syscall reads or changes the RTC.
+#[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+const SYS_MONOTONIC_TICKS: u64 = 84;
+#[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+const SYS_SLEEP_UNTIL: u64 = 85;
 #[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
 const RTC_USER_ABI_BYTES: usize = 7;
 #[cfg(northstar_fat16_boot)]
@@ -10852,6 +10862,49 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             frame.rax = handle_rtc_read(index, frame.rdi, frame.rsi) as u64;
             frame as *mut TrapFrame
         }
+        #[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+        SYS_MONOTONIC_TICKS => {
+            frame.rax = unsafe { kernel_mut().timer_ticks() };
+            frame as *mut TrapFrame
+        }
+        #[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
+        SYS_SLEEP_UNTIL => {
+            // int 0x80 is an interrupt gate, so no timer IRQ can advance the
+            // clock between this comparison and SleepSelf's deadline insert.
+            let result = {
+                let kernel = unsafe { kernel_mut() };
+                let now = kernel.timer_ticks();
+                if frame.rdi <= now {
+                    None
+                } else {
+                    Some(dispatch_from_trap(
+                        kernel,
+                        task_id,
+                        Syscall::SleepSelf {
+                            ticks: frame.rdi - now,
+                        },
+                    ))
+                }
+            };
+            match result {
+                None => {
+                    frame.rax = 0;
+                    frame as *mut TrapFrame
+                }
+                Some(Ok(KernelReply::TaskBlocked(_))) => {
+                    frame.rax = 0;
+                    schedule_after_current(frame)
+                }
+                Some(Err(error)) => {
+                    frame.rax = syscall_error(error) as u64;
+                    frame as *mut TrapFrame
+                }
+                _ => {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                    frame as *mut TrapFrame
+                }
+            }
+        }
         #[cfg(northstar_fat16_boot)]
         SYS_PROCESS_SPAWN => {
             #[cfg(northstar_fat16_process_test)]
@@ -11688,6 +11741,12 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         serial_write_u32(vector as u32);
         serial_write(b" error=");
         serial_write_hex(error_code);
+        if vector == IDT_PAGE_FAULT_VECTOR {
+            let cr2: u64;
+            unsafe { asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags)) };
+            serial_write(b" cr2=");
+            serial_write_hex(cr2);
+        }
         serial_write(b"\r\n");
         exit_qemu(0x11);
     }
@@ -13518,7 +13577,8 @@ extern "C" fn kernel_main() -> ! {
     // Keep DHCP lifecycle work moving while every CPL3 task is blocked. Timer IRQs
     // only wake/schedule; the idle loop performs network I/O with IRQs disabled.
     initialize_pic_pit(
-        cfg!(northstar_timer_preemption_test)
+        cfg!(northstar_monotonic_time_test)
+            || cfg!(northstar_timer_preemption_test)
             || cfg!(northstar_timer_preemption_profile)
             || cfg!(northstar_idle_task_test)
             || network_timer_enabled,

@@ -27,7 +27,7 @@ unset NORTHSTAR_COMPAT_BUILD NORTHSTAR_FAT16_BOOT NORTHSTAR_ATA_PIO_TEST \
   NORTHSTAR_FAT32_TEST NORTHSTAR_FAT32_USER_ABI_TEST \
   NORTHSTAR_SERIAL_SHELL_TEST NORTHSTAR_SERIAL_CONSOLE NORTHSTAR_SERIAL_SHELL \
   NORTHSTAR_TCP_USER_API_TEST NORTHSTAR_UDP_USER_API_TEST NORTHSTAR_E1000_TEST \
-  NORTHSTAR_RTC_TEST || true
+  NORTHSTAR_RTC_TEST NORTHSTAR_MONOTONIC_TIME_TEST || true
 
 # This user ELF is the actual BIOS OS_ROOT shell task entry in the first boot.
 as --64 --defsym=RTC_TEST_UNTRUSTED=0 \
@@ -45,6 +45,7 @@ ld -m elf_x86_64 -s -z max-page-size=0x200 \
   -o "$BUILD_DIR/rtc-untrusted.elf" "$BUILD_DIR/rtc-untrusted.o"
 
 if ! CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+  NORTHSTAR_MONOTONIC_TIME_TEST=1 \
   NORTHSTAR_SERIAL_SHELL=1 \
   NORTHSTAR_USER_ELF="$BUILD_DIR/rtc-os-root.elf" \
   NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR/os-root/build" \
@@ -55,6 +56,7 @@ fi
 cat "$BUILD_DIR/os-root-build.log"
 
 if ! CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+  NORTHSTAR_MONOTONIC_TIME_TEST=1 \
   NORTHSTAR_FAT16_USER_ABI_TEST=1 \
   NORTHSTAR_USER_ELF="$BUILD_DIR/rtc-untrusted.elf" \
   NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR/untrusted/build" \
@@ -197,6 +199,9 @@ def run_case(name: str, build_dir: Path, init_elf: Path, expected_markers: tuple
     serial.unlink(missing_ok=True)
     args = [
         qemu, "-machine", "pc,accel=tcg", "-cpu", "max", "-m", "64M",
+        # Use the supported PIC timer fallback here; LAPIC MMIO is not mapped
+        # in every user CR3 yet, which is a separate address-space concern.
+        "-no-acpi",
         "-drive", f"file={floppy},format=raw,if=floppy",
         # pc is i440FX with PIIX3; this is the legacy PIIX3 IDE primary disk.
         "-drive", f"file={disk},format=raw,if=ide,index=0",
@@ -221,14 +226,16 @@ def run_case(name: str, build_dir: Path, init_elf: Path, expected_markers: tuple
                 raise RuntimeError(f"{name}: fixture reported failure; serial tail={output[-5000:]!r}")
             if b"NORTHSTAR_KERNEL_FAIL" in output or b"NORTHSTAR_KERNEL_PANIC" in output:
                 raise RuntimeError(f"{name}: kernel failure; serial tail={output[-5000:]!r}")
-            if all(marker in output for marker in expected_markers):
-                if b"NORTHSTAR_RTC_SYSCALL_PASS " not in output:
-                    raise RuntimeError(f"{name}: task markers appeared without fixture PASS")
-                if b"NORTHSTAR_SYSCALL_REJECTED unsupported_number" in output:
-                    raise RuntimeError(f"{name}: an expected syscall was rejected as unsupported")
+            if b"NORTHSTAR_SYSCALL_REJECTED unsupported_number" in output:
+                raise RuntimeError(f"{name}: an expected syscall was rejected; serial tail={output[-5000:]!r}")
+            if (
+                all(marker in output for marker in expected_markers)
+                and b"NORTHSTAR_RTC_SYSCALL_PASS " in output
+                and b"NORTHSTAR_TIME_ABI_PASS " in output
+            ):
                 print(
                     f"PASS {name} firmware=SeaBIOS machine=pc/PIIX3-IDE accel=TCG "
-                    f"-rtc-base={fixed_base.isoformat()} tested=RTC_READ-83"
+                    f"-rtc-base={fixed_base.isoformat()} tested=RTC_READ-83,MONOTONIC_TICKS-84,SLEEP_UNTIL-85"
                 )
                 return
             if proc.poll() is not None:
@@ -265,6 +272,7 @@ run_case(
     work / "os-root" / "build",
     work / "rtc-os-root.elf",
     (
+        b"NORTHSTAR_TIMER_READY hz=100 vector=32 source=pic_irq0",
         b"NORTHSTAR_OS_ROOT_SHELL_IDENTITY task=2 principal=1 class=system_service",
         b"NORTHSTAR_CPL3_ENTER task=2 cpl=3",
     ),
@@ -274,12 +282,14 @@ run_case(
     work / "untrusted" / "build",
     work / "rtc-untrusted.elf",
     (
+        b"NORTHSTAR_TIMER_READY hz=100 vector=32 source=pic_irq0",
         b"NORTHSTAR_FAT16_ABI_TASK_IDENTITY task=2 principal=OS_ROOT task=3 principal=untrusted",
         b"NORTHSTAR_CPL3_ENTER task=3 cpl=3",
     ),
 )
 print(
     "NORTHSTAR_RTC_SYSCALL_QEMU_OK root_shell_entry=1 non_root_task3=1 "
-    "success=0 bad=-14 readonly=-14 cross_page=-14 wrong_length=-22 overflow_guard=1"
+    "success=0 bad=-14 readonly=-14 cross_page=-14 wrong_length=-22 overflow_guard=1 "
+    "monotonic=nondecreasing expired_deadline=immediate future_deadline=reached"
 )
 PY

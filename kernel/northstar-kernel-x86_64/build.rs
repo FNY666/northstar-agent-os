@@ -21,6 +21,13 @@ fn main() {
         }
     }
     let timer_test = env::var("NORTHSTAR_TIMER_PREEMPTION_TEST").ok().as_deref() == Some("1");
+    let monotonic_time_test =
+        env::var("NORTHSTAR_MONOTONIC_TIME_TEST").ok().as_deref() == Some("1");
+    if let Ok(value) = env::var("NORTHSTAR_MONOTONIC_TIME_TEST") {
+        if !matches!(value.as_str(), "0" | "1") {
+            panic!("NORTHSTAR_MONOTONIC_TIME_TEST must be 0 or 1");
+        }
+    }
     let timer_profile = env::var("NORTHSTAR_TIMER_PREEMPTION_PROFILE")
         .ok()
         .as_deref()
@@ -415,6 +422,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", child_source.display());
     println!("cargo:rerun-if-changed={}", linker_script.display());
     println!("cargo:rerun-if-changed={}", user_linker_script.display());
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_MONOTONIC_TIME_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_TIMER_PREEMPTION_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_TIMER_PREEMPTION_PROFILE");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_IDLE_TASK_TEST");
@@ -455,6 +463,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_UDP_USER_API_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_BOOT");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_COMPAT_BUILD");
+    println!("cargo:rustc-check-cfg=cfg(northstar_monotonic_time_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_timer_preemption_profile)");
     println!("cargo:rustc-check-cfg=cfg(northstar_idle_task_test)");
@@ -490,6 +499,9 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_tcp_time_wait_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_udp_user_api_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_boot)");
+    if monotonic_time_test {
+        println!("cargo:rustc-cfg=northstar_monotonic_time_test");
+    }
     if timer_test {
         println!("cargo:rustc-cfg=northstar_timer_preemption_test");
     }
