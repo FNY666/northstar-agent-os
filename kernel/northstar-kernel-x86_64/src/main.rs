@@ -1953,8 +1953,8 @@ fn copy_to_user(index: usize, address: u64, input: &[u8]) -> bool {
 }
 
 #[cfg(northstar_fat16_boot)]
-fn read_user_path(index: usize, address: u64) -> Result<([u8; 12], usize), i64> {
-    let mut path = [0u8; 12];
+fn read_user_path(index: usize, address: u64) -> Result<([u8; 32], usize), i64> {
+    let mut path = [0u8; 32];
     for offset in 0..=path.len() {
         let source = address.checked_add(offset as u64).ok_or(ABI_BAD_ADDRESS)?;
         let mut byte = [0u8; 1];
@@ -4158,6 +4158,17 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             }
             serial_write(b"NORTHSTAR_FS_DELETE_COLD_OK task=2 deleted=1 old_missing=1 reuse_file=DELETE.TXT content=512 exact=1 persisted=1\r\n");
             serial_write(b"NORTHSTAR_FS_MKDIR_COLD_OK task=2 dir=SUBDIR attr=0x10 dot=1 dotdot=1 persisted=1 duplicate=-17\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 81) => {
+            serial_write(b"NORTHSTAR_FS_SUBDIR_PATH_OK task=2 create=1 write=1 read=1 rename=1 delete=1 missing_dir=-2 missing_file=-2 parent_chain=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 82) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_COLD_BOOT_READBACK).write(true) };
+            serial_write(b"NORTHSTAR_FS_SUBDIR_PATH_COLD_OK task=2 file=SUBDIR/PERSIST.TXT bytes=36 exact=1 missing_dir=-2 persisted=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]

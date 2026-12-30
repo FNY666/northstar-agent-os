@@ -272,7 +272,7 @@ try:
 
     type_text("write BAD/NAME.TXT invalid\n")
     line_end, _ = wait_for(b"\r\n", cursor)
-    cursor, _ = wait_for(b"error: invalid FAT16 8.3 filename", line_end)
+    cursor, _ = wait_for(b"error: could not create FAT16 file", line_end)
     cursor, _ = wait_for(b"northstar# ", cursor)
     type_text("cat MISSING.TXT\n")
     line_end, _ = wait_for(b"\r\n", cursor)
@@ -309,7 +309,7 @@ try:
         b"INIT.ELF", b"CHILD.ELF", b"README.TXT",
         b"file created and text written", persistence_text.encode(),
         b"error: file already exists; it was not changed",
-        b"error: invalid FAT16 8.3 filename", b"error: file not found",
+        b"error: could not create FAT16 file", b"error: file not found",
         b"error: input line too long", b"error: launch rejected",
         b"child exit code: 23",
     ]

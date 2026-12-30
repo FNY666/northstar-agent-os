@@ -6,7 +6,8 @@ mod fat16;
 mod file_abi;
 
 use fat16::{
-    Error, SectorDevice, Volume, MAX_FILE_BYTES, MAX_TRANSFER_SECTORS, MAX_WRITE_BYTES, SECTOR_SIZE,
+    Error, SectorCache, SectorDevice, Volume, MAX_FILE_BYTES, MAX_TRANSFER_SECTORS,
+    MAX_WRITE_BYTES, SECTOR_SIZE,
 };
 use std::collections::BTreeMap;
 
@@ -361,7 +362,7 @@ fn rejects_invalid_paths_before_scanning_the_root_directory() {
     let mut output = [0u8; 700];
     for path in [
         "../INIT.ELF",
-        "INIT/ELF",
+        "INIT/ELF/TOO.TXT",
         "",
         ".ELF",
         "TOOLONGNAME.ELF",
@@ -377,6 +378,48 @@ fn rejects_invalid_paths_before_scanning_the_root_directory() {
     assert!(
         disk.requests.is_empty(),
         "bad paths must cause no disk reads"
+    );
+}
+
+#[test]
+fn supports_one_level_subdirectory_file_lifecycle() {
+    let mut disk = MemoryDisk::new();
+    let mut cache = SectorCache::new();
+    let mut volume = Volume::mount_cached(&mut disk, &mut cache).expect("mount");
+    let mut scratch = [0u8; 512];
+    volume
+        .create_directory(&mut disk, "SUBDIR", &mut scratch)
+        .expect("create subdirectory");
+    let mut file = volume
+        .create_file(&mut disk, "SUBDIR/INNER.TXT")
+        .expect("create child file");
+    let payload = b"subdirectory payload";
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, payload),
+        Ok(payload.len())
+    );
+    let opened = volume
+        .open_file(&mut disk, "SUBDIR/INNER.TXT")
+        .expect("open child file");
+    let mut output = [0u8; 32];
+    assert_eq!(
+        volume.read_file_at(&mut disk, opened, 0, &mut output),
+        Ok(payload.len())
+    );
+    assert_eq!(&output[..payload.len()], payload);
+    volume
+        .rename_file(&mut disk, "SUBDIR/INNER.TXT", "SUBDIR/RENAMED.TXT")
+        .expect("rename child file");
+    assert_eq!(
+        volume.open_file(&mut disk, "SUBDIR/INNER.TXT"),
+        Err(Error::FileNotFound)
+    );
+    volume
+        .delete_file(&mut disk, "SUBDIR/RENAMED.TXT", &mut scratch)
+        .expect("delete child file");
+    assert_eq!(
+        volume.open_file(&mut disk, "SUBDIR/RENAMED.TXT"),
+        Err(Error::FileNotFound)
     );
 }
 

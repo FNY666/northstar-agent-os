@@ -608,6 +608,94 @@ user_a_check_zero_chunk:
     int $0x80
     cmpq $-17, %rax
     jne user_a_unexpected_return
+    movl $19, %eax
+    leaq subdir_inner_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $18, %rax
+    movq $1, %rdi
+    leaq subdir_text(%rip), %rsi
+    movq $subdir_text_len, %rdx
+    int $0x80
+    cmpq $subdir_text_len, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq $1, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq subdir_inner_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $11, %rax
+    movq $1, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $subdir_text_len, %rdx
+    int $0x80
+    cmpq $subdir_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq subdir_text(%rip), %rsi
+    movq $subdir_text_len, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq $1, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $36, %eax
+    leaq subdir_inner_path(%rip), %rdi
+    leaq subdir_renamed_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_inner_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movl $37, %eax
+    leaq subdir_renamed_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_renamed_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movl $19, %eax
+    leaq subdir_persist_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $18, %rax
+    movq $1, %rdi
+    leaq subdir_persist_text(%rip), %rsi
+    movq $subdir_persist_text_len, %rdx
+    int $0x80
+    cmpq $subdir_persist_text_len, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq $1, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq missing_subdir_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $81, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
     movq $1, %rax
     movq $79, %rdi
     int $0x80
@@ -619,6 +707,39 @@ user_a_check_zero_chunk:
     jmp user_a_write_test_done
 
 user_a_cold_boot_readback:
+    movl $10, %eax
+    leaq subdir_persist_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $11, %rax
+    movq $1, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $subdir_persist_text_len, %rdx
+    int $0x80
+    cmpq $subdir_persist_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq subdir_persist_text(%rip), %rsi
+    movq $subdir_persist_text_len, %rcx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq $1, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq missing_subdir_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $82, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
     /* A fresh QEMU process must retain deletion and the replacement file. */
     movl $34, %eax
     leaq delete_path(%rip), %rdi
@@ -787,6 +908,20 @@ reuse_path:
     .asciz "REUSE.TXT"
 subdir_path:
     .asciz "SUBDIR"
+subdir_inner_path:
+    .asciz "SUBDIR/INNER.TXT"
+subdir_renamed_path:
+    .asciz "SUBDIR/RENAMED.TXT"
+subdir_persist_path:
+    .asciz "SUBDIR/PERSIST.TXT"
+missing_subdir_path:
+    .asciz "MISSING/FILE.TXT"
+subdir_text:
+    .ascii "Northstar subdirectory file.\n"
+.set subdir_text_len, .-subdir_text
+subdir_persist_text:
+    .ascii "Northstar subdirectory persistence.\n"
+.set subdir_persist_text_len, .-subdir_persist_text
 probe_text:
     .ascii "Northstar FAT16 read-only ABI probe v1.\n"
 write_text:
