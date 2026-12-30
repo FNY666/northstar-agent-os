@@ -28,7 +28,7 @@ const WORDS_PER_SECTOR: usize = 256;
 const LBA28_SECTOR_LIMIT: u32 = 1 << 28;
 const LBA28_MAX: u32 = LBA28_SECTOR_LIMIT - 1;
 pub(crate) const MAX_STATUS_POLLS: usize = 1_000_000;
-const ATA_TIMEOUT_TICKS: u32 = 3_000;
+const ATA_TIMEOUT_TICKS: u64 = 3_000;
 #[cfg(target_arch = "x86_64")]
 const INTERRUPT_FLAG: usize = 1 << 9;
 

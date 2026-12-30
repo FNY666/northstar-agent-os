@@ -122,11 +122,79 @@ protected_mode_entry:
     cld
     rep stosl
 
-    /* Paint the low guard for the later Rust bootstrap stack. */
+    /* Do not touch the bootstrap stack until E820 proves its entire range
+       is enabled usable RAM. Handoff: magic/status/count/stride at 0x700. */
+    cmpl $0x30323845, 0x0700
+    jne .Lboot_stack_e820_reject
+    cmpl $0, 0x0704
+    jne .Lboot_stack_e820_reject
+    cmpl $24, 0x070c
+    jne .Lboot_stack_e820_reject
+    movl 0x0708, %ecx
+    testl %ecx, %ecx
+    jz .Lboot_stack_e820_reject
+    cmpl $32, %ecx
+    ja .Lboot_stack_e820_reject
+    movl $0x1000, %esi
+    xorl %ebp, %ebp               /* found one full enabled RAM interval */
+.Lboot_stack_e820_next:
+    movl 4(%esi), %eax            /* base high */
+    testl %eax, %eax
+    jnz .Lboot_stack_e820_advance
+    movl 0(%esi), %eax            /* base low */
+    cmpl $0x00140000, %eax
+    jae .Lboot_stack_e820_advance
+    movl 12(%esi), %edx           /* length high */
+    testl %edx, %edx
+    jnz .Lboot_stack_e820_overlap
+    movl 8(%esi), %edx            /* length low */
+    addl %eax, %edx
+    jc .Lboot_stack_e820_overlap
+    cmpl $0x00100000, %edx
+    jbe .Lboot_stack_e820_advance
+.Lboot_stack_e820_overlap:
+    cmpl $1, 16(%esi)             /* E820 type: usable RAM */
+    jne .Lboot_stack_e820_reject
+    testl $1, 20(%esi)            /* extended attributes: enabled */
+    jz .Lboot_stack_e820_reject
+    cmpl $0x00100000, %eax
+    ja .Lboot_stack_e820_advance
+    movl 12(%esi), %edx
+    testl %edx, %edx
+    jnz .Lboot_stack_e820_covered
+    movl 8(%esi), %edx
+    addl %eax, %edx
+    jc .Lboot_stack_e820_covered
+    cmpl $0x00140000, %edx
+    jb .Lboot_stack_e820_advance
+.Lboot_stack_e820_covered:
+    movl $1, %ebp
+.Lboot_stack_e820_advance:
+    addl $24, %esi
+    loop .Lboot_stack_e820_next
+    testl %ebp, %ebp
+    jz .Lboot_stack_e820_reject
+
+    /* E820 validated [0x100000,0x140000); paint its 4-KiB low canary. */
     movl $0x00100000, %edi
     movl $1024, %ecx
     movl $0x51ac7ead, %eax
     rep stosl
+    jmp .Lboot_stack_e820_ok
+.Lboot_stack_e820_reject:
+    movw $0x00e9, %dx
+    movl $.Lboot_stack_e820_reject_text, %esi
+.Lboot_stack_e820_emit:
+    lodsb
+    testb %al, %al
+    jz .Lboot_stack_e820_halt
+    outb %al, %dx
+    jmp .Lboot_stack_e820_emit
+.Lboot_stack_e820_halt:
+    cli
+    hlt
+    jmp .Lboot_stack_e820_halt
+.Lboot_stack_e820_ok:
 
     /* Identity-map the first GiB with supervisor-only 2 MiB pages. */
     movl $__pdpt, %eax
@@ -456,3 +524,7 @@ isr_stub_table:
     .rept 127
     .quad isr_unexpected
     .endr
+
+.section .rodata.boot_stack,"a",@progbits
+.Lboot_stack_e820_reject_text:
+    .asciz "NORTHSTAR_BOOT_STACK_E820_REJECT\r\n"

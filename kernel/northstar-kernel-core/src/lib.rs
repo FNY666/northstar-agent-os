@@ -907,7 +907,9 @@ impl Kernel {
     /// Architecture glue uses this only to schedule the waiter at that tick.
     pub fn has_ready_timed_child_wait(&self) -> bool {
         (0..MAX_TASKS).any(|slot| {
-            self.child_wait_timeout_pending[slot]
+            // Keep the timed target until replay consumes either timeout or
+            // terminal status. That includes a child exit before its deadline.
+            self.child_wait_targets[slot].is_some()
                 && self.tasks[slot].is_some_and(|task| task.state == TaskState::Ready)
         })
     }
@@ -1965,9 +1967,18 @@ impl Kernel {
             }
         }
         self.waiting_for_child[parent_slot] = None;
-        self.child_wait_targets[parent_slot] = None;
-        self.child_wait_deadlines[parent_slot] = None;
-        self.child_wait_timeout_pending[parent_slot] = false;
+        let timed_wait_matches = self.child_wait_targets[parent_slot] == Some(child_task_id);
+        if timed_wait_matches {
+            // The parent is Ready but the saved trap still has to replay the
+            // timed wait to collect the terminal record. Keep the target as a
+            // scheduling hint until that result is consumed.
+            self.child_wait_deadlines[parent_slot] = None;
+            self.child_wait_timeout_pending[parent_slot] = false;
+        } else {
+            self.child_wait_targets[parent_slot] = None;
+            self.child_wait_deadlines[parent_slot] = None;
+            self.child_wait_timeout_pending[parent_slot] = false;
+        }
     }
 
     fn task_slot(&self, task_id: TaskId) -> Option<usize> {
@@ -4908,6 +4919,42 @@ mod tests {
         assert_eq!(
             kernel.dispatch(ctxt, bounded_wait(child, 0)),
             Err(KernelError::TaskNotFound)
+        );
+    }
+
+    #[test]
+    fn bounded_wait_child_exit_before_deadline_keeps_ready_waiter_schedulable() {
+        let mut kernel = Kernel::boot();
+        let parent = create_running_root_service(&mut kernel);
+        let child = spawn_wait_child(&mut kernel, parent);
+        let parent_context = SyscallContext::from_kernel_current_task(parent);
+        assert_eq!(
+            kernel.dispatch(parent_context, bounded_wait(child, 10)),
+            Ok(KernelReply::TaskBlocked(parent))
+        );
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: child }).unwrap();
+        kernel
+            .dispatch(
+                SyscallContext::from_kernel_current_task(child),
+                Syscall::ExitSelf { exit_code: 42 },
+            )
+            .unwrap();
+        assert_eq!(kernel.task_record(parent).unwrap().state, TaskState::Ready);
+        assert!(kernel.has_ready_timed_child_wait());
+
+        dispatch_root(&mut kernel, Syscall::StartTask { task_id: parent }).unwrap();
+        assert!(matches!(
+            kernel.dispatch(parent_context, bounded_wait(child, 10)),
+            Ok(KernelReply::Task(TaskRecord {
+                state: TaskState::Exited,
+                exit_code: Some(42),
+                ..
+            }))
+        ));
+        assert!(!kernel.has_ready_timed_child_wait());
+        assert_eq!(
+            kernel.dispatch(parent_context, Syscall::ReapChild { task_id: child }),
+            Ok(KernelReply::TaskReaped(child))
         );
     }
 

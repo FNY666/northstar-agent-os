@@ -210,19 +210,25 @@ user_entry:
     int $0x80
     cmpq $10, %rax
     jne process_test_fail
-    movq $14, %rax
+    /* Wait for child 9 while child 10 becomes CPU-bound. The child exits
+       before this 500-tick deadline; the ready parent must not be starved. */
+    movq $37, %rax
     movq $9, %rdi
+    movq $500, %rsi
     int $0x80
     cmpq $30, %rax
     jne process_test_fail
-    /* A zero-budget wait can collect an already exited child. */
-    movq $37, %rax
+    cmpq $9, %rdx
+    jne process_test_fail
+    movq $1, %rax
+    movq $97, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne process_test_fail
+    movq $14, %rax
     movq $10, %rdi
-    xorq %rsi, %rsi
     int $0x80
     cmpq $31, %rax
-    jne process_test_fail
-    cmpq $10, %rdx
     jne process_test_fail
 
     /* Keep IRQ0 available outside the measured four-slot round robin. */
@@ -264,6 +270,13 @@ user_entry:
     cmpq $-110, %rax
     jne process_test_fail
     testq %rdx, %rdx
+    jne process_test_fail
+    /* Simulate PIT ticks deferred during an ATA host wait. The next syscall
+       must sync them before arming a fresh three-tick deadline. */
+    movq $1, %rax
+    movq $95, %rdi
+    int $0x80
+    testq %rax, %rax
     jne process_test_fail
     movq $37, %rax
     movq $11, %rdi

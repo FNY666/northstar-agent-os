@@ -395,8 +395,20 @@ static mut OBSERVED_USER_FAULT: bool = false;
 static mut OBSERVED_ELF_PTE_VALID_ACCESS: bool = false;
 #[cfg(northstar_elf_page_permissions_test)]
 static mut OBSERVED_ELF_PERMISSION_FAULT_MASK: u8 = 0;
-static mut OBSERVED_TIMER_TICKS: u32 = 0;
-static mut KERNEL_TIMER_TICKS_SYNCED: u32 = 0;
+#[cfg(northstar_fat16_process_test)]
+static mut OBSERVED_WAIT_DEFERRED_INJECTED: bool = false;
+#[cfg(northstar_fat16_process_test)]
+static mut OBSERVED_WAIT_START_SET: bool = false;
+#[cfg(northstar_fat16_process_test)]
+static mut OBSERVED_WAIT_START_TICK: u64 = 0;
+#[cfg(northstar_fat16_process_test)]
+static mut OBSERVED_WAIT_BUDGET_VALID: bool = false;
+#[cfg(northstar_fat16_process_test)]
+static mut OBSERVED_TIMED_WAIT_SIBLING_RUNNING: bool = false;
+#[cfg(northstar_fat16_process_test)]
+static mut OBSERVED_EARLY_WAIT_TERMINAL: bool = false;
+static mut OBSERVED_TIMER_TICKS: u64 = 0;
+static mut KERNEL_TIMER_TICKS_SYNCED: u64 = 0;
 static mut OBSERVED_TIMER_PREEMPTIONS: u32 = 0;
 static mut OBSERVED_TIMER_A_DONE: bool = false;
 static mut OBSERVED_TIMER_B_DONE: bool = false;
@@ -1032,7 +1044,7 @@ fn current_id() -> u32 {
     unsafe { addr_of!(CURRENT_TASK_ID).read() }
 }
 
-pub(crate) fn monotonic_timer_ticks() -> u32 {
+pub(crate) fn monotonic_timer_ticks() -> u64 {
     unsafe { addr_of!(OBSERVED_TIMER_TICKS).read() }
 }
 
@@ -3757,6 +3769,7 @@ mod four_pit {
     static mut TURNS: u32 = 0;
     static mut CHECKED: u8 = 0;
     static mut TIMED_WAIT_RELEASED: bool = false;
+    static mut EARLY_SIBLING_RELEASED: bool = false;
 
     pub(super) fn report(slot: usize, marker: u64) -> i64 {
         let bit = 1u8 << slot;
@@ -3788,6 +3801,17 @@ mod four_pit {
                         0
                     }
                 }
+                97 if current_id() == 2 => {
+                    EARLY_SIBLING_RELEASED = true;
+                    0
+                }
+                97 if EARLY_SIBLING_RELEASED => 1,
+                97 => 0,
+                98 if current_id() == 10 => {
+                    addr_of_mut!(super::OBSERVED_TIMED_WAIT_SIBLING_RUNNING).write(true);
+                    serial_write(b"NORTHSTAR_TIMED_WAIT_SIBLING_RUNNING task=10\r\n");
+                    0
+                }
                 _ => -1,
             }
         }
@@ -3801,10 +3825,6 @@ mod four_pit {
 
     pub(super) fn switched(from: usize, to: usize) {
         unsafe {
-            // Ignore later cooperative switches after the measured eight turns.
-            if TURNS >= 8 {
-                return;
-            }
             // Ignore later cooperative switches after the measured eight turns.
             if TURNS >= 8 {
                 return;
@@ -3834,7 +3854,21 @@ mod four_pit {
 
 fn emit_marker(task_index: usize, marker: u64) -> i64 {
     #[cfg(northstar_fat16_process_test)]
-    if (90..=94).contains(&marker) {
+    if task_index == 0 && marker == 95 {
+        unsafe {
+            // Model two PIT ticks deferred during an ATA host wait, just below
+            // the former u32 saturation boundary. The next syscall must sync
+            // them before arming its deadline, then later ticks must cross it.
+            let observed = u32::MAX as u64;
+            addr_of_mut!(OBSERVED_TIMER_TICKS).write(observed);
+            addr_of_mut!(KERNEL_TIMER_TICKS_SYNCED).write(observed - 2);
+            addr_of_mut!(OBSERVED_WAIT_DEFERRED_INJECTED).write(true);
+        }
+        serial_write(b"NORTHSTAR_WAIT_DEFERRED_TICKS_INJECTED count=2 near_u32_limit=1\r\n");
+        return 0;
+    }
+    #[cfg(northstar_fat16_process_test)]
+    if (90..=94).contains(&marker) || matches!(marker, 97 | 98) {
         return four_pit::report(task_index, marker);
     }
     match (task_index, marker) {
@@ -4734,7 +4768,7 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         if !unsafe { addr_of!(OBSERVED_IDLE_TICK).read() } {
             unsafe { addr_of_mut!(OBSERVED_IDLE_TICK).write(true) };
             serial_write(b"NORTHSTAR_IDLE_PIT_TICK tick=");
-            serial_write_u32(ticks);
+            serial_write_u32(ticks.min(u32::MAX as u64) as u32);
             serial_write(b" woken=");
             serial_write_u32(woken as u32);
             serial_write(b"\r\n");
@@ -4748,7 +4782,7 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
                 serial_write(b"NORTHSTAR_IDLE_WAKE_EVENT source=PIT task=");
                 serial_write_u32(runtime.task_id.get());
                 serial_write(b" tick=");
-                serial_write_u32(ticks);
+                serial_write_u32(ticks.min(u32::MAX as u64) as u32);
                 serial_write(b"\r\n");
             }
             serial_write(b"NORTHSTAR_IDLE_SCHED_SWITCH from=kernel_idle to_task=");
@@ -4815,7 +4849,7 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         serial_write(b" to=");
         serial_write_u32(selected.task_id.get());
         serial_write(b" tick=");
-        serial_write_u32(ticks);
+        serial_write_u32(ticks.min(u32::MAX as u64) as u32);
         serial_write(b"\r\n");
     }
     selected.saved_frame
@@ -4824,6 +4858,9 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
 // A duplicate syscall number would silently shadow a later ABI arm.
 #[deny(unreachable_patterns)]
 fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
+    // Flush PIT ticks deferred during host ATA waits before applying any user
+    // syscall, so new deadlines and terminal events see the current clock.
+    let _ = sync_kernel_timer_ticks();
     let index = current_index();
     #[cfg(northstar_fat16_boot)]
     reap_inactive_orphans(unsafe { kernel_mut() }, index);
@@ -5696,6 +5733,16 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 frame.rax = ABI_INVALID_ARGUMENT as u64; frame.rdx = 0;
                 return frame as *mut TrapFrame;
             }
+            #[cfg(northstar_fat16_process_test)]
+            if task_id == 2 && child_raw == 11 && frame.rsi == 3 {
+                unsafe {
+                    if !addr_of!(OBSERVED_WAIT_START_SET).read() {
+                        addr_of_mut!(OBSERVED_WAIT_START_TICK)
+                            .write(addr_of!(OBSERVED_TIMER_TICKS).read());
+                        addr_of_mut!(OBSERVED_WAIT_START_SET).write(true);
+                    }
+                }
+            }
             let result = {
                 let kernel = unsafe { kernel_mut() };
                 task_id_from_raw(kernel, child_raw).map(|child_task_id|
@@ -5705,6 +5752,12 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             };
             match result {
                 Some(Ok(KernelReply::TaskBlocked(_))) => {
+                    #[cfg(northstar_fat16_process_test)]
+                    if task_id == 2 && child_raw == 9 {
+                        serial_write(b"NORTHSTAR_WAIT_BLOCKED parent=2 child=9 budget_ticks=");
+                        serial_write_u32(frame.rsi as u32);
+                        serial_write(b"\r\n");
+                    }
                     #[cfg(northstar_fat16_process_test)]
                     if task_id == 2 && child_raw == 11 {
                         serial_write(b"NORTHSTAR_WAIT_BLOCKED parent=2 child=11 budget_ticks=");
@@ -5720,6 +5773,26 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 }
                 Some(Ok(KernelReply::ChildWaitTimedOut(_))) => {
                     #[cfg(northstar_fat16_process_test)]
+                    if task_id == 2 && child_raw == 11 && frame.rsi == 3 {
+                        let elapsed = unsafe {
+                            addr_of!(OBSERVED_TIMER_TICKS).read()
+                                .saturating_sub(addr_of!(OBSERVED_WAIT_START_TICK).read())
+                        };
+                        let crossed_old_limit = unsafe {
+                            addr_of!(OBSERVED_TIMER_TICKS).read() > u32::MAX as u64
+                        };
+                        if elapsed < 3 || !crossed_old_limit {
+                            serial_write(b"NORTHSTAR_KERNEL_FAIL timed_wait_deadline_shortened elapsed=");
+                            serial_write_u32(elapsed.min(u32::MAX as u64) as u32);
+                            serial_write(b" crossed_u32=");
+                            serial_write_byte(if crossed_old_limit { b'1' } else { b'0' });
+                            serial_write(b"\r\n");
+                            exit_qemu(0x11);
+                        }
+                        unsafe { addr_of_mut!(OBSERVED_WAIT_BUDGET_VALID).write(true) };
+                        serial_write(b"NORTHSTAR_WAIT_BUDGET_OK requested=3 elapsed_ge_budget=1 u64_crossed_u32=1\r\n");
+                    }
+                    #[cfg(northstar_fat16_process_test)]
                     if task_id == 2 && child_raw == 11 {
                         serial_write(b"NORTHSTAR_WAIT_TIMEOUT parent=2 child=11 budget_ticks=");
                         serial_write_u32(frame.rsi as u32);
@@ -5729,6 +5802,15 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                     frame as *mut TrapFrame
                 }
                 Some(Ok(KernelReply::Task(child_record))) => {
+                    #[cfg(northstar_fat16_process_test)]
+                    if task_id == 2 && child_raw == 9 {
+                        if !unsafe { addr_of!(OBSERVED_TIMED_WAIT_SIBLING_RUNNING).read() } {
+                            serial_write(b"NORTHSTAR_KERNEL_FAIL timed_wait_sibling_was_not_running\r\n");
+                            exit_qemu(0x11);
+                        }
+                        unsafe { addr_of_mut!(OBSERVED_EARLY_WAIT_TERMINAL).write(true) };
+                        serial_write(b"NORTHSTAR_WAIT_EARLY_TERMINAL parent=2 child=9 child_id=9 status=0x000000000000001e\r\n");
+                    }
                     #[cfg(northstar_fat16_process_test)]
                     if task_id == 2 && child_raw == 11 {
                         serial_write(b"NORTHSTAR_WAIT_TERMINAL parent=2 child=11 child_id=");
@@ -5791,6 +5873,7 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
 }
 
 fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
+    let _ = sync_kernel_timer_ticks();
     let task_id = current_id();
     if !matches!(frame.vector, 6 | 13 | 14) {
         serial_write(b"NORTHSTAR_KERNEL_EXCEPTION invalid_user_fault_dispatch vector=");
@@ -6262,7 +6345,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
     // With IRQ0 masked the second child exits before the parent resumes.
     let wait_blocked = parent_waited_child_ids.into_iter().all(|raw_id| {
         audit_contains(kernel, Operation::WaitChild, parent_id.get(), Some(raw_id),
-                       Outcome::Blocked) == (raw_id != 10 && raw_id != 5)
+                       Outcome::Blocked) == (raw_id != 5)
     });
     let orphan_clean = kernel.lookup_task_id(13).is_none()
         && audit_contains(kernel, Operation::FaultSelf, 13, Some(13), Outcome::Success)
@@ -6296,6 +6379,10 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let timed_receive_expired = audit_contains(
         kernel, Operation::ReceiveMessage, 11, Some(11), Outcome::Blocked,
     ) && audit_contains(kernel, Operation::ReceiveMessage, 11, Some(11), Outcome::TimedOut);
+    let early_timed_wait_blocked = audit_contains(kernel, Operation::WaitChild,
+        parent_id.get(), Some(9), Outcome::Blocked);
+    let early_timed_wait_completed = audit_contains(kernel, Operation::WaitChild,
+        parent_id.get(), Some(9), Outcome::Success);
     let timed_wait_blocked = audit_contains(kernel, Operation::WaitChild,
         parent_id.get(), Some(11), Outcome::Blocked);
     let timed_wait_expired = audit_contains(kernel, Operation::WaitChild,
@@ -6343,9 +6430,15 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && all_reap_audits_parent_scoped
         && orphan_clean
         && timed_receive_expired
+        && early_timed_wait_blocked
+        && early_timed_wait_completed
+        && unsafe { addr_of!(OBSERVED_EARLY_WAIT_TERMINAL).read() }
+        && unsafe { addr_of!(OBSERVED_TIMED_WAIT_SIBLING_RUNNING).read() }
         && timed_wait_blocked
         && timed_wait_expired
         && timed_child_exited_after_timeout
+        && unsafe { addr_of!(OBSERVED_WAIT_DEFERRED_INJECTED).read() }
+        && unsafe { addr_of!(OBSERVED_WAIT_BUDGET_VALID).read() }
         && normal_child_exits
         && fault_child_faulted
         && raw_create_denied
@@ -6355,8 +6448,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && unsafe { addr_of!(OBSERVED_RING3_MASK).read() == 3 }
         && unsafe { addr_of!(OBSERVED_SWITCHES).read() >= 3 };
     if all_observed {
-        serial_write(b"NORTHSTAR_PROCESS_IPC_OK root_send_denied=1 root_receive_denied=1 agent_send=1 agent_receive=1 receive_block_wake=1 timed_receive=1 deadline_ticks=2 timed_child_wait=1 wait_timeout_ticks=3 child_survived=1 payload=1 sender=1 restricted_principal=1 principals_reaped=1\r\n");
-        serial_write(b"NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7,8,9,10,11,12,13 parent_principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 concurrent_children=2 agent_children=4 ipc=send_receive_block_wake timed_receive=deadline_ticks_2 timed_child_wait=deadline_ticks_3 child_exit_after_timeout=1 root_ipc_denied=2 wait_blocking=7 wait_immediate=2 exit=8 fault=2 root_reaped=1 parent_reaped=9 frames_restored=1\r\n");
+        serial_write(b"NORTHSTAR_PROCESS_IPC_OK root_send_denied=1 root_receive_denied=1 agent_send=1 agent_receive=1 receive_block_wake=1 timed_receive=1 deadline_ticks=2 timed_child_wait=1 wait_timeout_ticks=3 deferred_tick_sync=1 u64_monotonic=1 early_child_completion=1 cpu_sibling=1 child_survived=1 payload=1 sender=1 restricted_principal=1 principals_reaped=1\r\n");
+        serial_write(b"NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7,8,9,10,11,12,13 parent_principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 concurrent_children=2 agent_children=4 ipc=send_receive_block_wake timed_receive=deadline_ticks_2 timed_child_wait=deadline_ticks_3 child_exit_after_timeout=1 root_ipc_denied=2 wait_blocking=8 wait_immediate=1 exit=8 fault=2 root_reaped=1 parent_reaped=9 frames_restored=1\r\n");
         serial_write(b"NORTHSTAR_PROCESS_SPAWN_OK root_identity_inherited=1 raw_create_kernel_owned=1 direct_parent_wait=1 exit_fault_cleanup=1 runtime_slots=4 concurrent_child_slots=2 agent_ipc_capabilities=least_privilege principal_reap=1 slot_reuse=1 address_spaces_private=1 fd_tables_private=1\r\n");
         exit_qemu(0x10);
     }
@@ -7135,7 +7228,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && core_preemptions >= 2;
     if all_observed {
         serial_write(b"NORTHSTAR_TIMER_SCHEDULER_EVIDENCE ticks=");
-        serial_write_u32(ticks);
+        serial_write_u32(ticks.min(u32::MAX as u64) as u32);
         serial_write(b" timer_preemptions=");
         serial_write_u32(preemptions);
         serial_write(b" core_preemptions=");
@@ -7144,7 +7237,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL timer_final_invariant_check ticks=");
-    serial_write_u32(ticks);
+    serial_write_u32(ticks.min(u32::MAX as u64) as u32);
     serial_write(b" preemptions=");
     serial_write_u32(preemptions);
     serial_write(b"\r\n");
@@ -7446,7 +7539,7 @@ fn run_ata_pio_boot_test(probe: Result<DeviceInfo, AtaError>) -> ! {
                     serial_write(b" polls=");
                     serial_write_u32(polls);
                     serial_write(b" pit_ticks=");
-                    serial_write_u32(monotonic_timer_ticks());
+                    serial_write_u32(monotonic_timer_ticks().min(u32::MAX as u64) as u32);
                     serial_write(b" deadline_enforced=1 lock_held=1\r\n");
                     serial_write(b"NORTHSTAR_ATA_PIO_TEST_OK phase=permanent_busy\r\n");
                     exit_qemu(0x10)

@@ -175,6 +175,23 @@ child_ipc:
     int $0x80
     testq %rax, %rax
     jne child_fail
+    movq $2, %rax
+    int $0x80
+    testq %rax, %rax
+    jne child_fail
+    movq $1, %rax
+    movq $98, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne child_fail
+.Ltimed_wait_sibling_busy:
+    movq $1, %rax
+    movq $97, %rdi
+    int $0x80
+    testq %rax, %rax
+    jz .Ltimed_wait_sibling_busy
+    cmpq $1, %rax
+    jne child_fail
     movq $3, %rax
     movq $31, %rdi
     int $0x80

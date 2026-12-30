@@ -71,7 +71,7 @@ FAT16 启动模式提供 CPL3 文件 syscall：`RAX=10` 的只读 `open` 接收 
 
 FAT16 task ABI `RAX=36` 是有界 IPC receive，`RDI=timeout_ticks`（基于内核单调 PIT tick）。已有消息优先返回 payload/发送者/sequence 到 `RAX`/`RDX`/`RCX`；空队列且 timeout 为 0 时立即返回 `ETIMEDOUT=-110`，timeout 大于 0 时阻塞等待。任务恢复后应重试同一 syscall：有消息返回消息，deadline 到期返回 `ETIMEDOUT=-110`；重试不会重置原 deadline。若 deadline 到期后才到达消息，超时结果先返回，消息仍保留在 mailbox。`tests/run-fat16-process-spawn-qemu.sh` 由 task 11 实测 2-tick timeout，并同时验证 parent wait/reap 与 orphan cleanup。
 
-FAT16 task ABI `RAX=37` 是 direct-child 有界 wait：`RDI=child_id`，`RSI=timeout_ticks`。零预算轮询可等待状态；正预算在 PIT tick deadline 阻塞。deadline 到期返回 `ETIMEDOUT=-110` 并以 `RDX=0` 区分 child 状态；child 已结束时返回 signed exit status 于 `RAX`、child ID 于 `RDX`，并由父任务走 `ReapChild` 回收。timeout 不终止/回收 child，下一次 wait 仍可取得其状态。进程 QEMU 场景验证 task 11 在 3 ticks 超时后继续运行，最终以 exit status `-110` 被后续 wait/reap。
+FAT16 task ABI `RAX=37` 是 direct-child 有界 wait：`RDI=child_id`，`RSI=timeout_ticks`。零预算轮询可等待状态；正预算在 PIT tick deadline 阻塞。deadline 到期返回 `ETIMEDOUT=-110` 并以 `RDX=0` 区分 child 状态；child 已结束时返回 signed exit status 于 `RAX`、child ID 于 `RDX`，syscall 37 在返回终态时内部以 `ReapChild` 自动回收 child；用户态无需也不应再次调用 `ReapChild`。timeout 不终止/回收 child，下一次 wait 仍可取得其状态。时间单位是内核 PIT ticks，不承诺纳秒级墙钟精度。进程 QEMU 场景验证 task 11 在 3 ticks 超时后继续运行，最终以 exit status `-110` 被后续 wait/reap。
 
 `tests/run-process-lifecycle-qemu.sh` 由 OS root 在内核启动流程中创建一个不可信 CPL3 child。child ELF 在构建时生成并作为内核预载模块嵌入，再经同一 ELF64 loader 校验；这不是从文件系统读取的运行时动态加载。child 获得独立 CR3、用户栈、内核栈、私有页和单调递增的 task ID；QEMU 验证它实际运行于 CPL3、用户态创建 `SystemService` 被拒、退出时 mailbox 清空。root 在切出 child 后清除页表映射和资源，再 reap 并复用第一个 child slot，随后启动 replacement 并再次验证退出/回收。此测试构建有 4 个 runtime user slots：两个既有回归任务和两个可复用 child slot，此场景仅使用其中一个子槽；不是通用多进程或文件系统执行环境。
 
