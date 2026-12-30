@@ -2339,9 +2339,6 @@ fn handle_fs_truncate(index: usize, descriptor: u64, requested: u64) -> i64 {
     if !descriptor_entry.writable {
         return ABI_NOT_WRITABLE;
     }
-    if new_size > descriptor_entry.file.len() {
-        return ABI_UNSUPPORTED;
-    }
     let sector_count = unsafe { addr_of!(FAT16_DEVICE_SECTORS).read() };
     if sector_count == 0 {
         return ABI_IO_ERROR;
@@ -3946,6 +3943,12 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
                 addr_of_mut!(OBSERVED_FS_TRUNCATE).write(true);
             }
             serial_write(b"NORTHSTAR_FS_TRUNCATE_COLD_OK task=2 file=NEW.TXT size=17 exact=1 released_tail_clusters_persisted=1 reuse_persisted=1\r\n");
+            0
+        }
+        #[cfg(northstar_fat16_user_abi_test)]
+        (0, 75) => {
+            unsafe { addr_of_mut!(OBSERVED_FS_TRUNCATE).write(true) };
+            serial_write(b"NORTHSTAR_FS_TRUNCATE_EXTEND_OK task=2 old_size=17 new_size=557 allocated_clusters=1 zero_fill_bytes=540 readback_zero=1 persisted=1\r\n");
             0
         }
         #[cfg(northstar_fat16_user_abi_test)]

@@ -159,6 +159,7 @@ NORTHSTAR_FS_PWRITE_OK task=2 fd=1 offset=0 bytes=17 preserved_offset=0 invalid_
 NORTHSTAR_FS_OPEN_WRITABLE_OK task=2 fd=1 writable=1 persisted=1 bad_address=1 invalid_path=1
 NORTHSTAR_FS_OPEN_WRITABLE_APPEND_OK task=2 fd=1 seek=44 bytes=1 persisted=1
 NORTHSTAR_FS_TRUNCATE_OK task=2 fd=1 old_size=45 new_size=17 released_tail_clusters=0 offset_clamped=1 persisted=1
+NORTHSTAR_FS_TRUNCATE_EXTEND_OK task=2 old_size=17 new_size=557 allocated_clusters=1 zero_fill_bytes=540 readback_zero=1 persisted=1
 NORTHSTAR_FS_TRUNCATE_CROSS_CLUSTER_OK task=2 old_size=557 new_size=17 released_tail_clusters=1 fat_eoc=1 reused_cluster=1 persisted=1
 NORTHSTAR_FS_USER_READ_OK task=2 file=PROBE.TXT bytes=40 eof=1 descriptor_close=1 bounds=1 errors=1
 NORTHSTAR_FS_SEEK_OK task=2 fd=0 offset=0 reread=40 bounded=1

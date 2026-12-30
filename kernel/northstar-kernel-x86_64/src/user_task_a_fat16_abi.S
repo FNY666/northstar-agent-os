@@ -419,6 +419,12 @@ user_a_list_marker_done:
     movq $1, %rax
     movq $64, %rdi
     int $0x80
+    movq $35, %rax
+    movq $1, %rdi
+    movq $557, %rsi
+    int $0x80
+    cmpq $557, %rax
+    jne user_a_unexpected_return
     movq $12, %rax
     movq $1, %rdi
     int $0x80
@@ -429,18 +435,70 @@ user_a_list_marker_done:
     int $0x80
     cmpq $1, %rax
     jne user_a_unexpected_return
+    movq $31, %rax
+    movq $1, %rdi
+    leaq user_stat(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    cmpq $557, user_stat(%rip)
+    jne user_a_unexpected_return
+    movq $30, %rax
+    movq $1, %rdi
+    movq $17, %rsi
+    int $0x80
+    cmpq $17, %rax
+    jne user_a_unexpected_return
+    movq $8, %r8
+user_a_check_zero_chunk:
     movq $11, %rax
     movq $1, %rdi
     leaq user_buffer(%rip), %rsi
-    movq $truncate_text_len, %rdx
+    movq $64, %rdx
     int $0x80
-    cmpq $truncate_text_len, %rax
+    cmpq $64, %rax
     jne user_a_unexpected_return
     leaq user_buffer(%rip), %rdi
-    leaq truncate_text(%rip), %rsi
-    movq $truncate_text_len, %rcx
+    xorq %rax, %rax
+    movq $64, %rcx
     cld
-    repe cmpsb
+    repe scasb
+    jne user_a_unexpected_return
+    decq %r8
+    jnz user_a_check_zero_chunk
+    movq $11, %rax
+    movq $1, %rdi
+    leaq user_buffer(%rip), %rsi
+    movq $28, %rdx
+    int $0x80
+    cmpq $28, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    xorq %rax, %rax
+    movq $28, %rcx
+    cld
+    repe scasb
+    jne user_a_unexpected_return
+    movq $12, %rax
+    movq $1, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $34, %rax
+    leaq write_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movq $1, %rax
+    movq $75, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $35, %rax
+    movq $1, %rdi
+    movq $17, %rsi
+    int $0x80
+    cmpq $17, %rax
     jne user_a_unexpected_return
     movq $12, %rax
     movq $1, %rdi
