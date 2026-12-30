@@ -15,14 +15,15 @@ for tool in "$QEMU" timeout as ld readelf python3; do
 done
 
 as --64 "$ROOT/src/user_task_static_pie.S" -o "$BUILD_DIR/user-task-static-pie.o"
-ld -m elf_x86_64 -pie --no-dynamic-linker -z max-page-size=0x1000 \
+ld -m elf_x86_64 -pie --no-dynamic-linker -z relro \
+  -z common-page-size=0x1000 -z max-page-size=0x1000 \
   -T "$ROOT/user_elf_static_pie.ld" --build-id=none \
   -o "$BUILD_DIR/northstar-static-pie.elf" "$BUILD_DIR/user-task-static-pie.o"
 
 # GNU ld emits process-loader tags irrelevant to this no-interpreter test image.
 # Keep the four tags the kernel profile consumes, preserve its RELA table, and
 # replace all other dynamic entries with canonical DT_NULL padding.
-python3 - "$BUILD_DIR/northstar-static-pie.elf" <<'PY'
+python3 - "$BUILD_DIR/northstar-static-pie.elf" "$BUILD_DIR/relro-target-vaddr" <<'PY'
 from pathlib import Path
 import struct
 import sys
@@ -37,6 +38,7 @@ phoff = struct.unpack_from("<Q", image, 32)[0]
 phentsize, phnum = struct.unpack_from("<HH", image, 54)
 loads = []
 dynamics = []
+relros = []
 for index in range(phnum):
     at = phoff + index * phentsize
     kind, flags = struct.unpack_from("<II", image, at)
@@ -48,10 +50,12 @@ for index in range(phnum):
         loads.append((offset, vaddr, filesz, memsz, flags))
     elif kind == 2:
         dynamics.append((offset, vaddr, filesz, memsz))
+    elif kind == 0x6474e552:
+        relros.append((offset, vaddr, filesz, memsz))
     elif kind not in (0,):
         raise SystemExit(f"unsupported fixture program header type {kind}")
-if len(loads) != 2 or len(dynamics) != 1:
-    raise SystemExit(f"unexpected fixture PHDR profile: loads={len(loads)} dynamic={len(dynamics)}")
+if len(loads) != 2 or len(dynamics) != 1 or len(relros) != 1:
+    raise SystemExit(f"unexpected fixture PHDR profile: loads={len(loads)} dynamic={len(dynamics)} relro={len(relros)}")
 loads.sort(key=lambda item: item[1])
 dyn_offset, dyn_vaddr, dyn_filesz, dyn_memsz = dynamics[0]
 if dyn_filesz == 0 or dyn_filesz % 16 or dyn_filesz > dyn_memsz:
@@ -85,6 +89,50 @@ if r_info != 8 or addend <= 0:
 target_load = next((item for item in loads if item[1] <= r_offset and r_offset + 8 <= item[1] + item[3]), None)
 if target_load is None or not (target_load[4] & 2) or target_load[4] & 1:
     raise SystemExit("relative relocation target is not writable and non-executable")
+relro_offset, relro_vaddr, relro_filesz, relro_memsz = relros[0]
+relro_end = relro_vaddr + relro_memsz
+if relro_vaddr & 0xfff or relro_end & 0xfff or relro_memsz != 0x1000:
+    raise SystemExit(f"RELRO must cover exactly one page with aligned boundaries: {relros[0]}")
+if not (relro_vaddr <= r_offset and r_offset + 8 <= relro_end):
+    raise SystemExit("RELRO page does not cover the relocation target")
+relro_load = next((item for item in loads if item[1] <= relro_vaddr and relro_end <= item[1] + item[3]), None)
+if relro_load is None or relro_load[4] & 3 != 2:
+    raise SystemExit("RELRO page is not contained in a single RW, non-executable PT_LOAD")
+relro_expected_offset = relro_load[0] + (relro_vaddr - relro_load[1])
+if relro_offset != relro_expected_offset or relro_filesz > relro_memsz:
+    raise SystemExit("RELRO file range is inconsistent with its PT_LOAD")
+if relro_offset + relro_filesz > len(image):
+    raise SystemExit("RELRO file range is past end of file")
+
+# Resolve the two fixture symbols from .symtab and require the relocation slot
+# to be the actual RELRO target, with the ordinary RW probe on the next page.
+shoff = struct.unpack_from("<Q", image, 40)[0]
+shentsize, shnum = struct.unpack_from("<HH", image, 58)
+symbols = {}
+for section_index in range(shnum):
+    section_at = shoff + section_index * shentsize
+    section_type = struct.unpack_from("<I", image, section_at + 4)[0]
+    if section_type != 2:  # SHT_SYMTAB
+        continue
+    symbol_offset, symbol_size = struct.unpack_from("<QQ", image, section_at + 24)
+    string_section_index = struct.unpack_from("<I", image, section_at + 40)[0]
+    symbol_entry_size = struct.unpack_from("<Q", image, section_at + 56)[0]
+    string_section_at = shoff + string_section_index * shentsize
+    string_offset, string_size = struct.unpack_from("<QQ", image, string_section_at + 24)
+    strings = image[string_offset:string_offset + string_size]
+    for symbol_at in range(symbol_offset, symbol_offset + symbol_size, symbol_entry_size):
+        name_offset = struct.unpack_from("<I", image, symbol_at)[0]
+        if name_offset >= len(strings):
+            continue
+        name_end = strings.find(b"\0", name_offset)
+        name = strings[name_offset:name_end].decode("ascii", "replace")
+        value = struct.unpack_from("<Q", image, symbol_at + 8)[0]
+        if name in ("static_pie_reloc_slot", "user_data_probe"):
+            symbols[name] = value
+if symbols.get("static_pie_reloc_slot") != r_offset:
+    raise SystemExit(f"RELATIVE target is not static_pie_reloc_slot: target={r_offset:#x} symbols={symbols}")
+if symbols.get("user_data_probe", 0) // 0x1000 != relro_end // 0x1000:
+    raise SystemExit(f"ordinary RW probe is not on the page after RELRO: {symbols}")
 entry = struct.unpack_from("<Q", image, 24)[0]
 if not any(flags & 1 and vaddr <= entry < vaddr + filesz for _off, vaddr, filesz, _memsz, flags in loads):
     raise SystemExit("fixture entry is not file-backed executable")
@@ -93,11 +141,12 @@ entries.extend([(0, 0)] * (dyn_filesz // 16 - len(entries)))
 for index, item in enumerate(entries):
     struct.pack_into("<QQ", image, dyn_offset + index * 16, *item)
 path.write_bytes(image)
-print(f"Static PIE fixture profile: ET_DYN, PT_LOAD={len(loads)} (RX/RW, W^X-free), PT_DYNAMIC={dyn_filesz} bytes, one symbol-zero R_X86_64_RELATIVE at {r_offset:#x} with addend {addend:#x}")
+Path(sys.argv[2]).write_text(f"0x{0x40000000 + r_offset:016x}\n")
+print(f"Static PIE fixture profile: ET_DYN, PT_LOAD={len(loads)} (RX/RW, W^X-free), PT_DYNAMIC={dyn_filesz} bytes, PT_GNU_RELRO={relro_vaddr:#x}-{relro_end:#x}, one symbol-zero R_X86_64_RELATIVE at {r_offset:#x} with addend {addend:#x}; adjacent RW probe={symbols['user_data_probe']:#x}")
 PY
 
 readelf -h "$BUILD_DIR/northstar-static-pie.elf" | grep -E 'Type:[[:space:]]+DYN'
-readelf -lW "$BUILD_DIR/northstar-static-pie.elf" | grep -E 'LOAD|DYNAMIC'
+readelf -lW "$BUILD_DIR/northstar-static-pie.elf" | grep -E 'LOAD|DYNAMIC|GNU_RELRO'
 readelf -dW "$BUILD_DIR/northstar-static-pie.elf" | grep -E 'RELA|RELACOUNT|NULL'
 readelf -rW "$BUILD_DIR/northstar-static-pie.elf" | grep -F 'R_X86_64_RELATIVE'
 
@@ -127,6 +176,16 @@ if [ "$status" -ne 33 ]; then
   echo "QEMU exited with status $status (expected 33 from successful static-PIE/scheduler assertions)" >&2
   exit 1
 fi
+RELRO_FAULT_ADDR=$(cat "$BUILD_DIR/relro-target-vaddr")
+PFERR_PRESENT_WRITE_USER=0x0000000000000007
+if ! grep -Fq "NORTHSTAR_USER_PAGE_FAULT task=2 addr=$RELRO_FAULT_ADDR error=$PFERR_PRESENT_WRITE_USER" "$SERIAL"; then
+  echo "required RELRO present+write+user page-fault evidence missing at $RELRO_FAULT_ADDR" >&2
+  exit 1
+fi
+if ! grep -Fq "NORTHSTAR_USER_FAULT task=2 cpl=3 vector=14 error=$PFERR_PRESENT_WRITE_USER cr2=$RELRO_FAULT_ADDR disposition=contained" "$SERIAL"; then
+  echo "required RELRO CPL3 containment evidence missing at $RELRO_FAULT_ADDR" >&2
+  exit 1
+fi
 required_markers='NORTHSTAR_ELF_LOAD_OK format=ELF64 type=ET_DYN source=floppy
 NORTHSTAR_STATIC_PIE_RELATIVE_RELOCATION_OK task=2 cpl=3
 NORTHSTAR_CPL3_ENTER task=2 cpl=3
@@ -143,4 +202,4 @@ if grep -Fq 'NORTHSTAR_KERNEL_FAIL' "$SERIAL" || grep -Fq 'NORTHSTAR_KERNEL_PANI
   echo "kernel reported a static-PIE invariant failure" >&2
   exit 1
 fi
-echo "BIOS/QEMU static PIE execution, relative relocation, RW data, W^X-separated mappings, IPC, and fault/scheduler regression passed"
+echo "BIOS/QEMU static PIE execution, relative relocation, page-aligned RELRO write protection, adjacent RW data, IPC, and fault/scheduler regression passed"

@@ -85,6 +85,11 @@ pub enum Error {
     RelocationTargetOutOfRange,
     RelocationValueOutOfRange,
     DuplicateRelocationTarget,
+    DuplicateRelroSegment,
+    InvalidRelroSegment,
+    RelroOutOfRange,
+    RelroTargetNotWritable,
+    RelroUnaligned,
 }
 
 impl Error {
@@ -130,6 +135,11 @@ impl Error {
             Self::RelocationTargetOutOfRange => "RelocationTargetOutOfRange",
             Self::RelocationValueOutOfRange => "RelocationValueOutOfRange",
             Self::DuplicateRelocationTarget => "DuplicateRelocationTarget",
+            Self::DuplicateRelroSegment => "DuplicateRelroSegment",
+            Self::InvalidRelroSegment => "InvalidRelroSegment",
+            Self::RelroOutOfRange => "RelroOutOfRange",
+            Self::RelroTargetNotWritable => "RelroTargetNotWritable",
+            Self::RelroUnaligned => "RelroUnaligned",
         }
     }
 }

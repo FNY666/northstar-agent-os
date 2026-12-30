@@ -448,6 +448,7 @@ mod static_pie_tests {
     const DT_RELAENT: u64 = 9;
     const DT_RELACOUNT: u64 = 0x6fff_fff9;
     const R_X86_64_RELATIVE: u64 = 8;
+    const PT_GNU_RELRO: u32 = 0x6474_e552;
 
     fn dynamic_phdr(offset: u64, vaddr: u64, filesz: u64, memsz: u64) -> Phdr {
         Phdr {
@@ -499,6 +500,21 @@ mod static_pie_tests {
         put_u64(&mut bytes, PIE_RELA_OFFSET + 8, R_X86_64_RELATIVE);
         put_u64(&mut bytes, PIE_RELA_OFFSET + 16, 0x1080);
         put_u64(&mut bytes, PIE_RW_OFFSET + 0x100, 0xfeed_face);
+        bytes
+    }
+
+    fn relro_pie() -> Vec<u8> {
+        let mut bytes = valid_pie();
+        put_u16(&mut bytes, 56, 4);
+        let at = PHDR_OFFSET + 3 * PHDR_SIZE;
+        put_u32(&mut bytes, at, PT_GNU_RELRO);
+        put_u32(&mut bytes, at + 4, PF_R);
+        put_u64(&mut bytes, at + 8, PIE_RW_OFFSET as u64);
+        put_u64(&mut bytes, at + 16, PIE_RW_VADDR);
+        put_u64(&mut bytes, at + 24, PIE_RW_VADDR);
+        put_u64(&mut bytes, at + 32, 0x200);
+        put_u64(&mut bytes, at + 40, 0x1000);
+        put_u64(&mut bytes, at + 48, PAGE_SIZE as u64);
         bytes
     }
 
@@ -557,6 +573,88 @@ mod static_pie_tests {
             u64::from_le_bytes(frames[1][0x100..0x108].try_into().unwrap()),
             0x401080
         );
+    }
+
+    #[test]
+    fn applies_relocation_before_protecting_relro_and_preserves_adjacent_writes() {
+        let bytes = relro_pie();
+        let mut frames = fresh_frames();
+        let loaded = load(&bytes, PIE_WINDOW_START, PIE_WINDOW_END, &mut frames).unwrap();
+
+        assert_eq!(loaded.mappings[1].virtual_address, 0x402000);
+        assert_eq!(loaded.mappings[1].flags, PF_R);
+        assert_eq!(loaded.mappings[2].virtual_address, 0x403000);
+        assert_eq!(loaded.mappings[2].flags, PF_R | PF_W);
+        assert_eq!(
+            u64::from_le_bytes(frames[1][0x100..0x108].try_into().unwrap()),
+            0x400080,
+            "relocation bytes must be committed before RELRO permissions"
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_relro_headers_without_touching_frames() {
+        let mut bytes = relro_pie();
+        let relro_at = PHDR_OFFSET + 3 * PHDR_SIZE;
+        let duplicate_at = PHDR_OFFSET + 4 * PHDR_SIZE;
+        put_u16(&mut bytes, 56, 5);
+        bytes.copy_within(relro_at..relro_at + PHDR_SIZE, duplicate_at);
+        expect_pie_error_unchanged(&bytes, Error::DuplicateRelroSegment);
+    }
+
+    #[test]
+    fn rejects_unaligned_relro_boundaries_without_touching_frames() {
+        let relro_at = PHDR_OFFSET + 3 * PHDR_SIZE;
+
+        let mut unaligned_start = relro_pie();
+        put_u64(&mut unaligned_start, relro_at + 16, PIE_RW_VADDR + 8);
+        expect_pie_error_unchanged(&unaligned_start, Error::RelroUnaligned);
+
+        let mut unaligned_end = relro_pie();
+        put_u64(&mut unaligned_end, relro_at + 40, 0xfff);
+        expect_pie_error_unchanged(&unaligned_end, Error::RelroUnaligned);
+    }
+
+    #[test]
+    fn rejects_relro_outside_one_load_or_over_read_only_memory_without_touching_frames() {
+        let relro_at = PHDR_OFFSET + 3 * PHDR_SIZE;
+
+        let mut outside = relro_pie();
+        put_u64(&mut outside, relro_at + 16, 0x5000);
+        put_u64(&mut outside, relro_at + 24, 0x5000);
+        expect_pie_error_unchanged(&outside, Error::RelroOutOfRange);
+
+        let mut read_only = relro_pie();
+        let text_at = PHDR_OFFSET;
+        put_u64(&mut read_only, text_at + 40, 0x1000);
+        put_u64(&mut read_only, relro_at + 8, PIE_RX_OFFSET as u64);
+        put_u64(&mut read_only, relro_at + 16, PIE_RX_VADDR);
+        put_u64(&mut read_only, relro_at + 24, PIE_RX_VADDR);
+        put_u64(&mut read_only, relro_at + 32, 0x100);
+        expect_pie_error_unchanged(&read_only, Error::RelroTargetNotWritable);
+    }
+
+    #[test]
+    fn rejects_relro_file_range_mismatch_and_invalid_sizes_without_touching_frames() {
+        let relro_at = PHDR_OFFSET + 3 * PHDR_SIZE;
+
+        let mut wrong_file_offset = relro_pie();
+        put_u64(
+            &mut wrong_file_offset,
+            relro_at + 8,
+            PIE_RW_OFFSET as u64 - 8,
+        );
+        expect_pie_error_unchanged(&wrong_file_offset, Error::RelroOutOfRange);
+
+        let mut bad_size = relro_pie();
+        put_u64(&mut bad_size, relro_at + 32, 0x1001);
+        expect_pie_error_unchanged(&bad_size, Error::InvalidRelroSegment);
+
+        let mut overflow = relro_pie();
+        put_u64(&mut overflow, relro_at + 16, u64::MAX - 0xfff);
+        put_u64(&mut overflow, relro_at + 32, 0);
+        put_u64(&mut overflow, relro_at + 40, 0x2000);
+        expect_pie_error_unchanged(&overflow, Error::InvalidRelroSegment);
     }
 
     #[test]

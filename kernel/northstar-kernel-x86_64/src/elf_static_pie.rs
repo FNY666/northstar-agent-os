@@ -8,6 +8,7 @@
 use super::*;
 
 const PT_DYNAMIC: u32 = 2;
+const PT_GNU_RELRO: u32 = 0x6474_e552;
 const MAX_PROGRAM_HEADERS: usize = 64;
 const MAX_DYNAMIC_ENTRIES: usize = 32;
 const MAX_RELA_ENTRIES: usize = 64;
@@ -55,6 +56,14 @@ struct DynamicSegment {
     virtual_address: u64,
     file_size: u64,
     memory_size: u64,
+}
+
+#[derive(Clone, Copy)]
+struct RelroSegment {
+    file_offset: u64,
+    virtual_address: u64,
+    file_size: u64,
+    memory_end: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -319,6 +328,7 @@ pub(super) fn load_static_pie(
     let mut segment_count = 0usize;
     let mut previous_page_start = None;
     let mut dynamic = None;
+    let mut relro = None;
 
     for ph_index in 0..ph_count {
         let ph = ph_offset + ph_index * ph_entry_size;
@@ -363,6 +373,33 @@ pub(super) fn load_static_pie(
                     virtual_address,
                     file_size,
                     memory_size,
+                });
+            }
+            PT_GNU_RELRO => {
+                if relro.is_some() {
+                    return Err(Error::DuplicateRelroSegment);
+                }
+                let file_offset = read_u64(bytes, ph + 8);
+                let virtual_address = read_u64(bytes, ph + 16);
+                let file_size = read_u64(bytes, ph + 32);
+                let memory_size = read_u64(bytes, ph + 40);
+                if memory_size == 0 || file_size > memory_size {
+                    return Err(Error::InvalidRelroSegment);
+                }
+                if file_offset
+                    .checked_add(file_size)
+                    .map_or(true, |end| end > bytes.len() as u64)
+                {
+                    return Err(Error::InvalidRelroSegment);
+                }
+                let memory_end = virtual_address
+                    .checked_add(memory_size)
+                    .ok_or(Error::InvalidRelroSegment)?;
+                relro = Some(RelroSegment {
+                    file_offset,
+                    virtual_address,
+                    file_size,
+                    memory_end,
                 });
             }
             _ => return Err(Error::UnknownProgramHeader),
@@ -422,6 +459,59 @@ pub(super) fn load_static_pie(
             }
         }
     }
+
+    let relro_range = if let Some(relro) = relro {
+        if relro.virtual_address & PAGE_MASK != 0 || relro.memory_end & PAGE_MASK != 0 {
+            return Err(Error::RelroUnaligned);
+        }
+        let segment = segments[..segment_count]
+            .iter()
+            .find(|segment| {
+                relro.virtual_address >= segment.linked_address
+                    && relro.memory_end <= segment.linked_memory_end
+            })
+            .ok_or(Error::RelroOutOfRange)?;
+        if segment.flags & PF_W == 0 || segment.flags & PF_X != 0 {
+            return Err(Error::RelroTargetNotWritable);
+        }
+        if relro.file_size > 0 {
+            let displacement = relro
+                .virtual_address
+                .checked_sub(segment.linked_address)
+                .ok_or(Error::RelroOutOfRange)?;
+            let expected_file_offset = (segment.file_offset as u64)
+                .checked_add(displacement)
+                .ok_or(Error::RelroOutOfRange)?;
+            let segment_file_end = segment
+                .linked_address
+                .checked_add(segment.file_size as u64)
+                .ok_or(Error::RelroOutOfRange)?;
+            let relro_file_end = relro
+                .virtual_address
+                .checked_add(relro.file_size)
+                .ok_or(Error::RelroOutOfRange)?;
+            if relro.file_offset != expected_file_offset || relro_file_end > segment_file_end {
+                return Err(Error::RelroOutOfRange);
+            }
+        }
+        let loaded_start = relro
+            .virtual_address
+            .checked_add(load_bias)
+            .ok_or(Error::AddressOverflow)?;
+        let loaded_end = relro
+            .memory_end
+            .checked_add(load_bias)
+            .ok_or(Error::AddressOverflow)?;
+        if loaded_end <= loaded_start
+            || loaded_start < segment.loaded_page_start
+            || loaded_end > segment.loaded_page_end
+        {
+            return Err(Error::RelroOutOfRange);
+        }
+        Some((loaded_start, loaded_end))
+    } else {
+        None
+    };
 
     let dynamic_memory_end = dynamic
         .virtual_address
@@ -541,9 +631,16 @@ pub(super) fn load_static_pie(
         let pages =
             ((segment.loaded_page_end - segment.loaded_page_start) / PAGE_SIZE as u64) as usize;
         for page in 0..pages {
+            let virtual_address = segment.loaded_page_start + (page as u64) * PAGE_SIZE as u64;
+            let flags = match relro_range {
+                Some((start, end)) if virtual_address >= start && virtual_address < end => {
+                    segment.flags & !PF_W
+                }
+                _ => segment.flags,
+            };
             mappings[frame_index] = PageMapping {
-                virtual_address: segment.loaded_page_start + (page as u64) * PAGE_SIZE as u64,
-                flags: segment.flags,
+                virtual_address,
+                flags,
                 frame_index,
             };
             frame_index += 1;
