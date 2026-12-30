@@ -12,6 +12,8 @@ use super::{
     SECTOR_SIZE,
 };
 
+#[path = "fat32_journal.rs"]
+mod journal;
 #[path = "fat32_mutation.rs"]
 mod mutation;
 
@@ -90,6 +92,7 @@ pub struct Volume {
     cluster_count: u32,
     fs_info_sector: Option<u32>,
     backup_fs_info_sector: Option<u32>,
+    journal: Option<journal::JournalLayout>,
 }
 
 impl Volume {
@@ -105,7 +108,10 @@ impl Volume {
             .map_err(Error::Device)?;
         let direct_error =
             match Self::mount_from_boot(device_sectors, 0, device_sectors, &sector_zero) {
-                Ok(volume) => return Ok(volume),
+                Ok(mut volume) => {
+                    volume.initialize_fat32_journal(device)?;
+                    return Ok(volume);
+                }
                 Err(error) => error,
             };
         if sector_zero[510] != 0x55 || sector_zero[511] != 0xaa {
@@ -118,12 +124,14 @@ impl Volume {
         device
             .read_sector(partition.start_lba, &mut boot)
             .map_err(Error::Device)?;
-        Self::mount_from_boot(
+        let mut volume = Self::mount_from_boot(
             device_sectors,
             partition.start_lba,
             partition.sector_count,
             &boot,
-        )
+        )?;
+        volume.initialize_fat32_journal(device)?;
+        Ok(volume)
     }
 
     fn mount_from_boot<E>(
@@ -249,6 +257,7 @@ impl Volume {
             cluster_count,
             fs_info_sector: (fs_info_sector != u16::MAX).then_some(u32::from(fs_info_sector)),
             backup_fs_info_sector,
+            journal: None,
         })
     }
 

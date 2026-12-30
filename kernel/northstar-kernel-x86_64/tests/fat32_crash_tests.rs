@@ -177,6 +177,45 @@ fn put_fsinfo(disk: &mut Disk, lba: u32, free: u32, next: u32) {
     sector[508..512].copy_from_slice(&FSINFO_TRAIL.to_le_bytes());
     disk.set_sector(lba, sector);
 }
+fn journal_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 0 {
+                crc >> 1
+            } else {
+                (crc >> 1) ^ 0xedb8_8320
+            };
+        }
+    }
+    !crc
+}
+fn journal_marker() -> [u8; SECTOR_SIZE] {
+    let mut marker = [0u8; SECTOR_SIZE];
+    marker[..8].copy_from_slice(b"NSFATJNL");
+    marker[8..10].copy_from_slice(&1u16.to_le_bytes());
+    marker[10..12].copy_from_slice(&4u16.to_le_bytes());
+    let checksum = journal_crc32(&marker[..SECTOR_SIZE - 4]);
+    marker[SECTOR_SIZE - 4..].copy_from_slice(&checksum.to_le_bytes());
+    marker
+}
+fn journal_redo_record(
+    fat_sector_index: u32,
+    entry_offset: usize,
+    value: u32,
+) -> [u8; SECTOR_SIZE] {
+    let mut record = [0u8; SECTOR_SIZE];
+    record[..8].copy_from_slice(b"NSJREC01");
+    record[8..10].copy_from_slice(&1u16.to_le_bytes());
+    record[10..12].copy_from_slice(&1u16.to_le_bytes());
+    record[12..16].copy_from_slice(&fat_sector_index.to_le_bytes());
+    record[16..18].copy_from_slice(&(entry_offset as u16).to_le_bytes());
+    record[20..24].copy_from_slice(&value.to_le_bytes());
+    let checksum = journal_crc32(&record[..SECTOR_SIZE - 4]);
+    record[SECTOR_SIZE - 4..].copy_from_slice(&checksum.to_le_bytes());
+    record
+}
 fn format_disk() -> Disk {
     let mut disk = Disk::default();
     let mut boot = [0u8; SECTOR_SIZE];
@@ -202,6 +241,8 @@ fn format_disk() -> Disk {
     disk.set_fat(1, ROOT_CLUSTER, EOC_MAX);
     put_fsinfo(&mut disk, 1, CLUSTERS - 1, 3);
     put_fsinfo(&mut disk, 7, CLUSTERS - 1, 3);
+    disk.set_sector(2, journal_marker());
+    disk.set_sector(3, journal_marker());
     disk
 }
 fn prepare(operation: Operation) -> Disk {
@@ -763,6 +804,7 @@ fn crash_cut_matrix_remounts_and_audits_every_mutation_write() {
     ];
     let mut cuts = 0usize;
     let mut mirror_divergence_cuts = 0usize;
+    let mut recovered_journal_cuts = 0usize;
     let mut rename_both_cuts = 0usize;
     let mut fsinfo_mismatch_cuts = 0usize;
     for operation in operations {
@@ -779,8 +821,18 @@ fn crash_cut_matrix_remounts_and_audits_every_mutation_write() {
         for cut in 1..=write_count {
             let (snapshot, observed) = crash_snapshot(operation, &base, cut);
             assert_eq!(observed, cut);
+            let pending_before_remount = snapshot.sector(4) != [0; SECTOR_SIZE];
             let (volume, mut disk, report) = remount_and_audit(&snapshot);
             cuts += 1;
+            if pending_before_remount {
+                recovered_journal_cuts += 1;
+            }
+            assert_eq!(
+                disk.sector(4),
+                [0; SECTOR_SIZE],
+                "{} cut {cut} left a journal record after remount",
+                operation.label()
+            );
             if report.differing_fat_sectors > 0 {
                 mirror_divergence_cuts += 1;
                 assert!(
@@ -895,15 +947,91 @@ fn crash_cut_matrix_remounts_and_audits_every_mutation_write() {
             }
         }
     }
+    assert_eq!(
+        mirror_divergence_cuts, 0,
+        "journal recovery must eliminate every mirrored-FAT mismatch after remount"
+    );
     assert!(
-        mirror_divergence_cuts > 0,
-        "fault cuts must exercise and expose the non-atomic mirrored-FAT window"
+        recovered_journal_cuts > 0,
+        "the crash matrix must cut after at least one durable redo record"
     );
     assert!(
         rename_both_cuts > 0,
         "the current rename sequence has a documented destination-before-source window"
     );
-    println!("NORTHSTAR_FAT32_CRASH_MATRIX operations=7 sector_cutpoints={cuts} fat_mirror_divergence_cutpoints={mirror_divergence_cuts} fsinfo_primary_backup_mismatch_cutpoints={fsinfo_mismatch_cuts} rename_both_names_cutpoints={rename_both_cuts} cp_syscall_sequence=covered structural_invariants=checked");
+    println!("NORTHSTAR_FAT32_CRASH_MATRIX operations=7 sector_cutpoints={cuts} journal_replayed_cutpoints={recovered_journal_cuts} fat_mirror_divergence_cutpoints={mirror_divergence_cuts} fsinfo_primary_backup_mismatch_cutpoints={fsinfo_mismatch_cuts} rename_both_names_cutpoints={rename_both_cuts} cp_syscall_sequence=covered structural_invariants=checked");
+}
+
+#[test]
+fn pending_journal_record_replays_both_mirrors_and_preserves_reserved_high_bits() {
+    let mut disk = format_disk();
+    disk.set_fat(0, 34, 0xa000_0000 | EOC_MAX);
+    disk.set_fat(1, 34, 0xb000_0000);
+    disk.set_sector(4, journal_redo_record(0, 34 * 4, EOC_MAX));
+
+    Volume::mount(&mut disk).expect("valid pending journal should replay at mount");
+
+    let primary = disk.sector(RESERVED);
+    let secondary = disk.sector(RESERVED + FAT_SECTORS);
+    let primary_value = u32::from_le_bytes(primary[34 * 4..34 * 4 + 4].try_into().unwrap());
+    let secondary_value = u32::from_le_bytes(secondary[34 * 4..34 * 4 + 4].try_into().unwrap());
+    assert_eq!(primary_value, 0xa000_0000 | EOC_MAX);
+    assert_eq!(secondary_value, 0xb000_0000 | EOC_MAX);
+    assert_eq!(disk.sector(4), [0; SECTOR_SIZE]);
+}
+
+#[test]
+fn corrupt_enabled_journal_fails_closed_without_touching_fat_copies() {
+    let mut bad_marker = format_disk();
+    let mut marker = bad_marker.sector(2);
+    marker[20] ^= 1;
+    bad_marker.set_sector(2, marker);
+    let before_marker_failure = bad_marker.clone();
+    assert!(matches!(
+        Volume::mount(&mut bad_marker),
+        Err(Error::Fat32JournalCorrupt)
+    ));
+    assert_eq!(bad_marker.sectors, before_marker_failure.sectors);
+
+    let mut bad_record = format_disk();
+    let mut record = journal_redo_record(0, 34 * 4, EOC_MAX);
+    record[24] ^= 1;
+    bad_record.set_sector(4, record);
+    let before_record_failure = bad_record.clone();
+    assert!(matches!(
+        Volume::mount(&mut bad_record),
+        Err(Error::Fat32JournalCorrupt)
+    ));
+    assert_eq!(bad_record.sectors, before_record_failure.sectors);
+
+    let mut lost_marker_magic = format_disk();
+    lost_marker_magic.set_sector(2, [0; SECTOR_SIZE]);
+    lost_marker_magic.set_sector(3, [0; SECTOR_SIZE]);
+    lost_marker_magic.set_sector(4, journal_redo_record(0, 34 * 4, EOC_MAX));
+    let before_lost_marker_failure = lost_marker_magic.clone();
+    assert!(matches!(
+        Volume::mount(&mut lost_marker_magic),
+        Err(Error::Fat32JournalCorrupt)
+    ));
+    assert_eq!(
+        lost_marker_magic.sectors,
+        before_lost_marker_failure.sectors
+    );
+}
+
+#[test]
+fn unmarked_fat32_volume_keeps_reserved_sectors_untouched_on_mount() {
+    let mut disk = format_disk();
+    disk.set_sector(2, [0; SECTOR_SIZE]);
+    disk.set_sector(3, [0; SECTOR_SIZE]);
+    let mut unrelated_reserved_data = [0xa5; SECTOR_SIZE];
+    unrelated_reserved_data[..8].copy_from_slice(b"OTHERDAT");
+    disk.set_sector(4, unrelated_reserved_data);
+    let before = disk.clone();
+
+    Volume::mount(&mut disk).expect("ordinary FAT32 without the opt-in marker still mounts");
+
+    assert_eq!(disk.sectors, before.sectors);
 }
 
 #[test]

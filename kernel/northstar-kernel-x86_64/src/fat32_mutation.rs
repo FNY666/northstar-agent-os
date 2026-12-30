@@ -2807,6 +2807,9 @@ impl Volume {
         if cluster < 2 || cluster > self.max_cluster() || value & !FAT32_ENTRY_MASK != 0 {
             return Err(Error::ClusterOutOfRange);
         }
+        if self.journal.is_some() {
+            self.replay_fat32_journal(device)?;
+        }
         let byte_offset = cluster.checked_mul(4).ok_or(Error::InvalidFatTable)?;
         let sector_index = byte_offset / SECTOR_SIZE as u32;
         if sector_index >= self.sectors_per_fat {
@@ -2841,6 +2844,9 @@ impl Volume {
             let old = read_u32(&originals[copy], entry_offset);
             updates[copy][entry_offset..entry_offset + 4]
                 .copy_from_slice(&((old & !FAT32_ENTRY_MASK) | value).to_le_bytes());
+        }
+        if self.journal.is_some() {
+            return self.journaled_fat_entry(device, sector_index, entry_offset, value);
         }
         for copy in 0..self.fat_count as usize {
             let attempted = copy + 1;
@@ -3119,7 +3125,7 @@ impl Volume {
             && read_u32(current, 28) == entry.size
     }
 
-    fn write_absolute<D: SectorDevice>(
+    pub(super) fn write_absolute<D: SectorDevice>(
         &self,
         device: &mut D,
         lba: u32,

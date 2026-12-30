@@ -687,3 +687,151 @@ else
   fi
   printf 'FAT32 BIOS/QEMU test passed; disk SHA-256 unchanged (%s)\n' "$AFTER"
 fi
+
+
+RECOVERY_DISK="$BUILD_DIR/fat32-pending-journal.raw"
+RECOVERY_SERIAL="$BUILD_DIR/fat32-pending-journal.serial"
+cp "$DISK" "$RECOVERY_DISK"
+python3 - "$RECOVERY_DISK" <<'PY'
+from pathlib import Path
+import struct
+import sys
+import zlib
+
+path = Path(sys.argv[1])
+image = bytearray(path.read_bytes())
+sector_size = 512
+volume_start = 2048
+reserved = 32
+fat_sectors = 513
+cluster = 4
+entry_offset = cluster * 4
+
+# Cluster 4 is the second cluster in FILE~1.TXT's existing 3 -> 4 chain.
+# Preserve its primary EOC, make only the backup entry stale/free, then let
+# BIOS-time mount replay the one-entry redo record before reading the volume.
+for copy in range(2):
+    fat_lba = volume_start + reserved + copy * fat_sectors
+    offset = fat_lba * sector_size + entry_offset
+    current = struct.unpack_from("<I", image, offset)[0]
+    if current & 0x0FFFFFFF != 0x0FFFFFFF:
+        raise SystemExit(f"cluster {cluster} is not EOC before recovery fixture: copy={copy} value=0x{current:08x}")
+    expected_high = 0xA0000000
+    if current & 0xF0000000 != expected_high:
+        raise SystemExit(f"cluster {cluster} has unexpected pre-fixture high bits: copy={copy} value=0x{current:08x}")
+
+primary_lba = volume_start + reserved
+primary_offset = primary_lba * sector_size + entry_offset
+struct.pack_into("<I", image, primary_offset, 0xAFFFFFFF)
+secondary_lba = volume_start + reserved + fat_sectors
+secondary_offset = secondary_lba * sector_size + entry_offset
+struct.pack_into("<I", image, secondary_offset, 0xB0000000)
+
+marker = bytearray(sector_size)
+marker[:8] = b"NSFATJNL"
+struct.pack_into("<H", marker, 8, 1)
+struct.pack_into("<H", marker, 10, 4)
+struct.pack_into("<I", marker, sector_size - 4, zlib.crc32(marker[:sector_size - 4]))
+record = bytearray(sector_size)
+record[:8] = b"NSJREC01"
+struct.pack_into("<H", record, 8, 1)
+struct.pack_into("<H", record, 10, 1)
+struct.pack_into("<I", record, 12, 0)
+struct.pack_into("<H", record, 16, entry_offset)
+struct.pack_into("<I", record, 20, 0x0FFFFFFF)
+struct.pack_into("<I", record, sector_size - 4, zlib.crc32(record[:sector_size - 4]))
+
+for relative_lba, payload in ((2, marker), (3, marker), (4, record)):
+    start = (volume_start + relative_lba) * sector_size
+    image[start:start + sector_size] = payload
+path.write_bytes(image)
+print(f"Prepared BIOS pending-journal recovery fixture: {path} cluster={cluster} offset={entry_offset}")
+PY
+
+set +e
+timeout "$TIMEOUT" "$QEMU" \
+  -machine pc,accel=tcg \
+  -cpu max \
+  -m 64M \
+  -drive "file=$FLOPPY,format=raw,if=floppy" \
+  -drive "file=$RECOVERY_DISK,format=raw,if=ide,index=0" \
+  -boot order=a \
+  -serial "file:$RECOVERY_SERIAL" \
+  -monitor none \
+  -display none \
+  -no-reboot \
+  -no-shutdown \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04
+STATUS_RECOVERY=$?
+set -e
+
+printf 'QEMU FAT32 pending-journal recovery BIOS serial output:\n'
+cat "$RECOVERY_SERIAL"
+if [ "$STATUS_RECOVERY" -ne 33 ]; then
+  echo "FAT32 pending-journal BIOS recovery exited with status $STATUS_RECOVERY (expected 33)" >&2
+  exit 1
+fi
+if [ "$FAT32_USER_ABI_TEST" = 1 ]; then
+  for marker in \
+    'NORTHSTAR_FAT32_USER_ABI_VOLUME_READY start_lba=2048 root_cluster=7 root_writable=1' \
+    'NORTHSTAR_FAT32_USER_ABI_KERNEL_OK root_exit=0 untrusted_exit=0 root_authorized=1 untrusted_denied=1 fault=0'; do
+    if ! grep -Fq "$marker" "$RECOVERY_SERIAL"; then
+      echo "required FAT32 pending-journal BIOS recovery marker missing: $marker" >&2
+      exit 1
+    fi
+  done
+else
+  if ! grep -Fq 'NORTHSTAR_FAT32_QEMU_OK start_lba=2048 root_cluster=7 unicode_path=1 directory_pagination=1 nested_lookup=1 cross_cluster_read=1 readonly=1' "$RECOVERY_SERIAL"; then
+    echo "required FAT32 pending-journal BIOS recovery marker missing" >&2
+    exit 1
+  fi
+fi
+if grep -Eq 'NORTHSTAR_KERNEL_(FAIL|PANIC)|NORTHSTAR_FAT32_QEMU_FAIL|NORTHSTAR_FAT32_USER_ABI_(FAIL|KERNEL_FAIL)' "$RECOVERY_SERIAL"; then
+  echo "kernel reported a failure during FAT32 pending-journal BIOS recovery" >&2
+  exit 1
+fi
+
+python3 - "$RECOVERY_DISK" <<'PY'
+from pathlib import Path
+import struct
+import sys
+import zlib
+
+image = Path(sys.argv[1]).read_bytes()
+sector_size = 512
+volume_start = 2048
+reserved = 32
+fat_sectors = 513
+fat_bytes = fat_sectors * sector_size
+
+markers = [
+    image[(volume_start + relative_lba) * sector_size:(volume_start + relative_lba + 1) * sector_size]
+    for relative_lba in (2, 3)
+]
+if markers[0] != markers[1] or markers[0][:8] != b"NSFATJNL":
+    raise SystemExit("journal markers were not preserved identically after BIOS recovery")
+if struct.unpack_from("<H", markers[0], 8)[0] != 1 or struct.unpack_from("<H", markers[0], 10)[0] != 4:
+    raise SystemExit("journal marker version or record LBA changed after BIOS recovery")
+if struct.unpack_from("<I", markers[0], sector_size - 4)[0] != zlib.crc32(markers[0][:sector_size - 4]):
+    raise SystemExit("journal marker checksum is invalid after BIOS recovery")
+record = image[(volume_start + 4) * sector_size:(volume_start + 5) * sector_size]
+if record != bytes(sector_size):
+    raise SystemExit("pending redo record was not cleared after BIOS recovery")
+
+fat_copies = []
+for copy in range(2):
+    first_lba = volume_start + reserved + copy * fat_sectors
+    start = first_lba * sector_size
+    fat_copies.append(image[start:start + fat_bytes])
+for offset in range(0, fat_bytes, 4):
+    first = struct.unpack_from("<I", fat_copies[0], offset)[0] & 0x0FFFFFFF
+    second = struct.unpack_from("<I", fat_copies[1], offset)[0] & 0x0FFFFFFF
+    if first != second:
+        raise SystemExit(f"FAT mirror low bits differ after BIOS recovery at byte offset {offset}: 0x{first:08x} != 0x{second:08x}")
+cluster_offset = 4 * 4
+first_value = struct.unpack_from("<I", fat_copies[0], cluster_offset)[0]
+second_value = struct.unpack_from("<I", fat_copies[1], cluster_offset)[0]
+if first_value != 0xAFFFFFFF or second_value != 0xBFFFFFFF:
+    raise SystemExit(f"journal replay failed to retain each FAT copy's high nibble: 0x{first_value:08x}, 0x{second_value:08x}")
+print("FAT32 BIOS/QEMU pending redo replay verified: mirror low bits equal, per-copy high nibbles preserved, record cleared")
+PY

@@ -1,32 +1,40 @@
-# FAT32 crash-consistency tests and current guarantees
+# FAT32 crash consistency: one-entry redo recovery
 
-## Run the Host harness
+## Why this capability
 
-From `kernel/northstar-kernel-x86_64`, run:
+The previous read-back milestone could detect a sector mismatch visible through the read path at verification time, but it could not make updates to both FAT copies atomic or prove stable-media persistence. The Host cut matrix exposed mirrored-FAT divergence after interrupted writes. Public filesystem literature explains why a multi-write metadata operation needs a recoverable ordering contract: [OSTEP’s crash-consistency chapter](https://pages.cs.wisc.edu/~remzi/OSTEP/file-journaling.pdf) describes interruption between related on-disk updates, and the [OSDev journaling overview](https://wiki.osdev.org/Journaling) emphasizes write-ahead ordering and idempotent replay. This milestone therefore adds a deliberately narrow, opt-in redo record for one mirrored FAT32 entry at a time, rather than claiming whole-operation transactions.
+
+## On-disk contract and recovery
+
+On an opted-in FAT32 volume, three BPB-reserved sectors are used relative to the volume start:
+
+- Sectors 2 and 3 contain identical, checksummed `NSFATJNL` version-1 markers. The marker names relative sector 4 as the record sector.
+- Sector 4 is either all zero (clean) or a checksummed `NSJREC01` prepared record. The record identifies one FAT sector, a four-byte entry offset, and the new low 28-bit FAT value.
+
+For an update, the kernel writes and reads back the redo record before changing either FAT copy. Recovery applies the recorded low 28 bits to each copy independently, retains each copy’s own high nibble, reads back the writes, and clears the record only after both copies match. Replaying the same record is idempotent. A one-sided/mismatched marker, a marker that retains `NSFATJNL` but fails validation, or an invalid pending record fails closed with `Fat32JournalCorrupt`. If neither marker validates, the kernel probes sector 4 for the `NSJREC01` signature so a pending record is not silently ignored when both marker signatures were lost. Otherwise an unmarked FAT32 volume follows the legacy path and reserved sectors are not written.
+
+This is a one-entry journal: an individual FAT entry update is recoverable, but a sequence that changes several FAT entries or also updates directories/FSInfo is not one atomic transaction. The layout and opt-in marker are part of the volume-format contract; it is not an automatic conversion of existing volumes.
+
+## Verification
+
+Run the deterministic Host crash matrix from `kernel/northstar-kernel-x86_64`:
 
 ```sh
 sh tests/run-fat32-crash-tests.sh
 ```
 
-The existing `tests/run-fat16-tests.sh` Host entry point also runs this suite. The harness executes the FAT32 `SectorDevice` mutation code against a deterministic sparse image. It cuts power after every sector write in representative `create`, `write`, `unlink`, `rmdir`, `remove-tree`, `rename`, and shell-`cp`-style `read + create + write` sequences. Every cut image is cloned into a fresh device and mounted independently. Additional cases tear a sector, return a dropped-write error at every mutation write, and model a device that acknowledges a dropped write. Single-sector, batched, and FAT32 mutation writes also read the target sector back directly from the device and compare its bytes with the requested sector.
+The current suite passes 64 tests. Its seven-operation matrix cuts power at all 72 sector-write boundaries and independently remounts every snapshot. A pending redo record is replayed at 36 cut points; the remounted FAT mirrors have zero low-bit divergence across the matrix. The suite also checks dropped writes, reported write errors, corrupt journals, compatibility with unmarked volumes, preservation of different high nibbles, and operation-specific results after remount.
 
-The independent auditor checks FAT entry ranges and EOC-terminated allocated chains, including orphan allocations; directory/file cross-links; directory dot entries; short-name records; VFAT ordinals/checksums; primary and backup FSInfo signatures/count/hint ranges; and mirrored FAT sector equality when mirroring is enabled. It also checks data returned from an incompletely completed write/copy against the expected payload so bytes left in a reused free cluster are not exposed through the file's published size.
+The BIOS/QEMU runner also constructs a pending record with deliberately divergent FAT copies, cold-boots the kernel, and checks the disk image afterward:
 
-## Observed matrix
+```sh
+sh tests/run-fat32-qemu.sh
+```
 
-The deterministic Host run covers 48 sector-cut points across the seven mutation sequences and 48 reported-write-error points. Reported errors return through the existing rollback paths and restore the tested metadata to a coherent state. The auditor also detected the following current crash windows:
+That scenario verifies BIOS-time replay before the volume test runs, equality of all mirrored FAT low bits, independent high-nibble preservation, and clearing of the redo record. The optional user-ABI path is available through `NORTHSTAR_FAT32_USER_ABI_TEST=1 sh tests/run-fat32-qemu.sh`.
 
-- **Mirrored FAT copies are not crash-atomic:** 12 of the sector-cut snapshots have one FAT sector different between the mirrored copies. Each difference is reported as a strict `FatMirrorMismatch` violation. The reachable chains in those representative snapshots remain valid when checked independently in each copy.
-- **Rename is not old-or-new atomic:** one cut exposes both the old and new names for the same file, so the auditor reports a cross-link. Runtime write-error rollback tests do not cover a power loss between those writes.
-- **A long-name create can leave orphan VFAT slots:** one cut in the cross-sector LFN case leaves the LFN sequence without its short entry. The harness detects the malformed relationship.
-- **FSInfo copies can disagree:** five cut snapshots have different primary and backup free-count/hint bytes. Both copies still have valid signatures and in-range fields; these counts/hints are advisory, not a transaction record.
-- **Acknowledged dropped writes are verified by read-back:** a byte mismatch returns `WriteVerificationFailed`; a read-back error returns a device error. The silent-drop matrix checks 49 write points over eight operations. Each result must either be an error with a clean structural audit or a success whose operation-specific postcondition holds after independent remount. One injected drop rewrote bytes that were already present, so the operation correctly completed as an idempotent no-op.
-- **Torn sectors are not repaired:** a simulated six-byte prefix write leaves a malformed short-name record, which the strict auditor flags after remount.
+## Remaining limits
 
-The Host suite passes by asserting these exact current limitations and failing on unrelated or additional invariant failures; it does not treat the known mirror, rename, or LFN windows as crash-safe. It also fails if any silent-drop case returns success without satisfying the complete operation-specific postcondition after independent remount. For the tested empty-file growth and `cp` sequence, a cut leaves either the old empty length or the fully published payload, and no bytes beyond the published size from the prior free-cluster contents become readable. This does not make in-place overwrite or a multi-sector mutation atomic.
+The Host matrix still observes five primary/backup FSInfo disagreement cut points and one rename cut where both names are visible. A cross-sector long-filename create can leave orphan VFAT slots; deletion can leave unreachable allocated clusters; and a torn directory sector is detected by the strict auditor but is not repaired. None of these structures is covered by the single-entry redo record, so FAT32 mutations as a whole are not crash-atomic or fully crash-safe.
 
-## What this version does and does not guarantee
-
-The mutation APIs validate their inputs and attempt rollback when a sector write returns an error. The cut matrix supports a narrower structural statement for its representative cases: apart from the explicitly reported FAT-mirror, rename, and cross-sector-LFN windows, it found no invalid reachable chain, unrelated cross-link, malformed dot entry, or invalid FSInfo field. `unlink`, `rmdir`, and `remove-tree` hide their parent entry before freeing clusters, so a power cut can leave allocated orphan clusters, but the tested paths do not leave a visible deleted target pointing into a partially freed chain. File growth now links newly allocated clusters tail-first; in the tested cuts this avoids an allocated cluster pointing to a still-free successor.
-
-This driver and its accepted FAT32 volume format have no durable transaction journal. Adding a journal in otherwise reserved FAT sectors would require an explicit on-disk layout/compatibility contract and enough recoverable log capacity for multi-sector operations; neither exists in this version. Consequently the implementation does **not** promise rename old-or-new atomicity, multi-sector VFAT atomicity, mirrored-FAT equality after arbitrary power loss, or repair of torn sectors. Read-back detects only a mismatch observable through the device read path at verification time: it does not prove stable-media durability, protect against dishonest/cached reads, or detect a write lost after verification. QEMU cold-boot tests verify ordinary persistence; they are not a substitute for the Host fault-cut model or a physical-device power-loss guarantee.
+The journal uses the existing sector write/read-back verification path. As the [Linux block writeback-cache documentation](https://docs.kernel.org/block/writeback_cache_control.html) explains, a successful read-back is distinct from a cache flush or Force Unit Access (FUA) durability guarantee. This driver does not currently expose a durable flush/FUA contract, so the implementation does not claim that an acknowledged record or FAT write has reached nonvolatile media. If all marker and record signatures are lost together, the on-disk opt-in cannot be identified. BIOS/QEMU cold boots test the kernel’s replay path on an image; they are not a physical-device power-loss guarantee. QEMU’s [blkdebug documentation](https://www.qemu.org/docs/master/devel/testing/blkdebug.html) describes request-level I/O error injection, while this milestone’s cut matrix injects deterministic Host writes and the BIOS test boots a prebuilt pending-record image.
