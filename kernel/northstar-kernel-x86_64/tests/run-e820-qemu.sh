@@ -129,3 +129,4 @@ if grep -Fq 'NORTHSTAR_KERNEL_BOOT_OK' "$STACK_REJECT_SERIAL"; then
   exit 1
 fi
 printf 'QEMU bootstrap stack rejected uncovered E820 range before first stack write\n'
+python3 "$ROOT/tests/verify_boot_stack_e820_qemu.py" --qemu "$QEMU"
