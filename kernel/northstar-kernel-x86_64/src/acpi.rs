@@ -9,6 +9,8 @@ const ACPI_HEADER_BYTES: usize = 36;
 const MADT_HEADER_BYTES: usize = 44;
 const MAX_ACPI_TABLE_BYTES: usize = 1024 * 1024;
 const MAX_RSDP_BYTES: usize = 4096;
+const MAX_IO_APICS: usize = 8;
+const ISA_IRQ_COUNT: usize = 16;
 const PHYSICAL_IDENTITY_LIMIT: u64 = 1 << 30;
 const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
 
@@ -76,6 +78,62 @@ pub(crate) struct MadtInfo {
     pub(crate) local_apic_address: u64,
     pub(crate) enabled_processors: u8,
     pub(crate) io_apics: u8,
+    pub(crate) io_apic_records: [IoApicInfo; MAX_IO_APICS],
+    pub(crate) isa_overrides: [Option<IsaInterruptOverride>; ISA_IRQ_COUNT],
+    pub(crate) pcat_compat: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct IoApicInfo {
+    pub(crate) id: u8,
+    pub(crate) address: u64,
+    pub(crate) gsi_base: u32,
+}
+
+impl IoApicInfo {
+    const EMPTY: Self = Self {
+        id: 0,
+        address: 0,
+        gsi_base: 0,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct IsaInterruptOverride {
+    pub(crate) gsi: u32,
+    pub(crate) flags: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct IsaInterruptRoute {
+    pub(crate) gsi: u32,
+    pub(crate) active_low: bool,
+    pub(crate) level_triggered: bool,
+}
+
+impl MadtInfo {
+    /// Resolve an ISA IRQ through its MADT ISO, or use the ISA conforming
+    /// default (identity GSI, active-high, edge-triggered).
+    pub(crate) fn isa_route(self, source: u8) -> Option<IsaInterruptRoute> {
+        let source_index = usize::from(source);
+        if source_index >= ISA_IRQ_COUNT {
+            return None;
+        }
+        let Some(override_entry) = self.isa_overrides[source_index] else {
+            return Some(IsaInterruptRoute {
+                gsi: u32::from(source),
+                active_low: false,
+                level_triggered: false,
+            });
+        };
+        let polarity = override_entry.flags & 0x3;
+        let trigger = (override_entry.flags >> 2) & 0x3;
+        Some(IsaInterruptRoute {
+            gsi: override_entry.gsi,
+            active_low: polarity == 0x3,
+            level_triggered: trigger == 0x3,
+        })
+    }
 }
 
 pub(crate) fn parse_rsdp(bytes: &[u8]) -> Result<RootPointer, Error> {
@@ -158,6 +216,8 @@ pub(crate) fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, Error> {
     let mut local_apic_address = read_u32(table, 36).ok_or(Error::InvalidMadt)? as u64;
     let mut enabled_processors = 0u8;
     let mut io_apics = 0u8;
+    let mut io_apic_records = [IoApicInfo::EMPTY; MAX_IO_APICS];
+    let mut isa_overrides = [None; ISA_IRQ_COUNT];
     let mut address_override_seen = false;
     let mut cursor = MADT_HEADER_BYTES;
     while cursor < length {
@@ -185,7 +245,48 @@ pub(crate) fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, Error> {
                 if entry_length != 12 {
                     return Err(Error::InvalidMadtEntry);
                 }
+                let id = *entry.get(2).ok_or(Error::InvalidMadtEntry)?;
+                let reserved = *entry.get(3).ok_or(Error::InvalidMadtEntry)?;
+                let address = read_u32(entry, 4).ok_or(Error::InvalidMadtEntry)? as u64;
+                let gsi_base = read_u32(entry, 8).ok_or(Error::InvalidMadtEntry)?;
+                if reserved != 0
+                    || address == 0
+                    || address & 0xfff != 0
+                    || io_apics as usize >= MAX_IO_APICS
+                    || io_apic_records[..io_apics as usize].iter().any(|record| {
+                        record.id == id || record.address == address || record.gsi_base == gsi_base
+                    })
+                {
+                    return Err(Error::InvalidMadtEntry);
+                }
+                io_apic_records[io_apics as usize] = IoApicInfo {
+                    id,
+                    address,
+                    gsi_base,
+                };
                 io_apics = io_apics.saturating_add(1);
+            }
+            2 => {
+                if entry_length != 10 {
+                    return Err(Error::InvalidMadtEntry);
+                }
+                let bus = *entry.get(2).ok_or(Error::InvalidMadtEntry)?;
+                let source = *entry.get(3).ok_or(Error::InvalidMadtEntry)?;
+                let gsi = read_u32(entry, 4).ok_or(Error::InvalidMadtEntry)?;
+                let flags = read_u16(entry, 8).ok_or(Error::InvalidMadtEntry)?;
+                let source_index = usize::from(source);
+                let polarity = flags & 0x3;
+                let trigger = (flags >> 2) & 0x3;
+                if bus != 0
+                    || source_index >= ISA_IRQ_COUNT
+                    || flags & !0x0f != 0
+                    || polarity == 0x2
+                    || trigger == 0x2
+                    || isa_overrides[source_index].is_some()
+                {
+                    return Err(Error::InvalidMadtEntry);
+                }
+                isa_overrides[source_index] = Some(IsaInterruptOverride { gsi, flags });
             }
             5 => {
                 if entry_length != 12 || address_override_seen {
@@ -212,6 +313,9 @@ pub(crate) fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, Error> {
         local_apic_address,
         enabled_processors,
         io_apics,
+        io_apic_records,
+        isa_overrides,
+        pcat_compat: read_u32(table, 40).ok_or(Error::InvalidMadt)? & 1 != 0,
     })
 }
 
@@ -320,4 +424,9 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
 fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
     let bytes = bytes.get(offset..offset.checked_add(8)?)?;
     Some(u64::from_le_bytes(bytes.try_into().ok()?))
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let bytes = bytes.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_le_bytes(bytes.try_into().ok()?))
 }

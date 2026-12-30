@@ -40,6 +40,7 @@ const PIC_ATA_IRQ14_MASK: u8 = 1 << 6;
 static ATA_COMMAND_LOCK: AtomicBool = AtomicBool::new(false);
 static ATA_TRANSACTION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ATA_INTERRUPTS_ENABLED: AtomicBool = AtomicBool::new(false);
+static ATA_IOAPIC_ROUTE_ENABLED: AtomicBool = AtomicBool::new(false);
 static ATA_IRQ_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static ATA_IRQ_STATUS: AtomicU8 = AtomicU8::new(0);
 static ATA_IRQ_ERROR: AtomicU8 = AtomicU8::new(0);
@@ -140,6 +141,7 @@ pub(crate) struct IrqStats {
 
 struct InterruptSpinGuard {
     restore_interrupts: bool,
+    manage_pic_masks: bool,
     restore_pic_master_mask: u8,
     restore_pic_slave_mask: u8,
 }
@@ -159,17 +161,21 @@ impl InterruptSpinGuard {
         }
         let restore_pic_master_mask = port_read_u8(PIC_MASTER_MASK_PORT);
         let restore_pic_slave_mask = port_read_u8(PIC_SLAVE_MASK_PORT);
-        port_write_u8(
-            PIC_SLAVE_MASK_PORT,
-            restore_pic_slave_mask & !PIC_ATA_IRQ14_MASK,
-        );
-        port_write_u8(
-            PIC_MASTER_MASK_PORT,
-            (restore_pic_master_mask | PIC_IRQ0_MASK) & !PIC_CASCADE_IRQ2_MASK,
-        );
+        let manage_pic_masks = !ATA_IOAPIC_ROUTE_ENABLED.load(Ordering::Acquire);
+        if manage_pic_masks {
+            port_write_u8(
+                PIC_SLAVE_MASK_PORT,
+                restore_pic_slave_mask & !PIC_ATA_IRQ14_MASK,
+            );
+            port_write_u8(
+                PIC_MASTER_MASK_PORT,
+                (restore_pic_master_mask | PIC_IRQ0_MASK) & !PIC_CASCADE_IRQ2_MASK,
+            );
+        }
         ATA_TRANSACTION_ACTIVE.store(true, Ordering::Release);
         Self {
             restore_interrupts: flags & INTERRUPT_FLAG != 0,
+            manage_pic_masks,
             restore_pic_master_mask,
             restore_pic_slave_mask,
         }
@@ -179,8 +185,10 @@ impl InterruptSpinGuard {
 impl Drop for InterruptSpinGuard {
     fn drop(&mut self) {
         ATA_TRANSACTION_ACTIVE.store(false, Ordering::Release);
-        port_write_u8(PIC_SLAVE_MASK_PORT, self.restore_pic_slave_mask);
-        port_write_u8(PIC_MASTER_MASK_PORT, self.restore_pic_master_mask);
+        if self.manage_pic_masks {
+            port_write_u8(PIC_SLAVE_MASK_PORT, self.restore_pic_slave_mask);
+            port_write_u8(PIC_MASTER_MASK_PORT, self.restore_pic_master_mask);
+        }
         ATA_COMMAND_LOCK.store(false, Ordering::Release);
         if self.restore_interrupts {
             unsafe { asm!("sti", options(nomem, nostack)) };
@@ -375,7 +383,12 @@ fn wait_irq_after(
     }
 }
 
-/// Enable primary-master IRQ delivery after IDT vector 46 and PIC IRQ14 are installed.
+/// Select the controller used by primary-master IRQ14 before ATA I/O begins.
+pub(crate) fn set_ioapic_route_enabled(enabled: bool) {
+    ATA_IOAPIC_ROUTE_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Enable primary-master IRQ delivery after IDT vector 46 and its route are installed.
 pub(crate) fn enable_interrupts() {
     let _guard = InterruptSpinGuard::acquire();
     port_write_u8(ALT_STATUS_CONTROL_PORT, CONTROL_NIEN);

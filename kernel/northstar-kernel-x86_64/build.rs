@@ -108,6 +108,13 @@ fn main() {
         }
     }
     let ata_pio_test = env::var("NORTHSTAR_ATA_PIO_TEST").ok();
+    let ioapic_legacy_routes =
+        env::var("NORTHSTAR_IOAPIC_LEGACY_ROUTES").ok().as_deref() == Some("1");
+    if let Ok(value) = env::var("NORTHSTAR_IOAPIC_LEGACY_ROUTES") {
+        if !matches!(value.as_str(), "0" | "1") {
+            panic!("NORTHSTAR_IOAPIC_LEGACY_ROUTES must be 0 or 1");
+        }
+    }
     let fat16_test = env::var("NORTHSTAR_FAT16_TEST").ok();
     let fat32_test = env::var("NORTHSTAR_FAT32_TEST").ok().as_deref() == Some("1");
     if let Ok(value) = env::var("NORTHSTAR_FAT32_TEST") {
@@ -375,6 +382,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_E1000_TEST_SCENARIO");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BIOS_LARGE_KERNEL_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_ATA_PIO_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_IOAPIC_LEGACY_ROUTES");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT32_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_FAT16_USER_ABI_TEST");
@@ -407,6 +415,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_e1000_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_bios_large_kernel_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_ata_pio_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_ioapic_legacy_routes)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat32_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_fat16_user_abi_test)");
@@ -487,6 +496,9 @@ fn main() {
     if let Some(phase) = ata_pio_test.as_deref() {
         println!("cargo:rustc-cfg=northstar_ata_pio_test");
         println!("cargo:rustc-env=NORTHSTAR_ATA_PIO_TEST={phase}");
+    }
+    if ioapic_legacy_routes {
+        println!("cargo:rustc-cfg=northstar_ioapic_legacy_routes");
     }
     if let Some(scenario) = fat16_test.as_deref() {
         println!("cargo:rustc-cfg=northstar_fat16_test");

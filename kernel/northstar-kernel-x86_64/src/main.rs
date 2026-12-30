@@ -21,6 +21,8 @@ mod trap_frame;
 use trap_frame::{normalized_error_slot_valid, TrapFrame};
 #[cfg(not(northstar_e1000_test))]
 mod acpi;
+#[cfg(not(northstar_e1000_test))]
+mod ioapic;
 #[allow(dead_code)]
 mod keyboard;
 #[cfg(northstar_serial_shell)]
@@ -154,7 +156,6 @@ const IDT_TIMER_VECTOR: u64 = 32;
 const IDT_PIC_IRQ_VECTOR_START: u64 = 34;
 const IDT_PIC_IRQ_VECTOR_END: u64 = 47;
 const IDT_APIC_SPURIOUS_VECTOR: u64 = 255;
-#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 const IDT_KEYBOARD_VECTOR: u64 = 33;
 const IDT_SYSCALL_VECTOR: u64 = 128;
 const IDT_INVALID_OPCODE_VECTOR: u64 = 6;
@@ -714,7 +715,40 @@ static mut OBSERVED_TIMER_A_DONE: bool = false;
 static mut OBSERVED_TIMER_B_DONE: bool = false;
 #[cfg(not(northstar_e1000_test))]
 static mut LAPIC_MMIO_BASE: u64 = 0;
+#[cfg(not(northstar_e1000_test))]
+static mut LAPIC_APIC_ACTIVE: bool = false;
 static mut LAPIC_TIMER_ACTIVE: bool = false;
+#[cfg(not(northstar_e1000_test))]
+static mut IOAPIC_ROUTED_IRQS: u16 = 0;
+#[cfg(not(northstar_e1000_test))]
+static mut IOAPIC_ROUTE_RECORDS: [IoApicRouteRecord; 2] = [IoApicRouteRecord::EMPTY; 2];
+#[cfg(not(northstar_e1000_test))]
+#[derive(Clone, Copy)]
+struct IoApicRouteRecord {
+    active: bool,
+    irq: u8,
+    vector: u8,
+    id: u8,
+    pin: u8,
+    gsi: u32,
+    address: u64,
+    active_low: bool,
+    level_triggered: bool,
+}
+#[cfg(not(northstar_e1000_test))]
+impl IoApicRouteRecord {
+    const EMPTY: Self = Self {
+        active: false,
+        irq: 0,
+        vector: 0,
+        id: 0,
+        pin: 0,
+        gsi: 0,
+        address: 0,
+        active_low: false,
+        level_triggered: false,
+    };
+}
 static mut OBSERVED_FPU_A_OK: bool = false;
 static mut OBSERVED_FPU_B_OK: bool = false;
 static mut OBSERVED_IPC_SEND: bool = false;
@@ -1133,11 +1167,11 @@ fn initialize_ps2_keyboard() -> bool {
 
 #[derive(Clone, Copy)]
 #[cfg(not(northstar_e1000_test))]
-struct LapicTimerCalibration {
+struct LocalApicSetup {
     base: u64,
     processors: u8,
-    io_apics: u8,
-    initial_count: u32,
+    madt: acpi::MadtInfo,
+    initial_count: Option<u32>,
 }
 
 fn read_msr(index: u32) -> u64 {
@@ -1219,7 +1253,11 @@ fn calibrate_lapic_timer_with_pit2() -> Option<u32> {
 }
 
 #[cfg(not(northstar_e1000_test))]
-fn initialize_local_apic_timer() -> Result<LapicTimerCalibration, &'static str> {
+fn initialize_local_apic(timer_enabled: bool) -> Result<LocalApicSetup, &'static str> {
+    unsafe {
+        addr_of_mut!(LAPIC_APIC_ACTIVE).write(false);
+        addr_of_mut!(LAPIC_TIMER_ACTIVE).write(false);
+    }
     let cpuid = core::arch::x86_64::__cpuid(1);
     if cpuid.edx & (1 << 9) == 0 {
         return Err("cpu_apic_feature_missing");
@@ -1248,22 +1286,200 @@ fn initialize_local_apic_timer() -> Result<LapicTimerCalibration, &'static str> 
     lapic_write(0x080, 0); // Accept all external vectors at the local APIC.
     lapic_write(LAPIC_SVR_OFFSET, (1 << 8) | LAPIC_SPURIOUS_VECTOR);
     lapic_write(LAPIC_LVT_TIMER_OFFSET, (1 << 16) | LAPIC_TIMER_VECTOR);
-    let Some(initial_count) = calibrate_lapic_timer_with_pit2() else {
-        return Err("pit2_calibration_timeout");
+    let initial_count = if timer_enabled {
+        let Some(initial_count) = calibrate_lapic_timer_with_pit2() else {
+            return Err("pit2_calibration_timeout");
+        };
+        lapic_write(LAPIC_EOI_OFFSET, 0);
+        lapic_write(
+            LAPIC_LVT_TIMER_OFFSET,
+            (1 << 17) | LAPIC_TIMER_VECTOR, // Unmasked periodic mode at the calibrated rate.
+        );
+        lapic_write(LAPIC_INITIAL_COUNT_OFFSET, initial_count);
+        unsafe { addr_of_mut!(LAPIC_TIMER_ACTIVE).write(true) };
+        Some(initial_count)
+    } else {
+        None
     };
-    lapic_write(LAPIC_EOI_OFFSET, 0);
-    lapic_write(
-        LAPIC_LVT_TIMER_OFFSET,
-        (1 << 17) | LAPIC_TIMER_VECTOR, // Unmasked periodic mode at the calibrated rate.
-    );
-    lapic_write(LAPIC_INITIAL_COUNT_OFFSET, initial_count);
-    unsafe { addr_of_mut!(LAPIC_TIMER_ACTIVE).write(true) };
-    Ok(LapicTimerCalibration {
+    unsafe { addr_of_mut!(LAPIC_APIC_ACTIVE).write(true) };
+    Ok(LocalApicSetup {
         base: madt.local_apic_address,
         processors: madt.enabled_processors,
-        io_apics: madt.io_apics,
+        madt,
         initial_count,
     })
+}
+
+#[cfg(not(northstar_e1000_test))]
+fn configured_ioapic_irq_mask(records: &[IoApicRouteRecord; 2]) -> u16 {
+    records.iter().fold(0u16, |mask, record| {
+        if record.active && record.irq < 16 {
+            mask | (1u16 << record.irq)
+        } else {
+            mask
+        }
+    })
+}
+
+/// Disable routes left by an earlier call before the legacy PIC is reconfigured.
+/// An entry that cannot be read back as masked remains recorded so its PIC line
+/// is never opened as a duplicate path.
+#[cfg(not(northstar_e1000_test))]
+fn disable_configured_ioapic_routes() -> u16 {
+    let mut records = unsafe { addr_of!(IOAPIC_ROUTE_RECORDS).read() };
+    for record in &mut records {
+        if !record.active || !map_pci_mmio(record.address, 4096) {
+            continue;
+        }
+        let mut registers = ioapic::MmioRegisters::new(record.address);
+        if ioapic::mask_pin(&mut registers, record.pin).is_ok() {
+            *record = IoApicRouteRecord::EMPTY;
+        }
+    }
+    let active = configured_ioapic_irq_mask(&records);
+    unsafe {
+        addr_of_mut!(IOAPIC_ROUTE_RECORDS).write(records);
+        addr_of_mut!(IOAPIC_ROUTED_IRQS).write(active);
+    }
+    active
+}
+
+#[cfg(not(northstar_e1000_test))]
+fn initialize_ioapic_legacy_routes(
+    madt: acpi::MadtInfo,
+    keyboard_enabled: bool,
+    ata_enabled: bool,
+) -> Result<u16, &'static str> {
+    #[derive(Clone, Copy)]
+    struct Controller {
+        info: acpi::IoApicInfo,
+        entry_count: u16,
+        gsi_end: u32,
+    }
+    let mut controllers: [Option<Controller>; 8] = [None; 8];
+    for (index, info) in madt.io_apic_records[..madt.io_apics as usize]
+        .iter()
+        .copied()
+        .enumerate()
+    {
+        if !map_pci_mmio(info.address, 4096) {
+            return Err("ioapic_mmio_mapping_failed");
+        }
+        let mut registers = ioapic::MmioRegisters::new(info.address);
+        if ioapic::read_id(&mut registers) != info.id {
+            return Err("ioapic_id_mismatch");
+        }
+        let entry_count = ioapic::redirection_count(ioapic::read_version(&mut registers))
+            .ok_or("ioapic_version_unsupported")?;
+        let gsi_end = info
+            .gsi_base
+            .checked_add(u32::from(entry_count))
+            .ok_or("ioapic_gsi_range_overflow")?;
+        for previous in controllers[..index].iter().flatten() {
+            if info.gsi_base < previous.gsi_end && previous.info.gsi_base < gsi_end {
+                return Err("ioapic_gsi_ranges_overlap");
+            }
+        }
+        controllers[index] = Some(Controller {
+            info,
+            entry_count,
+            gsi_end,
+        });
+    }
+
+    let mut requested = [None; 2];
+    let mut requested_count = 0usize;
+    if keyboard_enabled {
+        requested[requested_count] = Some((1u8, IDT_KEYBOARD_VECTOR as u8));
+        requested_count += 1;
+    }
+    if ata_enabled {
+        requested[requested_count] = Some((14u8, 46u8));
+        requested_count += 1;
+    }
+    if requested_count == 0 {
+        return Ok(0);
+    }
+
+    let destination_apic_id = (lapic_read(0x020) >> 24) as u8;
+    let mut routes = [IoApicRouteRecord::EMPTY; 2];
+    for (index, request) in requested[..requested_count].iter().flatten().enumerate() {
+        let (irq, vector) = *request;
+        let isa_route = madt.isa_route(irq).ok_or("ioapic_isa_source_unsupported")?;
+        let controller = controllers[..madt.io_apics as usize]
+            .iter()
+            .flatten()
+            .find(|controller| {
+                controller.info.gsi_base <= isa_route.gsi && isa_route.gsi < controller.gsi_end
+            })
+            .ok_or("ioapic_gsi_not_covered")?;
+        let pin = ioapic::pin_for_gsi(
+            isa_route.gsi,
+            controller.info.gsi_base,
+            controller.entry_count,
+        )
+        .ok_or("ioapic_pin_out_of_range")?;
+        if routes[..index]
+            .iter()
+            .any(|previous| previous.address == controller.info.address && previous.pin == pin)
+        {
+            return Err("ioapic_isa_routes_conflict");
+        }
+        routes[index] = IoApicRouteRecord {
+            active: true,
+            irq,
+            vector,
+            id: controller.info.id,
+            pin,
+            gsi: isa_route.gsi,
+            address: controller.info.address,
+            active_low: isa_route.active_low,
+            level_triggered: isa_route.level_triggered,
+        };
+    }
+
+    for index in 0..requested_count {
+        let route = routes[index];
+        let mut registers = ioapic::MmioRegisters::new(route.address);
+        let result = ioapic::program_route(
+            &mut registers,
+            route.pin,
+            ioapic::RouteConfig {
+                vector: route.vector,
+                destination_apic_id,
+                active_low: route.active_low,
+                level_triggered: route.level_triggered,
+            },
+        );
+        if result.is_err() {
+            let mut unsafe_routes = [IoApicRouteRecord::EMPTY; 2];
+            for (rollback_index, rollback) in routes[..=index].iter().enumerate() {
+                if !rollback.active {
+                    continue;
+                }
+                let mut registers = ioapic::MmioRegisters::new(rollback.address);
+                if ioapic::mask_pin(&mut registers, rollback.pin).is_err() {
+                    unsafe_routes[rollback_index] = *rollback;
+                }
+            }
+            let unsafe_irq_mask = configured_ioapic_irq_mask(&unsafe_routes);
+            if unsafe_irq_mask != 0 {
+                unsafe {
+                    addr_of_mut!(IOAPIC_ROUTE_RECORDS).write(unsafe_routes);
+                    addr_of_mut!(IOAPIC_ROUTED_IRQS).write(unsafe_irq_mask);
+                }
+                return Err("ioapic_route_could_not_be_masked");
+            }
+            return Err("ioapic_route_readback_failed");
+        }
+    }
+
+    let active = configured_ioapic_irq_mask(&routes);
+    unsafe {
+        addr_of_mut!(IOAPIC_ROUTE_RECORDS).write(routes);
+        addr_of_mut!(IOAPIC_ROUTED_IRQS).write(active);
+    }
+    Ok(active)
 }
 
 fn initialize_pic_pit(
@@ -1284,6 +1500,11 @@ fn initialize_pic_pit(
     port_out(0x21, 0x01);
     port_out(0xa1, 0x01);
 
+    #[cfg(not(northstar_e1000_test))]
+    let mut active_ioapic_routes = disable_configured_ioapic_routes();
+    #[cfg(northstar_e1000_test)]
+    let active_ioapic_routes = 0u16;
+
     // PIT channel 0 remains the explicit legacy fallback. Channel 2 is used
     // independently to calibrate a local APIC timer when ACPI MADT is present.
     let divisor = (PIT_INPUT_HZ / PIT_TARGET_HZ) as u16;
@@ -1292,29 +1513,62 @@ fn initialize_pic_pit(
     port_out(0x40, (divisor >> 8) as u8);
 
     #[cfg(not(northstar_e1000_test))]
-    let lapic_timer = if timer_enabled {
-        match initialize_local_apic_timer() {
+    let request_ioapic = cfg!(northstar_ioapic_legacy_routes)
+        && !timer_enabled
+        && nic_irq.map_or(true, |irq| {
+            (!keyboard_enabled || irq != 1) && (!ata_irq_enabled || irq != 14)
+        })
+        && (keyboard_enabled || ata_irq_enabled);
+
+    #[cfg(not(northstar_e1000_test))]
+    let mut apic_setup = None;
+    #[cfg(not(northstar_e1000_test))]
+    let lapic_timer = if timer_enabled || request_ioapic {
+        match initialize_local_apic(timer_enabled) {
             Ok(calibration) => {
-                serial_write(b"NORTHSTAR_APIC_TIMER_READY base=");
-                serial_write_hex(calibration.base);
-                serial_write(b" processors=");
-                serial_write_u32(calibration.processors as u32);
-                serial_write(b" io_apics=");
-                serial_write_u32(calibration.io_apics as u32);
-                serial_write(b" pit2_count=");
-                serial_write_u32(calibration.initial_count);
-                serial_write(b" divider=16\r\n");
-                true
+                let timer_active = calibration.initial_count.is_some();
+                if timer_active {
+                    serial_write(b"NORTHSTAR_APIC_TIMER_READY base=");
+                    serial_write_hex(calibration.base);
+                    serial_write(b" processors=");
+                    serial_write_u32(calibration.processors as u32);
+                    serial_write(b" io_apics=");
+                    serial_write_u32(calibration.madt.io_apics as u32);
+                    serial_write(b" pit2_count=");
+                    serial_write_u32(calibration.initial_count.unwrap_or(0));
+                    serial_write(b" divider=16\r\n");
+                } else {
+                    serial_write(b"NORTHSTAR_LOCAL_APIC_READY base=");
+                    serial_write_hex(calibration.base);
+                    serial_write(b" io_apics=");
+                    serial_write_u32(calibration.madt.io_apics as u32);
+                    serial_write(b" pcat_compat=");
+                    serial_write_u32(calibration.madt.pcat_compat as u32);
+                    serial_write(b" external_timer=masked\r\n");
+                }
+                apic_setup = Some(calibration);
+                timer_active
             }
             Err(reason) => {
-                serial_write(b"NORTHSTAR_APIC_TIMER_UNAVAILABLE reason=");
+                serial_write(if timer_enabled {
+                    &b"NORTHSTAR_APIC_TIMER_UNAVAILABLE reason="[..]
+                } else {
+                    &b"NORTHSTAR_LOCAL_APIC_UNAVAILABLE reason="[..]
+                });
                 serial_write(reason.as_bytes());
-                serial_write(b" fallback=pic_irq0\r\n");
+                serial_write(if timer_enabled {
+                    &b" fallback=pic_irq0\r\n"[..]
+                } else {
+                    &b" fallback=pic_devices\r\n"[..]
+                });
                 false
             }
         }
     } else {
-        unsafe { addr_of_mut!(LAPIC_TIMER_ACTIVE).write(false) };
+        unsafe {
+            addr_of_mut!(LAPIC_APIC_ACTIVE).write(false);
+            addr_of_mut!(LAPIC_TIMER_ACTIVE).write(false);
+        }
         false
     };
     #[cfg(northstar_e1000_test)]
@@ -1324,6 +1578,34 @@ fn initialize_pic_pit(
         // staging-window headroom.
         unsafe { addr_of_mut!(LAPIC_TIMER_ACTIVE).write(false) };
         false
+    };
+
+    #[cfg(not(northstar_e1000_test))]
+    if request_ioapic && active_ioapic_routes == 0 {
+        if let Some(setup) = apic_setup {
+            if setup.madt.pcat_compat {
+                match initialize_ioapic_legacy_routes(
+                    setup.madt,
+                    keyboard_enabled
+                        && cfg!(all(northstar_serial_shell, not(northstar_serial_console))),
+                    ata_irq_enabled,
+                ) {
+                    Ok(routes) => active_ioapic_routes = routes,
+                    Err(reason) => {
+                        serial_write(b"NORTHSTAR_IOAPIC_LEGACY_UNAVAILABLE reason=");
+                        serial_write(reason.as_bytes());
+                        serial_write(b" fallback=pic\r\n");
+                        active_ioapic_routes = unsafe { addr_of!(IOAPIC_ROUTED_IRQS).read() };
+                    }
+                }
+            } else {
+                serial_write(b"NORTHSTAR_IOAPIC_LEGACY_UNAVAILABLE reason=pcat_compat_absent fallback=pic\r\n");
+            }
+        }
+    }
+    #[cfg(not(northstar_e1000_test))]
+    unsafe {
+        addr_of_mut!(IOAPIC_ROUTED_IRQS).write(active_ioapic_routes)
     };
 
     // Keep test IRQ policy intact while enabling only explicitly requested devices.
@@ -1336,7 +1618,9 @@ fn initialize_pic_pit(
     let keyboard_ready = keyboard_enabled && initialize_ps2_keyboard();
     #[cfg(not(all(northstar_serial_shell, not(northstar_serial_console))))]
     let keyboard_ready = false;
-    if keyboard_ready {
+    let keyboard_ioapic = active_ioapic_routes & (1 << 1) != 0;
+    let ata_ioapic = active_ioapic_routes & (1 << 14) != 0;
+    if keyboard_ready && !keyboard_ioapic {
         master_mask &= !0x02;
     }
     if let Some(irq) = nic_irq.filter(|irq| (3..=15).contains(irq)) {
@@ -1347,14 +1631,40 @@ fn initialize_pic_pit(
             master_mask &= !(1 << 2);
         }
     }
-    if ata_irq_enabled {
+    if ata_irq_enabled && !ata_ioapic {
         // The ATA transaction guard unmasks IRQ14 only while a command owns
         // the controller; keep the idle PIC line masked.
         master_mask &= !(1 << 2); // Prepare the master PIC cascade for ATA IRQ14.
     }
     port_out(0x21, master_mask);
     port_out(0xa1, slave_mask);
+    ata_pio::set_ioapic_route_enabled(ata_ioapic);
     if ata_irq_enabled {
+        #[cfg(not(northstar_e1000_test))]
+        if ata_ioapic {
+            let routes = unsafe { addr_of!(IOAPIC_ROUTE_RECORDS).read() };
+            if let Some(route) = routes.iter().find(|route| route.active && route.irq == 14) {
+                serial_write(b"NORTHSTAR_ATA_IRQ_ROUTE_READY irq=14 source=isa gsi=");
+                serial_write_u32(route.gsi);
+                serial_write(b" ioapic_id=");
+                serial_write_u32(route.id as u32);
+                serial_write(b" pin=");
+                serial_write_u32(route.pin as u32);
+                serial_write(b" vector=46 controller=ioapic polarity=");
+                serial_write(if route.active_low { b"low" } else { b"high" });
+                serial_write(b" trigger=");
+                serial_write(if route.level_triggered {
+                    b"level\r\n"
+                } else {
+                    b"edge\r\n"
+                });
+            } else {
+                serial_write(b"NORTHSTAR_ATA_IRQ_ROUTE_READY irq=14 vector=46 pic=8259\r\n");
+            }
+        } else {
+            serial_write(b"NORTHSTAR_ATA_IRQ_ROUTE_READY irq=14 vector=46 pic=8259\r\n");
+        }
+        #[cfg(northstar_e1000_test)]
         serial_write(b"NORTHSTAR_ATA_IRQ_ROUTE_READY irq=14 vector=46 pic=8259\r\n");
     }
     if timer_enabled {
@@ -8502,7 +8812,30 @@ fn handle_keyboard_interrupt() {
             unsafe { (&mut *addr_of_mut!(KEYBOARD_QUEUE)).push(byte) };
         }
     }
-    port_out(0x20, 0x20); // IRQ1 is serviced by the master 8259 PIC.
+    complete_external_irq(1);
+}
+
+fn irq_is_ioapic_routed(irq: u8) -> bool {
+    #[cfg(not(northstar_e1000_test))]
+    if irq < 16 {
+        return unsafe { addr_of!(IOAPIC_ROUTED_IRQS).read() & (1u16 << irq) != 0 };
+    }
+    let _ = irq;
+    false
+}
+
+fn complete_external_irq(irq: u8) {
+    if irq_is_ioapic_routed(irq) {
+        #[cfg(not(northstar_e1000_test))]
+        if unsafe { addr_of!(LAPIC_APIC_ACTIVE).read() } {
+            lapic_write(LAPIC_EOI_OFFSET, 0);
+        }
+        return;
+    }
+    if irq >= 8 {
+        port_out(0xa0, 0x20);
+    }
+    port_out(0x20, 0x20);
 }
 
 fn handle_pic_irq_interrupt(frame_ptr: *mut TrapFrame, vector: u64) -> *mut TrapFrame {
@@ -8515,10 +8848,7 @@ fn handle_pic_irq_interrupt(frame_ptr: *mut TrapFrame, vector: u64) -> *mut Trap
         // Reading ICR first deasserts level-triggered PCI INTx before PIC EOI.
         let _ = e1000::handle_interrupt();
     }
-    if irq >= 8 {
-        port_out(0xa0, 0x20);
-    }
-    port_out(0x20, 0x20);
+    complete_external_irq(irq);
     if is_e1000_line {
         e1000::note_pic_eoi();
     }

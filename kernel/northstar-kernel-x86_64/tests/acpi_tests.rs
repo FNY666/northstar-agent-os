@@ -59,7 +59,20 @@ fn io_apic() -> Vec<u8> {
     let mut entry = vec![0u8; 12];
     entry[0] = 1;
     entry[1] = 12;
+    entry[2] = 2;
     entry[4..8].copy_from_slice(&0xfec0_0000u32.to_le_bytes());
+    entry[8..12].copy_from_slice(&24u32.to_le_bytes());
+    entry
+}
+
+fn isa_override(source: u8, gsi: u32, flags: u16) -> Vec<u8> {
+    let mut entry = vec![0u8; 10];
+    entry[0] = 2;
+    entry[1] = 10;
+    entry[2] = 0;
+    entry[3] = source;
+    entry[4..8].copy_from_slice(&gsi.to_le_bytes());
+    entry[8..10].copy_from_slice(&flags.to_le_bytes());
     entry
 }
 
@@ -192,6 +205,98 @@ fn parses_madt_processor_ioapic_and_address_override() {
     assert_eq!(parsed.local_apic_address, 0xfee0_0000);
     assert_eq!(parsed.enabled_processors, 1);
     assert_eq!(parsed.io_apics, 1);
+    assert_eq!(parsed.io_apic_records[0].id, 2);
+    assert_eq!(parsed.io_apic_records[0].address, 0xfec0_0000);
+    assert_eq!(parsed.io_apic_records[0].gsi_base, 24);
+    assert!(parsed.pcat_compat);
+    assert_eq!(parsed.isa_route(14).unwrap().gsi, 14);
+    assert_eq!(parsed.isa_route(14).unwrap().active_low, false);
+    assert_eq!(parsed.isa_route(14).unwrap().level_triggered, false);
+    assert_eq!(parsed.isa_route(16), None);
+}
+
+#[test]
+fn parses_isa_source_overrides_and_decodes_polarity_and_trigger() {
+    let bytes = madt(
+        &[
+            local_processor(1),
+            io_apic(),
+            isa_override(0, 2, 0),
+            isa_override(1, 9, 0x0f),
+            isa_override(14, 25, 0x07),
+        ],
+        0xfee0_0000,
+    );
+    let parsed = parse_madt(&bytes).unwrap();
+    assert_eq!(
+        parsed.isa_route(0),
+        Some(acpi::IsaInterruptRoute {
+            gsi: 2,
+            active_low: false,
+            level_triggered: false,
+        })
+    );
+    assert_eq!(
+        parsed.isa_route(1),
+        Some(acpi::IsaInterruptRoute {
+            gsi: 9,
+            active_low: true,
+            level_triggered: true,
+        })
+    );
+    assert_eq!(
+        parsed.isa_route(14),
+        Some(acpi::IsaInterruptRoute {
+            gsi: 25,
+            active_low: true,
+            level_triggered: false,
+        })
+    );
+}
+
+#[test]
+fn rejects_invalid_or_duplicate_ioapic_and_isa_override_records() {
+    let mut invalid_ioapic = io_apic();
+    invalid_ioapic[3] = 1;
+    assert_eq!(
+        parse_madt(&madt(&[local_processor(1), invalid_ioapic], 0xfee0_0000)),
+        Err(Error::InvalidMadtEntry)
+    );
+    assert_eq!(
+        parse_madt(&madt(
+            &[local_processor(1), io_apic(), io_apic()],
+            0xfee0_0000
+        )),
+        Err(Error::InvalidMadtEntry)
+    );
+
+    for flags in [0x0002, 0x0008, 0x0010] {
+        assert_eq!(
+            parse_madt(&madt(
+                &[local_processor(1), isa_override(1, 9, flags)],
+                0xfee0_0000
+            )),
+            Err(Error::InvalidMadtEntry),
+            "reserved ISO flags {flags:#x} must be rejected"
+        );
+    }
+    let mut non_isa = isa_override(1, 9, 0);
+    non_isa[2] = 1;
+    assert_eq!(
+        parse_madt(&madt(&[local_processor(1), non_isa], 0xfee0_0000)),
+        Err(Error::InvalidMadtEntry)
+    );
+    assert_eq!(
+        parse_madt(&madt(
+            &[
+                local_processor(1),
+                isa_override(1, 9, 0),
+                isa_override(1, 10, 0),
+            ],
+            0xfee0_0000
+        )),
+        Err(Error::InvalidMadtEntry)
+    );
 }
 
 #[test]
