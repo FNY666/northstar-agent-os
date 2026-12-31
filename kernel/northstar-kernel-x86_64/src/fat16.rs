@@ -898,6 +898,19 @@ impl Volume {
         let old_directory = self.resolve_parent_directory_io(device, cache, &old_parts)?;
         let new_directory = self.resolve_parent_directory_io(device, cache, &new_parts)?;
         if old_directory != new_directory {
+            let source = self.find_lfn_source_io(device, cache, old_directory, &old_name)?;
+            if source.attributes & 0x10 != 0 {
+                return self.move_directory_across_directories_io(
+                    device,
+                    cache,
+                    old_name,
+                    new_name,
+                    old_directory,
+                    new_directory,
+                    old_path,
+                    new_path,
+                );
+            }
             return self.move_file_across_directories_io(
                 device,
                 cache,
@@ -936,6 +949,85 @@ impl Volume {
         entry[..11].copy_from_slice(&new_name);
         self.write_checked_io(device, cache, directory_lba, &sector)?;
         Ok((new_name, directory_lba, directory_offset))
+    }
+
+    #[inline(never)]
+    fn move_directory_across_directories_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        old_name: [u8; 11],
+        new_name: [u8; 11],
+        old_directory: Option<u16>,
+        new_directory: Option<u16>,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<([u8; 11], u32, u16), Error<D::Error>> {
+        let old_long_name = long_name_component::<D::Error>(old_path)?;
+        let new_long_name = long_name_component::<D::Error>(new_path)?;
+        let source = self.find_lfn_source_io(device, cache, old_directory, &old_name)?;
+        if source.attributes & 0x10 == 0 || source.start_cluster < 2 {
+            return Err(Error::UnsupportedOperation);
+        }
+        if !old_long_name.is_empty()
+            && (source.long_name_len as usize != old_long_name.len()
+                || source.long_name[..old_long_name.len()] != *old_long_name)
+        {
+            return Err(Error::FileNotFound);
+        }
+        if self.directory_contains_cluster_io(device, cache, new_directory, source.start_cluster)? {
+            return Err(Error::UnsupportedOperation);
+        }
+        match self.find_directory_entry_io(device, cache, new_directory, &new_name) {
+            Ok(_) => return Err(Error::FileExists),
+            Err(Error::FileNotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let new_lfn_count = lfn_entry_count(new_long_name);
+        let (slots, slot_count) = self.find_directory_slots_io(
+            device,
+            cache,
+            new_directory,
+            new_lfn_count + 1,
+        )?;
+        let (new_lba, new_offset) = slots[new_lfn_count];
+        if new_lfn_count != 0 {
+            self.write_lfn_entries_io(
+                device,
+                cache,
+                new_name,
+                new_long_name,
+                &slots[..slot_count - 1],
+            )?;
+        }
+        let mut destination = [0u8; SECTOR_SIZE];
+        cache.read(self, device, new_lba, &mut destination)?;
+        let new_at = usize::from(new_offset);
+        if new_at > SECTOR_SIZE - 32
+            || !new_at.is_multiple_of(32)
+            || (destination[new_at] != 0 && destination[new_at] != 0xe5)
+        {
+            return Err(Error::FileExists);
+        }
+        let mut moved_entry = [0u8; 32];
+        moved_entry[..11].copy_from_slice(&new_name);
+        moved_entry[11] = source.attributes;
+        moved_entry[26..28].copy_from_slice(&source.start_cluster.to_le_bytes());
+        destination[new_at..new_at + 32].copy_from_slice(&moved_entry);
+        self.write_checked_io(device, cache, new_lba, &destination)?;
+        self.update_directory_parent_io(device, cache, source.start_cluster, new_directory)?;
+
+        for &(lfn_lba, lfn_offset) in &source.lfn_slots[..source.lfn_count as usize] {
+            let mut deleted_lfn = [0u8; SECTOR_SIZE];
+            cache.read(self, device, lfn_lba, &mut deleted_lfn)?;
+            deleted_lfn[usize::from(lfn_offset)] = 0xe5;
+            self.write_checked_io(device, cache, lfn_lba, &deleted_lfn)?;
+        }
+        let mut deleted_short = [0u8; SECTOR_SIZE];
+        cache.read(self, device, source.directory_lba, &mut deleted_short)?;
+        deleted_short[usize::from(source.directory_offset)] = 0xe5;
+        self.write_checked_io(device, cache, source.directory_lba, &deleted_short)?;
+        Ok((new_name, new_lba, new_offset))
     }
 
     #[inline(never)]
@@ -2633,6 +2725,88 @@ impl Volume {
             self.validate_next_cluster(next, max_cluster, &chain.clusters[..chain.count])?;
             current = next;
         }
+    }
+
+    #[inline(never)]
+    fn directory_parent_cluster_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        cluster: u16,
+    ) -> Result<Option<u16>, Error<D::Error>> {
+        if cluster < 2 {
+            return Err(Error::InvalidStartCluster);
+        }
+        let lba = self.cluster_sector_lba(cluster, 0)?;
+        let mut sector = [0u8; SECTOR_SIZE];
+        cache.read(self, device, lba, &mut sector)?;
+        let dot = &sector[..32];
+        let dotdot = &sector[32..64];
+        if dot[..11] != *b".          "
+            || dot[11] & 0x10 == 0
+            || read_u16(dot, 26) != cluster
+            || dotdot[..11] != *b"..         "
+            || dotdot[11] & 0x10 == 0
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+        let parent = read_u16(dotdot, 26);
+        if parent == 0 {
+            Ok(None)
+        } else if parent < 2 {
+            Err(Error::InvalidStartCluster)
+        } else {
+            Ok(Some(parent))
+        }
+    }
+
+    #[inline(never)]
+    fn directory_contains_cluster_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        mut directory: Option<u16>,
+        wanted: u16,
+    ) -> Result<bool, Error<D::Error>> {
+        let mut seen = [0u16; MAX_FILE_CLUSTERS];
+        let mut count = 0usize;
+        while let Some(cluster) = directory {
+            if cluster == wanted {
+                return Ok(true);
+            }
+            if count == seen.len() || seen[..count].contains(&cluster) {
+                return Err(Error::ClusterLoop);
+            }
+            seen[count] = cluster;
+            count += 1;
+            directory = self.directory_parent_cluster_io(device, cache, cluster)?;
+        }
+        Ok(false)
+    }
+
+    #[inline(never)]
+    fn update_directory_parent_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        cluster: u16,
+        parent: Option<u16>,
+    ) -> Result<(), Error<D::Error>> {
+        let lba = self.cluster_sector_lba(cluster, 0)?;
+        let mut sector = [0u8; SECTOR_SIZE];
+        cache.read(self, device, lba, &mut sector)?;
+        let dot = &sector[..32];
+        let dotdot = &sector[32..64];
+        if dot[..11] != *b".          "
+            || dot[11] & 0x10 == 0
+            || read_u16(dot, 26) != cluster
+            || dotdot[..11] != *b"..         "
+            || dotdot[11] & 0x10 == 0
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+        sector[58..60].copy_from_slice(&parent.unwrap_or(0).to_le_bytes());
+        self.write_checked_io(device, cache, lba, &sector)
     }
 
     #[inline(never)]

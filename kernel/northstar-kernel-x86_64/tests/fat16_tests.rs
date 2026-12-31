@@ -638,10 +638,16 @@ fn renames_nonempty_nested_directory_without_moving_its_subtree() {
     volume
         .create_directory(&mut disk, "OTHER", &mut scratch)
         .expect("create second parent");
+    volume
+        .rename_file(&mut disk, "SUBDIR/RENAMED", "OTHER/MOVED")
+        .expect("move non-empty directory across parents");
     assert_eq!(
-        volume.rename_file(&mut disk, "SUBDIR/RENAMED", "OTHER/MOVED"),
-        Err(Error::UnsupportedOperation)
+        volume.open_file(&mut disk, "SUBDIR/RENAMED/CHILD.TXT"),
+        Err(Error::FileNotFound)
     );
+    assert!(volume
+        .open_file(&mut disk, "OTHER/MOVED/CHILD.TXT")
+        .is_ok());
 }
 
 #[test]
@@ -686,10 +692,86 @@ fn moves_a_file_across_parent_directories_without_reallocating_its_chain() {
     volume
         .create_directory(&mut disk, "SUBDIR/DIR", &mut scratch)
         .expect("create directory source");
+    volume
+        .rename_file(&mut disk, "SUBDIR/DIR", "OTHER/DIR")
+        .expect("move directory across parents");
     assert_eq!(
-        volume.rename_file(&mut disk, "SUBDIR/DIR", "OTHER/DIR"),
+        volume.open_file(&mut disk, "SUBDIR/DIR"),
+        Err(Error::FileNotFound)
+    );
+    assert!(volume.open_file(&mut disk, "OTHER/DIR").is_err());
+}
+
+#[test]
+fn moves_a_nested_directory_across_parents_and_updates_dotdot() {
+    let mut disk = MemoryDisk::new();
+    let mut cache = SectorCache::new();
+    let mut volume = Volume::mount_cached(&mut disk, &mut cache).expect("mount");
+    let mut scratch = [0u8; 512];
+    volume
+        .create_directory(&mut disk, "SOURCE", &mut scratch)
+        .expect("create source parent");
+    volume
+        .create_directory(&mut disk, "TARGET", &mut scratch)
+        .expect("create target parent");
+    volume
+        .create_directory(&mut disk, "SOURCE/Nested Directory", &mut scratch)
+        .expect("create nested directory");
+    volume
+        .create_directory(&mut disk, "SOURCE/Nested Directory/INNER", &mut scratch)
+        .expect("create nested descendant");
+    let mut file = volume
+        .create_file(&mut disk, "SOURCE/Nested Directory/INNER/PAYLOAD.TXT")
+        .expect("create descendant file");
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, b"directory move payload"),
+        Ok(22)
+    );
+    let moved_cluster = volume
+        .open_file(&mut disk, "SOURCE/Nested Directory/INNER/PAYLOAD.TXT")
+        .expect("open descendant")
+        .start_cluster();
+    assert!(
+        volume
+            .rename_file(
+                &mut disk,
+                "SOURCE/Nested Directory",
+                "TARGET/Moved Nested Directory",
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        volume.open_file(&mut disk, "SOURCE/Nested Directory/INNER/PAYLOAD.TXT"),
+        Err(Error::FileNotFound)
+    );
+    let reopened = volume
+        .open_file(
+            &mut disk,
+            "TARGET/Moved Nested Directory/INNER/PAYLOAD.TXT",
+        )
+        .expect("open descendant after directory move");
+    assert_eq!(reopened.start_cluster(), moved_cluster);
+    let mut output = [0xa5; 32];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 0, &mut output),
+        Ok(22)
+    );
+    assert_eq!(&output[..22], b"directory move payload");
+    assert_eq!(
+        volume.rename_file(
+            &mut disk,
+            "TARGET/Moved Nested Directory",
+            "TARGET/Moved Nested Directory/INNER/LOOP",
+        ),
         Err(Error::UnsupportedOperation)
     );
+    let remounted = mounted(&mut disk);
+    assert!(remounted
+        .open_file(
+            &mut disk,
+            "TARGET/Moved Nested Directory/INNER/PAYLOAD.TXT",
+        )
+        .is_ok());
 }
 
 #[test]
