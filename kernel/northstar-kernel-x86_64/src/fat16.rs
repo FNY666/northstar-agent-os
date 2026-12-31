@@ -516,6 +516,19 @@ pub struct LongName {
     len: u8,
 }
 
+#[derive(Clone, Copy)]
+struct LfnSource {
+    start_cluster: u16,
+    size: u32,
+    directory_lba: u32,
+    directory_offset: u16,
+    attributes: u8,
+    long_name: [u8; MAX_LFN_BYTES],
+    long_name_len: u8,
+    lfn_slots: [(u32, u16); MAX_LFN_ENTRIES],
+    lfn_count: u8,
+}
+
 impl LongName {
     pub const fn empty() -> Self {
         Self { bytes: [0; MAX_LFN_BYTES], len: 0 }
@@ -937,57 +950,67 @@ impl Volume {
         old_path: &str,
         new_path: &str,
     ) -> Result<([u8; 11], u32, u16), Error<D::Error>> {
-        if !long_name_component::<D::Error>(old_path)?.is_empty()
-            || !long_name_component::<D::Error>(new_path)?.is_empty()
-        {
+        let old_long_name = long_name_component::<D::Error>(old_path)?;
+        let new_long_name = long_name_component::<D::Error>(new_path)?;
+        let source = self.find_lfn_source_io(device, cache, old_directory, &old_name)?;
+        if source.attributes & 0x10 != 0 {
             return Err(Error::UnsupportedOperation);
         }
-        let (start_cluster, size, old_lba, old_offset, attributes) =
-            self.find_directory_entry_io(device, cache, old_directory, &old_name)?;
-        if attributes & 0x10 != 0 {
-            return Err(Error::UnsupportedOperation);
+        if !old_long_name.is_empty()
+            && (source.long_name_len as usize != old_long_name.len()
+                || source.long_name[..old_long_name.len()] != *old_long_name)
+        {
+            return Err(Error::FileNotFound);
         }
         match self.find_directory_entry_io(device, cache, new_directory, &new_name) {
             Ok(_) => return Err(Error::FileExists),
             Err(Error::FileNotFound) => {}
             Err(error) => return Err(error),
         }
-        let (new_lba, new_offset) = self.find_directory_slot_io(device, cache, new_directory)?;
-        let mut old_sector = [0u8; SECTOR_SIZE];
-        cache.read(self, device, old_lba, &mut old_sector)?;
-        let old_at = usize::from(old_offset);
-        if old_at > SECTOR_SIZE - 32
-            || !old_at.is_multiple_of(32)
-            || old_sector[old_at..old_at + 11] != old_name
-            || old_sector[old_at + 11] != attributes
-            || read_u16(&old_sector[old_at..], 26) != start_cluster
-            || read_u32(&old_sector[old_at..], 28) != size
-        {
-            return Err(Error::UnsupportedOperation);
+        let new_lfn_count = lfn_entry_count(new_long_name);
+        let (slots, slot_count) = self.find_directory_slots_io(
+            device,
+            cache,
+            new_directory,
+            new_lfn_count + 1,
+        )?;
+        let (new_lba, new_offset) = slots[new_lfn_count];
+        if new_lfn_count != 0 {
+            self.write_lfn_entries_io(
+                device,
+                cache,
+                new_name,
+                new_long_name,
+                &slots[..slot_count - 1],
+            )?;
         }
-        let mut new_sector = [0u8; SECTOR_SIZE];
-        cache.read(self, device, new_lba, &mut new_sector)?;
+        let mut destination = [0u8; SECTOR_SIZE];
+        cache.read(self, device, new_lba, &mut destination)?;
         let new_at = usize::from(new_offset);
         if new_at > SECTOR_SIZE - 32
             || !new_at.is_multiple_of(32)
-            || (new_sector[new_at] != 0 && new_sector[new_at] != 0xe5)
+            || (destination[new_at] != 0 && destination[new_at] != 0xe5)
         {
             return Err(Error::FileExists);
         }
-        let original_new = new_sector;
         let mut moved_entry = [0u8; 32];
-        moved_entry.copy_from_slice(&old_sector[old_at..old_at + 32]);
         moved_entry[..11].copy_from_slice(&new_name);
-        new_sector[new_at..new_at + 32].copy_from_slice(&moved_entry);
-        self.write_checked_io(device, cache, new_lba, &new_sector)?;
+        moved_entry[11] = source.attributes;
+        moved_entry[26..28].copy_from_slice(&source.start_cluster.to_le_bytes());
+        moved_entry[28..32].copy_from_slice(&source.size.to_le_bytes());
+        destination[new_at..new_at + 32].copy_from_slice(&moved_entry);
+        self.write_checked_io(device, cache, new_lba, &destination)?;
 
-        let mut deleted_sector = old_sector;
-        mark_lfn_prefix(&mut deleted_sector, old_at);
-        deleted_sector[old_at] = 0xe5;
-        if let Err(error) = self.write_checked_io(device, cache, old_lba, &deleted_sector) {
-            let _ = self.write_checked_io(device, cache, new_lba, &original_new);
-            return Err(error);
+        for &(lfn_lba, lfn_offset) in &source.lfn_slots[..source.lfn_count as usize] {
+            let mut deleted_lfn = [0u8; SECTOR_SIZE];
+            cache.read(self, device, lfn_lba, &mut deleted_lfn)?;
+            deleted_lfn[usize::from(lfn_offset)] = 0xe5;
+            self.write_checked_io(device, cache, lfn_lba, &deleted_lfn)?;
         }
+        let mut deleted_short = [0u8; SECTOR_SIZE];
+        cache.read(self, device, source.directory_lba, &mut deleted_short)?;
+        deleted_short[usize::from(source.directory_offset)] = 0xe5;
+        self.write_checked_io(device, cache, source.directory_lba, &deleted_short)?;
         Ok((new_name, new_lba, new_offset))
     }
 
@@ -2610,6 +2633,132 @@ impl Volume {
             self.validate_next_cluster(next, max_cluster, &chain.clusters[..chain.count])?;
             current = next;
         }
+    }
+
+    #[inline(never)]
+    fn find_lfn_source_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        directory_cluster: Option<u16>,
+        wanted: &[u8; 11],
+    ) -> Result<LfnSource, Error<D::Error>> {
+        let mut sector = [0u8; SECTOR_SIZE];
+        let mut pending = [0u8; MAX_LFN_BYTES];
+        let mut pending_slots = [(0u32, 0u16); MAX_LFN_ENTRIES];
+        let mut pending_len = 0usize;
+        let mut pending_count = 0usize;
+        let mut pending_checksum = 0u8;
+        let mut pending_valid = false;
+        let mut scanned = 0u32;
+        let (sector_count, entry_limit, chain) = if let Some(cluster) = directory_cluster {
+            let chain = self.directory_chain_io(device, cache, cluster)?;
+            (chain.count * self.sectors_per_cluster as usize, u32::MAX, Some(chain))
+        } else {
+            (self.root_dir_sectors as usize, u32::from(self.root_entries), None)
+        };
+        for sector_index in 0..sector_count {
+            let lba = if let Some(chain) = &chain {
+                self.cluster_sector_lba(
+                    chain.clusters[sector_index / self.sectors_per_cluster as usize],
+                    (sector_index % self.sectors_per_cluster as usize) as u32,
+                )?
+            } else {
+                self.root_start.checked_add(sector_index as u32).ok_or(Error::InvalidGeometry)?
+            };
+            cache.read(self, device, lba, &mut sector)?;
+            for (entry_index, entry) in sector.chunks_exact(32).enumerate() {
+                if scanned == entry_limit || entry[0] == 0 {
+                    return Err(Error::FileNotFound);
+                }
+                scanned += 1;
+                let offset = (entry_index * 32) as u16;
+                if entry[0] == 0xe5 {
+                    pending = [0; MAX_LFN_BYTES];
+                    pending_slots = [(0, 0); MAX_LFN_ENTRIES];
+                    pending_len = 0;
+                    pending_count = 0;
+                    pending_valid = false;
+                    continue;
+                }
+                if entry[11] == 0x0f {
+                    let ordinal = usize::from(entry[0] & 0x1f);
+                    if ordinal == 0 || ordinal > MAX_LFN_ENTRIES {
+                        pending_valid = false;
+                        continue;
+                    }
+                    if entry[0] & 0x40 != 0 {
+                        pending = [0; MAX_LFN_BYTES];
+                        pending_slots = [(0, 0); MAX_LFN_ENTRIES];
+                        pending_len = 0;
+                        pending_count = ordinal;
+                        pending_checksum = entry[13];
+                        pending_valid = true;
+                    }
+                    if !pending_valid || ordinal > pending_count {
+                        continue;
+                    }
+                    pending_slots[ordinal - 1] = (lba, offset);
+                    let start = (ordinal - 1) * 13;
+                    for index in 0..13 {
+                        let field_offset = if index < 5 {
+                            1 + index * 2
+                        } else if index < 11 {
+                            14 + (index - 5) * 2
+                        } else {
+                            28 + (index - 11) * 2
+                        };
+                        let unit = read_u16(entry, field_offset);
+                        if unit == 0 {
+                            pending_len = core::cmp::max(pending_len, start + index);
+                            break;
+                        }
+                        if unit == 0xffff || unit > 0x7f || start + index >= MAX_LFN_BYTES {
+                            pending_valid = false;
+                            break;
+                        }
+                        pending[start + index] = unit as u8;
+                        pending_len = core::cmp::max(pending_len, start + index + 1);
+                    }
+                    continue;
+                }
+                if entry[11] & 0x08 != 0 {
+                    pending_valid = false;
+                    continue;
+                }
+                if &entry[..11] != wanted {
+                    pending = [0; MAX_LFN_BYTES];
+                    pending_slots = [(0, 0); MAX_LFN_ENTRIES];
+                    pending_len = 0;
+                    pending_count = 0;
+                    pending_valid = false;
+                    continue;
+                }
+                let has_lfn = pending_valid
+                    && pending_count != 0
+                    && pending_len != 0
+                    && pending_checksum == lfn_checksum(*wanted);
+                let mut long_name = [0u8; MAX_LFN_BYTES];
+                let (long_name_len, lfn_count, lfn_slots) = if has_lfn {
+                    long_name[..pending_len].copy_from_slice(&pending[..pending_len]);
+                    (pending_len as u8, pending_count as u8, pending_slots)
+                } else {
+                    (0, 0, [(0, 0); MAX_LFN_ENTRIES])
+                };
+                return Ok(LfnSource {
+                    start_cluster: read_u16(entry, 26),
+                    size: read_u32(entry, 28),
+                    directory_lba: lba,
+                    directory_offset: offset,
+                    attributes: entry[11],
+                    long_name,
+                    long_name_len,
+                    lfn_slots,
+                    lfn_count,
+                });
+            }
+        }
+        Err(Error::FileNotFound)
     }
 
     #[inline(never)]

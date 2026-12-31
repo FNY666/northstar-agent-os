@@ -339,6 +339,45 @@ fn supports_lfn_create_list_open_delete_and_nested_cold_mount() {
 }
 
 #[test]
+fn moves_lfn_file_across_parent_directories_without_reallocating_chain() {
+    let mut disk = MemoryDisk::new();
+    let mut cache = SectorCache::new();
+    let mut volume = Volume::mount_cached(&mut disk, &mut cache).expect("mount");
+    let mut scratch = [0u8; 512];
+    volume
+        .create_directory(&mut disk, "SUBDIR", &mut scratch)
+        .expect("create source parent");
+    volume
+        .create_directory(&mut disk, "OTHER", &mut scratch)
+        .expect("create destination parent");
+    let old_path = "SUBDIR/Northstar Cross Parent Source.txt";
+    let new_path = "OTHER/Northstar Cross Parent Arrived.txt";
+    let mut file = volume.create_file(&mut disk, old_path).expect("create LFN source");
+    let payload = b"LFN cross parent move payload";
+    assert_eq!(volume.write_file_at(&mut disk, &mut file, 0, payload), Ok(payload.len()));
+    let original_cluster = file.start_cluster();
+
+    volume
+        .rename_file(&mut disk, old_path, new_path)
+        .expect("move LFN across parent directories");
+    assert_eq!(volume.open_file(&mut disk, old_path), Err(Error::FileNotFound));
+    let moved = volume.open_file(&mut disk, new_path).expect("open moved LFN");
+    assert_eq!(moved.start_cluster(), original_cluster);
+    let mut output = [0xa5; 64];
+    assert_eq!(volume.read_file_at(&mut disk, moved, 0, &mut output), Ok(payload.len()));
+    assert_eq!(&output[..payload.len()], payload);
+    let mut names = [LongName::empty(); 8];
+    let count = volume
+        .list_directory_long_names(&mut disk, "OTHER", &mut names)
+        .expect("list destination LFN entries");
+    assert!(names[..count]
+        .iter()
+        .any(|name| name.as_bytes() == b"Northstar Cross Parent Arrived.txt"));
+    let remounted = mounted(&mut disk);
+    assert!(remounted.open_file(&mut disk, new_path).is_ok());
+}
+
+#[test]
 fn reads_a_root_8_3_file_across_clusters_and_preserves_exact_bytes() {
     let mut disk = MemoryDisk::new();
     let volume = mounted(&mut disk);
