@@ -563,6 +563,13 @@ try:
         cursor = wait_for(b"northstar# ", cursor, seconds=15)
         cycle = bytes(output[before:cursor])
         if b"error: audit capacity full; child could not be reaped" in cycle:
+            if os.environ.get("NORTHSTAR_WAIT_REAP_AUDIT_FULL_TEST") == "1":
+                if b"NORTHSTAR_WAIT_REAP_AUDIT_FULL_ARMED count=255" not in cycle:
+                    raise RuntimeError("wait/reap boundary test did not arm at audit count 255")
+                if b"NORTHSTAR_WAIT_REAP_AUDIT_FULL_RETAINED audit=256 child_terminal=1 cr3_nonzero=1 owned_frames=" not in cycle:
+                    raise RuntimeError("AuditFull did not preserve terminal child resources at count 256")
+                if b"NORTHSTAR_KERNEL_FAIL" in cycle:
+                    raise RuntimeError("wait/reap AuditFull caused a fatal kernel failure")
             if b"child exit code:" in cycle:
                 raise RuntimeError("audit failure was also printed as a child exit code")
             audit_full = True

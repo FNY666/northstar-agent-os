@@ -80,6 +80,7 @@ HOST_TESTS=(
 )
 QEMU_TESTS=(
   run-root-shell-qemu.sh
+  run-root-shell-audit-wait-reap-full.sh
   run-bios-multistage-qemu.sh
   run-elf-rejection-qemu.sh
   run-fat16-user-abi-qemu.sh

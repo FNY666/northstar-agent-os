@@ -1007,6 +1007,76 @@ fn dispatch_from_trap(
     kernel.dispatch(context, call)
 }
 
+fn wait_reap_audit_full_error(
+    frame: &mut TrapFrame,
+    child_id: TaskId,
+    child_runtime: &RuntimeTask,
+) -> *mut TrapFrame {
+    if option_env!("NORTHSTAR_WAIT_REAP_AUDIT_FULL_TEST").is_some() {
+        let kernel = unsafe { kernel_mut() };
+        let child_terminal = kernel.task_record(child_id).is_some_and(|record| {
+            matches!(
+                record.state,
+                TaskState::Exited | TaskState::Terminated | TaskState::Faulted
+            )
+        });
+        if kernel.audit_count() == 256
+            && child_terminal
+            && child_runtime.cr3 != 0
+            && child_runtime.owned_frames.count > 0
+        {
+            serial_write(b"NORTHSTAR_WAIT_REAP_AUDIT_FULL_RETAINED audit=256 child_terminal=1 cr3_nonzero=1 owned_frames=");
+            serial_write_u32(child_runtime.owned_frames.count as u32);
+            serial_write(b"\r\n");
+        } else {
+            serial_write(b"NORTHSTAR_WAIT_REAP_AUDIT_FULL_RETAINED_FAIL\r\n");
+            exit_qemu(0x11);
+        }
+    }
+    frame.rax = syscall_error(KernelError::AuditFull) as u64;
+    frame.rdx = 0;
+    frame as *mut TrapFrame
+}
+
+static mut WAIT_REAP_AUDIT_FULL_TEST_TERMINAL_WAITS: u32 = 0;
+
+fn maybe_arm_wait_reap_audit_full_test(kernel: &mut Kernel, task_id: u32, child_task_id: TaskId) {
+    if option_env!("NORTHSTAR_WAIT_REAP_AUDIT_FULL_TEST").is_none() {
+        return;
+    }
+    let Some(child) = kernel.task_record(child_task_id) else {
+        return;
+    };
+    if !matches!(
+        child.state,
+        TaskState::Exited | TaskState::Terminated | TaskState::Faulted
+    ) {
+        return;
+    }
+    let terminal_wait_number = unsafe {
+        let counter = addr_of_mut!(WAIT_REAP_AUDIT_FULL_TEST_TERMINAL_WAITS);
+        let next = counter.read().saturating_add(1);
+        counter.write(next);
+        next
+    };
+    if terminal_wait_number != 2 {
+        return;
+    }
+    while kernel.audit_count() < 255 {
+        if dispatch_from_trap(kernel, task_id, Syscall::QueryContract).is_err() {
+            serial_write(b"NORTHSTAR_WAIT_REAP_AUDIT_FULL_PREFILL_FAILED\r\n");
+            return;
+        }
+    }
+    if kernel.audit_count() != 255 {
+        serial_write(b"NORTHSTAR_WAIT_REAP_AUDIT_FULL_PREFILL_FAILED\r\n");
+        return;
+    }
+    serial_write(b"NORTHSTAR_WAIT_REAP_AUDIT_FULL_ARMED count=255 child=");
+    serial_write_u32(child_task_id.get());
+    serial_write(b" terminal=1\r\n");
+}
+
 fn syscall_error(error: KernelError) -> i64 {
     match error {
         KernelError::PermissionDenied | KernelError::RootProtected => ABI_PERMISSION_DENIED,
@@ -5639,6 +5709,7 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
             let result = {
                 let kernel = unsafe { kernel_mut() };
                 task_id_from_raw(kernel, child_raw).map(|child_task_id| {
+                    maybe_arm_wait_reap_audit_full_test(kernel, task_id, child_task_id);
                     dispatch_from_trap(
                         kernel,
                         task_id,
@@ -5689,9 +5760,15 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                             },
                         )
                     };
-                    if !matches!(reaped, Ok(KernelReply::TaskReaped(_))) {
-                        serial_write(b"NORTHSTAR_KERNEL_FAIL waited_child_reap_rejected\r\n");
-                        exit_qemu(0x11);
+                    match reaped {
+                        Ok(KernelReply::TaskReaped(_)) => {}
+                        Err(KernelError::AuditFull) => {
+                            return wait_reap_audit_full_error(frame, child_record.id, &child_runtime);
+                        }
+                        _ => {
+                            serial_write(b"NORTHSTAR_KERNEL_FAIL waited_child_reap_rejected\r\n");
+                            exit_qemu(0x11);
+                        }
                     }
                     let released_frames = retire_child_slot(child_index, &mut child_runtime);
                     let exit_code = child_record.exit_code.unwrap_or(ABI_INVALID_STATE as i32);
@@ -5840,9 +5917,15 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                         let kernel = unsafe { kernel_mut() };
                         dispatch_from_trap(kernel, task_id, Syscall::ReapChild { task_id: child_record.id })
                     };
-                    if !matches!(reaped, Ok(KernelReply::TaskReaped(_))) {
-                        serial_write(b"NORTHSTAR_KERNEL_FAIL timed_wait_child_reap\r\n");
-                        exit_qemu(0x11);
+                    match reaped {
+                        Ok(KernelReply::TaskReaped(_)) => {}
+                        Err(KernelError::AuditFull) => {
+                            return wait_reap_audit_full_error(frame, child_record.id, &child_runtime);
+                        }
+                        _ => {
+                            serial_write(b"NORTHSTAR_KERNEL_FAIL timed_wait_child_reap\r\n");
+                            exit_qemu(0x11);
+                        }
                     }
                     retire_child_slot(child_index, &mut child_runtime);
                     frame.rax = child_record.exit_code.unwrap_or(ABI_INVALID_STATE as i32) as i64 as u64;
