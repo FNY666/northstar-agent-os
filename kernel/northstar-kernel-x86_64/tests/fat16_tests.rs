@@ -6,7 +6,7 @@ mod fat16;
 mod file_abi;
 
 use fat16::{
-    Error, SectorCache, SectorDevice, Volume, MAX_FILE_BYTES, MAX_TRANSFER_SECTORS,
+    Error, LongName, SectorCache, SectorDevice, Volume, MAX_FILE_BYTES, MAX_TRANSFER_SECTORS,
     MAX_WRITE_BYTES, SECTOR_SIZE,
 };
 use std::collections::BTreeMap;
@@ -266,6 +266,42 @@ fn mounted(disk: &mut MemoryDisk) -> Volume {
 }
 
 #[test]
+fn supports_lfn_create_list_open_delete_and_nested_cold_mount() {
+    let mut disk = MemoryDisk::new();
+    let volume = mounted(&mut disk);
+    let long_file = "Northstar Long Filename.txt";
+    assert_eq!(volume.create_file(&mut disk, long_file).unwrap().len(), 0);
+    let mut names = [LongName::empty(); 8];
+    let count = volume.list_root_long_names(&mut disk, &mut names).unwrap();
+    assert!(names[..count]
+        .iter()
+        .any(|name| name.as_bytes() == long_file.as_bytes()));
+    assert!(volume.open_file(&mut disk, long_file).is_ok());
+    assert!(volume.delete_file(&mut disk, long_file, Some(&mut [0u8; 512])).is_ok());
+    assert!(volume.open_file(&mut disk, long_file).is_err());
+
+    let mut scratch = [0u8; 512];
+    volume.create_directory(&mut disk, "Long Parent Directory", Some(&mut scratch)).unwrap();
+    volume.create_directory(&mut disk, "Long Parent Directory/Second Layer", Some(&mut scratch)).unwrap();
+    volume.create_file(
+        &mut disk,
+        "Long Parent Directory/Second Layer/Deep Long File.bin",
+    )
+    .unwrap();
+    let mut nested = [LongName::empty(); 8];
+    let nested_count = volume
+        .list_directory_long_names(&mut disk, "Long Parent Directory/Second Layer", &mut nested)
+        .unwrap();
+    assert!(nested[..nested_count]
+        .iter()
+        .any(|name| name.as_bytes() == b"Deep Long File.bin"));
+    let remounted = mounted(&mut disk);
+    assert!(remounted
+        .open_file(&mut disk, "Long Parent Directory/Second Layer/Deep Long File.bin")
+        .is_ok());
+}
+
+#[test]
 fn reads_a_root_8_3_file_across_clusters_and_preserves_exact_bytes() {
     let mut disk = MemoryDisk::new();
     let volume = mounted(&mut disk);
@@ -365,9 +401,7 @@ fn rejects_invalid_paths_before_scanning_the_root_directory() {
         "INIT//ELF/TOO.TXT",
         "",
         ".ELF",
-        "TOOLONGNAME.ELF",
         "INIT.",
-        "A.B.C",
     ] {
         assert_eq!(
             volume.read_file(&mut disk, path, &mut output),
@@ -902,19 +936,21 @@ fn create_rejects_bad_names_duplicates_and_full_fixed_root_without_touching_disk
     let mut disk = MemoryDisk::new();
     let volume = mounted(&mut disk);
     disk.clear_requests();
-    for bad_name in ["../BAD.TXT", "TOOLONGNAME.TXT", "A.B.C", "BAD."] {
+    for bad_name in ["../BAD.TXT", "BAD."] {
         assert_eq!(
             volume.create_file(&mut disk, bad_name),
             Err(Error::InvalidPath),
             "name={bad_name}"
         );
     }
-    assert!(disk.requests.is_empty());
-    assert!(disk.writes.is_empty());
+    assert!(volume.create_file(&mut disk, "TOOLONGNAME.TXT").is_ok());
+    assert!(!disk.requests.is_empty());
+    disk.clear_requests();
     assert_eq!(
         volume.create_file(&mut disk, "INIT.ELF"),
         Err(Error::FileExists)
     );
+    assert!(disk.writes.is_empty());
 
     let mut full_disk = MemoryDisk::new();
     for slot in 1..512 {

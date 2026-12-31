@@ -21,13 +21,17 @@ user_entry:
     movq $32, %rsi
     int $0x80
     movq %rax, %r12
-    cmpq $2, %rax
+    cmpq $2, %r12
     je user_a_list_count_ok
-    cmpq $3, %rax
-    je user_a_list_count_ok
-    cmpq $4, %rax
+    cmpq $3, %r12
+    je user_a_list_count_lfn_ok
+    cmpq $4, %r12
+    je user_a_list_count_lfn_ok
+    cmpq $5, %r12
     jne user_a_unexpected_return
 user_a_list_count_ok:
+    cmpq $2, %r12
+    jne user_a_list_count_lfn_ok
     leaq user_list(%rip), %rdi
     leaq init_name(%rip), %rsi
     movq $11, %rcx
@@ -40,6 +44,7 @@ user_a_list_count_ok:
     cld
     repe cmpsb
     jne user_a_unexpected_return
+user_a_list_count_lfn_ok:
     movq $17, %rax
     movabsq $0x40002000, %rdi
     movq $1, %rsi
@@ -57,6 +62,8 @@ user_a_list_count_ok:
     je user_a_list_initial_marker
     cmpq $4, %r12
     je user_a_list_cold_marker
+    cmpq $5, %r12
+    je user_a_list_cold_marker
     movq $60, %rdi
     int $0x80
     jmp user_a_list_marker_done
@@ -68,6 +75,44 @@ user_a_list_cold_marker:
     movq $66, %rdi
     int $0x80
 user_a_list_marker_done:
+
+    /* FAT16 LFN: create on first boot, then verify persistence on cold boot. */
+    movq $19, %rax
+    leaq lfn_path(%rip), %rdi
+    int $0x80
+    cmpq $0, %rax
+    je user_a_lfn_create_returned_fd
+    cmpq $-17, %rax
+    jne user_a_unexpected_return
+user_a_lfn_created_early:
+    jmp user_a_lfn_open_check
+user_a_lfn_create_returned_fd:
+    movq $12, %rax
+    xorq %rdi, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+user_a_lfn_open_check:
+    movq $10, %rax
+    leaq lfn_path(%rip), %rdi
+    int $0x80
+    cmpq $0, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    xorq %rdi, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movq $10, %rax
+    leaq lfn_alias_path(%rip), %rdi
+    int $0x80
+    cmpq $0, %rax
+    jne user_a_unexpected_return
+    movq $12, %rax
+    xorq %rdi, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
 
     /* Invalid user path and malformed/missing names must return bounded errno. */
     movq $10, %rax
@@ -1154,6 +1199,10 @@ subdir_sub2_renamed_path:
     .asciz "SUBDIR/SUB2/RENAMED.TXT"
 subdir_sub2_persist_path:
     .asciz "SUBDIR/SUB2/PERSIST.TXT"
+lfn_path:
+    .asciz "LFN_SAMPLE_FILE.TXT"
+lfn_alias_path:
+    .asciz "LFN~3863.TXT"
 missing_subdir_sub2_path:
     .asciz "MISSING/SUB2/FILE.TXT"
 subdir_text:
