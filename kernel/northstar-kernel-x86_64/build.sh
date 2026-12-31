@@ -134,6 +134,19 @@ if ! rustup target list --installed | grep -Fxq "$TARGET"; then
   exit 1
 fi
 mkdir -p "$BUILD_DIR"
+# Fold identical code at link time so the default kernel remains inside the fixed BIOS window.
+if [ "${CARGO_ENCODED_RUSTFLAGS+x}" = x ]; then
+  RUSTFLAG_SEPARATOR=$(printf '\037')
+  if [ -n "$CARGO_ENCODED_RUSTFLAGS" ]; then
+    CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS}${RUSTFLAG_SEPARATOR}-C${RUSTFLAG_SEPARATOR}link-arg=--icf=all"
+  else
+    CARGO_ENCODED_RUSTFLAGS="-C${RUSTFLAG_SEPARATOR}link-arg=--icf=all"
+  fi
+  export CARGO_ENCODED_RUSTFLAGS
+else
+  RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=--icf=all"
+  export RUSTFLAGS
+fi
 if [ "$ROOT_SHELL_BUILD" = 1 ] \
   || [ "${NORTHSTAR_FAT16_BOOT:-0}" = 1 ] \
   || [ "${NORTHSTAR_FAT16_USER_ABI_TEST:-0}" = 1 ] \

@@ -490,12 +490,58 @@ def run_dhcp_protocol():
         assert_contains(output, b"NORTHSTAR_NET_DNS_SUCCESS name=northstar.test address=10.55.0.42", "DNS A record resolution")
         if b"northstar.test" not in peer.dns_queries:
             raise RuntimeError(f"peer did not receive DNS query for northstar.test: {peer.dns_queries!r}")
+        peer.dns_mode = "cname"
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor, "dns alias.northstar.test",
+            b"DNS A record for alias.northstar.test: 10.55.0.42",
+        )
+        assert_contains(
+            output,
+            b"NORTHSTAR_NET_DNS_SUCCESS name=alias.northstar.test address=10.55.0.42",
+            "compressed same-Answer CNAME chain resolution",
+        )
+        peer.dns_mode = "cname-loop"
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor, "dns loop.northstar.test",
+            b"error: DNS response was malformed or used an unsupported response code",
+        )
+        assert_contains(output, b"NORTHSTAR_NET_DNS_MALFORMED reason=cname_loop", "CNAME self-loop rejection")
+        peer.dns_mode = "cname-overlong"
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor, "dns deep.northstar.test",
+            b"error: DNS response was malformed or used an unsupported response code",
+        )
+        assert_contains(
+            output,
+            b"NORTHSTAR_NET_DNS_MALFORMED reason=cname_chain_too_long",
+            "CNAME hop limit rejection",
+        )
+        peer.dns_mode = "cname-malformed"
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor, "dns broken.northstar.test",
+            b"error: DNS response was malformed or used an unsupported response code",
+        )
+        assert_contains(
+            output,
+            b"NORTHSTAR_NET_DNS_MALFORMED reason=invalid_cname_record",
+            "CNAME RDLENGTH rejection",
+        )
+        peer.dns_mode = "normal"
+        cursor, output = send_command(
+            node[1], node[0], node[2], cursor, "dns after-cname.northstar.test",
+            b"DNS A record for after-cname.northstar.test: 10.55.0.42",
+        )
+        assert_contains(
+            output,
+            b"NORTHSTAR_NET_DNS_SUCCESS name=after-cname.northstar.test address=10.55.0.42",
+            "DNS query recovery after CNAME parser errors",
+        )
         cursor, output = send_command(
             node[1], node[0], node[2], cursor, "dns missing.northstar.test",
             b"error: DNS name does not exist (NXDOMAIN)",
         )
         assert_contains(output, b"NORTHSTAR_NET_DNS_NOT_FOUND name=missing.northstar.test", "NXDOMAIN handling")
-        print("PASS: OS_ROOT shell resolved a synthetic A record through DHCP DNS and reported NXDOMAIN distinctly")
+        print("PASS: OS_ROOT shell resolved direct A and compressed CNAME records, rejected CNAME loop/limit/RDLENGTH errors, recovered for a later query, and reported NXDOMAIN distinctly")
 
         cursor, output = send_command(
             node[1], node[0], node[2], cursor,
@@ -713,7 +759,7 @@ def main():
     run_dns_missing_server()
     run_dns_bounded_failures()
     run_no_device()
-    print("NORTHSTAR_ROOT_SHELL_NETWORK_QEMU_OK interactive_ps2=1 bidirectional_ping=1 bidirectional_udp=1 idle_echo=1 arp_timeout=1 udp_timeout=1 malformed_udp=1 truncation=1 dhcp_lease=1 dynamic_icmp=1 dynamic_udp=1 broadcast_udp=1 dhcp_no_server_timeout=1 dhcp_mismatch_timeout=1 dhcp_nak=1 dns_lease=1 dns_success=1 dns_nxdomain=1 dns_no_server=1 dns_malformed=1 dns_oversize=1 dns_unsupported_rcode=1 dns_wrong_xid=1 dns_wrong_question=1 dns_timeout=1 no_device=1")
+    print("NORTHSTAR_ROOT_SHELL_NETWORK_QEMU_OK interactive_ps2=1 bidirectional_ping=1 bidirectional_udp=1 idle_echo=1 arp_timeout=1 udp_timeout=1 malformed_udp=1 truncation=1 dhcp_lease=1 dynamic_icmp=1 dynamic_udp=1 broadcast_udp=1 dhcp_no_server_timeout=1 dhcp_mismatch_timeout=1 dhcp_nak=1 dns_lease=1 dns_success=1 dns_cname=1 dns_cname_loop=1 dns_cname_limit=1 dns_cname_rdlength=1 dns_cname_recovery=1 dns_nxdomain=1 dns_no_server=1 dns_malformed=1 dns_oversize=1 dns_unsupported_rcode=1 dns_wrong_xid=1 dns_wrong_question=1 dns_timeout=1 no_device=1")
 
 
 if __name__ == "__main__":

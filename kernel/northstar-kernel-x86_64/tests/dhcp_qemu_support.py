@@ -386,15 +386,51 @@ class DhcpSocketPeer:
         mode = self.dns_mode
         missing = question_name.startswith(b"missing.")
         response_code = 3 if mode == "nxdomain" or (mode == "normal" and missing) else 0
-        answer_count = 0 if response_code else 1
+        answer_records = []
+
+        def encode_name(name: bytes) -> bytes:
+            labels = name.split(b".")
+            return b"".join(bytes((len(label),)) + label for label in labels) + b"\x00"
+
+        def make_rr(owner: bytes, record_type: int, data: bytes) -> bytes:
+            return owner + struct.pack("!HHIH", record_type, 1, 60, len(data)) + data
+
+        if not response_code:
+            if mode == "malformed":
+                answer_start = 12 + len(question)
+                owner = bytes((0xc0 | (answer_start >> 8), answer_start & 0xff))
+                answer_records.append(make_rr(owner, 1, bytes((10, 55, 0, 42))))
+            elif mode == "cname":
+                first_label_end = 12 + 1 + len(labels[0])
+                target = b"canonical." + b".".join(labels[1:])
+                compressed_target = b"\x09canonical" + bytes((0xc0 | (first_label_end >> 8), first_label_end & 0xff))
+                answer_records.append(make_rr(b"\xc0\x0c", 5, compressed_target))
+                answer_records.append(make_rr(encode_name(target), 1, bytes((10, 55, 0, 42))))
+            elif mode == "cname-loop":
+                answer_records.append(make_rr(b"\xc0\x0c", 5, b"\xc0\x0c"))
+            elif mode == "cname-malformed":
+                answer_records.append(make_rr(b"\xc0\x0c", 5, b"\xc0"))
+            elif mode == "cname-overlong":
+                current = question_name
+                for index in range(5):
+                    target = f"node{index}.".encode() + question_name
+                    owner = b"\xc0\x0c" if index == 0 else encode_name(current)
+                    answer_records.append(make_rr(owner, 5, encode_name(target)))
+                    current = target
+                answer_records.append(make_rr(encode_name(current), 1, bytes((10, 55, 0, 42))))
+            else:
+                answer_records.append(make_rr(b"\xc0\x0c", 1, bytes((10, 55, 0, 42))))
+        answer_count = len(answer_records)
         transaction_id = query[:2]
         flags = 0x8180 | response_code
         if mode == "unsupported-rcode":
             flags = 0x8185
             answer_count = 0
+            answer_records = []
         if mode == "server-failure":
             flags = 0x8182
             answer_count = 0
+            answer_records = []
         if mode == "wrong-xid":
             transaction_id = ((int.from_bytes(transaction_id, "big") + 1) & 0xffff).to_bytes(2, "big")
         if mode == "wrong-question":
@@ -402,14 +438,8 @@ class DhcpSocketPeer:
         response = bytearray(
             transaction_id + struct.pack("!HHHHH", flags, 1, answer_count, 0, 0) + question
         )
-        if answer_count:
-            if mode == "malformed":
-                answer_start = len(response)
-                response.extend(bytes((0xc0 | ((answer_start >> 8) & 0x3f), answer_start & 0xff)))
-            else:
-                response.extend(b"\xc0\x0c")
-            response.extend(struct.pack("!HHIH", 1, 1, 60, 4))
-            response.extend(bytes((10, 55, 0, 42)))
+        for record in answer_records:
+            response.extend(record)
         if mode == "too-large":
             response.extend(bytes(max(0, 513 - len(response))))
         frame = udp_frame(SERVER_MAC, source_mac, SERVER_IP, source_ip, 53, 53000, bytes(response))
