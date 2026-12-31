@@ -378,6 +378,55 @@ fn moves_lfn_file_across_parent_directories_without_reallocating_chain() {
 }
 
 #[test]
+fn renames_lfn_files_and_directories_within_one_parent() {
+    let mut disk = MemoryDisk::new();
+    let mut cache = SectorCache::new();
+    let mut volume = Volume::mount_cached(&mut disk, &mut cache).expect("mount");
+    let mut scratch = [0u8; 512];
+    let old_file = "Long Source Filename.txt";
+    let new_file = "Long Renamed Filename.txt";
+    let mut file = volume.create_file(&mut disk, old_file).expect("create LFN file");
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, b"same parent LFN rename"),
+        Ok(22)
+    );
+    volume
+        .rename_file(&mut disk, old_file, new_file)
+        .expect("rename LFN file in place");
+    assert_eq!(volume.open_file(&mut disk, old_file), Err(Error::FileNotFound));
+    let renamed = volume.open_file(&mut disk, new_file).expect("open renamed LFN file");
+    let mut output = [0xa5; 32];
+    assert_eq!(volume.read_file_at(&mut disk, renamed, 0, &mut output), Ok(22));
+    assert_eq!(&output[..22], b"same parent LFN rename");
+
+    volume
+        .create_directory(&mut disk, "Long Source Directory", &mut scratch)
+        .expect("create LFN directory");
+    volume
+        .create_file(&mut disk, "Long Source Directory/CHILD.TXT")
+        .expect("create directory child");
+    volume
+        .rename_file(
+            &mut disk,
+            "Long Source Directory",
+            "Long Renamed Directory",
+        )
+        .expect("rename LFN directory in place");
+    assert_eq!(
+        volume.open_file(&mut disk, "Long Source Directory/CHILD.TXT"),
+        Err(Error::FileNotFound)
+    );
+    assert!(volume
+        .open_file(&mut disk, "Long Renamed Directory/CHILD.TXT")
+        .is_ok());
+    let remounted = mounted(&mut disk);
+    assert!(remounted.open_file(&mut disk, new_file).is_ok());
+    assert!(remounted
+        .open_file(&mut disk, "Long Renamed Directory/CHILD.TXT")
+        .is_ok());
+}
+
+#[test]
 fn reads_a_root_8_3_file_across_clusters_and_preserves_exact_bytes() {
     let mut disk = MemoryDisk::new();
     let volume = mounted(&mut disk);

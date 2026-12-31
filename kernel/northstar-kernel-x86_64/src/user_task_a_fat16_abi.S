@@ -920,8 +920,9 @@ user_a_check_zero_chunk:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
-    movl $37, %eax
     leaq subdir_lfn_path(%rip), %rdi
+    leaq subdir_lfn_renamed_path(%rip), %rsi
+    movl $36, %eax
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
@@ -929,6 +930,22 @@ user_a_check_zero_chunk:
     leaq subdir_lfn_path(%rip), %rdi
     int $0x80
     cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_lfn_renamed_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    js user_a_unexpected_return
+    movq %rax, %r13
+    movl $12, %eax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $37, %eax
+    leaq subdir_lfn_renamed_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
     jne user_a_unexpected_return
     movl $19, %eax
     leaq subdir_lfn_reuse_path(%rip), %rdi
@@ -1490,6 +1507,8 @@ other_lfn_arrived_path:
     .asciz "OTHER/Arrived LFN File.txt"
 subdir_lfn_path:
     .asciz "SUBDIR/Long LFN Filename.txt"
+subdir_lfn_renamed_path:
+    .asciz "SUBDIR/Renamed LFN Filename.txt"
 subdir_lfn_reuse_path:
     .asciz "SUBDIR/Reused LFN File.bin"
 subdir_lfn_persist_path:

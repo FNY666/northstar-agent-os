@@ -922,33 +922,87 @@ impl Volume {
                 new_path,
             );
         }
-        let (_, _, directory_lba, directory_offset, attributes) =
-            self.find_directory_entry_io(device, cache, old_directory, &old_name)?;
-        match self.find_directory_file_io(device, cache, new_directory, &new_name) {
+        self.rename_within_directory_io(
+            device,
+            cache,
+            old_name,
+            new_name,
+            old_directory,
+            old_path,
+            new_path,
+        )
+    }
+
+    #[inline(never)]
+    fn rename_within_directory_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        old_name: [u8; 11],
+        new_name: [u8; 11],
+        directory: Option<u16>,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<([u8; 11], u32, u16), Error<D::Error>> {
+        let old_long_name = long_name_component::<D::Error>(old_path)?;
+        let new_long_name = long_name_component::<D::Error>(new_path)?;
+        let source = self.find_lfn_source_io(device, cache, directory, &old_name)?;
+        if !old_long_name.is_empty()
+            && (source.long_name_len as usize != old_long_name.len()
+                || source.long_name[..old_long_name.len()] != *old_long_name)
+        {
+            return Err(Error::FileNotFound);
+        }
+        match self.find_directory_entry_io(device, cache, directory, &new_name) {
             Ok(_) => return Err(Error::FileExists),
             Err(Error::FileNotFound) => {}
-            Err(Error::IsDirectory) => return Err(Error::FileExists),
             Err(error) => return Err(error),
         }
-        let mut sector = [0u8; SECTOR_SIZE];
-        cache.read(self, device, directory_lba, &mut sector)?;
-        let offset = usize::from(directory_offset);
-        if offset > SECTOR_SIZE - 32 || !offset.is_multiple_of(32) {
-            return Err(Error::InvalidGeometry);
+        for &(lfn_lba, lfn_offset) in &source.lfn_slots[..source.lfn_count as usize] {
+            let mut deleted_lfn = [0u8; SECTOR_SIZE];
+            cache.read(self, device, lfn_lba, &mut deleted_lfn)?;
+            deleted_lfn[usize::from(lfn_offset)] = 0xe5;
+            self.write_checked_io(device, cache, lfn_lba, &deleted_lfn)?;
         }
-        let entry = &mut sector[offset..offset + 32];
-        if entry[0] == 0
-            || entry[0] == 0xe5
-            || entry[11] == 0x0f
-            || entry[11] & 0x08 != 0
-            || entry[..11] != old_name
-            || entry[11] != attributes
+        let mut deleted_short = [0u8; SECTOR_SIZE];
+        cache.read(self, device, source.directory_lba, &mut deleted_short)?;
+        deleted_short[usize::from(source.directory_offset)] = 0xe5;
+        self.write_checked_io(device, cache, source.directory_lba, &deleted_short)?;
+
+        let new_lfn_count = lfn_entry_count(new_long_name);
+        let (slots, slot_count) = self.find_directory_slots_io(
+            device,
+            cache,
+            directory,
+            new_lfn_count + 1,
+        )?;
+        let (new_lba, new_offset) = slots[new_lfn_count];
+        if new_lfn_count != 0 {
+            self.write_lfn_entries_io(
+                device,
+                cache,
+                new_name,
+                new_long_name,
+                &slots[..slot_count - 1],
+            )?;
+        }
+        let mut destination = [0u8; SECTOR_SIZE];
+        cache.read(self, device, new_lba, &mut destination)?;
+        let new_at = usize::from(new_offset);
+        if new_at > SECTOR_SIZE - 32
+            || !new_at.is_multiple_of(32)
+            || (destination[new_at] != 0 && destination[new_at] != 0xe5)
         {
-            return Err(Error::UnsupportedOperation);
+            return Err(Error::FileExists);
         }
-        entry[..11].copy_from_slice(&new_name);
-        self.write_checked_io(device, cache, directory_lba, &sector)?;
-        Ok((new_name, directory_lba, directory_offset))
+        let mut moved_entry = [0u8; 32];
+        moved_entry[..11].copy_from_slice(&new_name);
+        moved_entry[11] = source.attributes;
+        moved_entry[26..28].copy_from_slice(&source.start_cluster.to_le_bytes());
+        moved_entry[28..32].copy_from_slice(&source.size.to_le_bytes());
+        destination[new_at..new_at + 32].copy_from_slice(&moved_entry);
+        self.write_checked_io(device, cache, new_lba, &destination)?;
+        Ok((new_name, new_lba, new_offset))
     }
 
     #[inline(never)]
