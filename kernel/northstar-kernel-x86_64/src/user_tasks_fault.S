@@ -41,6 +41,46 @@ user_b_image_start:
     movq $1, %rax
     movq $38, %rdi
     int $0x80
+.Lwait_after_guard:
+    movq $1, %rax
+    movq $41, %rdi
+    int $0x80
+    cmpq $1, %rax
+    je .Lguard_reaped
+    testq %rax, %rax
+    jne .Lunexpected
+    movq $2, %rax
+    int $0x80
+    jmp .Lwait_after_guard
+.Lguard_reaped:
+    movq $2, %rax
+    int $0x80
+.Lwait_after_de:
+    movq $1, %rax
+    movq $42, %rdi
+    int $0x80
+    cmpq $1, %rax
+    je .Lde_reaped
+    testq %rax, %rax
+    jne .Lunexpected
+    movq $2, %rax
+    int $0x80
+    jmp .Lwait_after_de
+.Lde_reaped:
+    movq $2, %rax
+    int $0x80
+.Lwait_after_bp:
+    movq $1, %rax
+    movq $43, %rdi
+    int $0x80
+    cmpq $1, %rax
+    je .Lbp_reaped
+    testq %rax, %rax
+    jne .Lunexpected
+    movq $2, %rax
+    int $0x80
+    jmp .Lwait_after_bp
+.Lbp_reaped:
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80

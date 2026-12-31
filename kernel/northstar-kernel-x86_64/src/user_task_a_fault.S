@@ -40,20 +40,22 @@ user_entry:
     movq $35, %rdi
     int $0x80
 
-    /* Keep a healthy CPL3 sibling alive through child 7's real guard write. */
+    /* Keep this healthy CPL3 task alive through the guard and sync faults. */
     movq $2, %rax
     int $0x80
-.Lwait_for_guard_reap:
+.Lwait_for_all_fault_reaps:
     movq $1, %rax
     movq $40, %rdi
     int $0x80
     cmpq $1, %rax
-    je .Lguard_reaped
+    je .Lall_faults_reaped
+    testq %rax, %rax
+    jne .Lunexpected_return
     movq $2, %rax
     int $0x80
-    jmp .Lwait_for_guard_reap
+    jmp .Lwait_for_all_fault_reaps
 
-.Lguard_reaped:
+.Lall_faults_reaped:
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80

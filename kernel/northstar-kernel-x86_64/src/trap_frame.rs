@@ -39,6 +39,11 @@ pub(crate) const fn normalized_error_slot_valid(vector: u64, error_code: u64) ->
     exception_has_cpu_error_code(vector) || error_code == 0
 }
 
+/// Synchronous user exceptions that are contained by faulting only their task.
+pub(crate) const fn user_exception_is_contained(vector: u64) -> bool {
+    matches!(vector, 0 | 3 | 6 | 13 | 14)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +94,25 @@ mod tests {
             (0x4000_1234, 0x2b, 0x401f_f000, 0x23)
         );
         assert!(!normalized_error_slot_valid(6, 1));
+    }
+
+    #[test]
+    fn divide_error_and_breakpoint_use_synthetic_zero_slots() {
+        for vector in [0, 3] {
+            assert!(!exception_has_cpu_error_code(vector));
+            assert!(normalized_error_slot_valid(vector, 0));
+            assert!(!normalized_error_slot_valid(vector, 1));
+        }
+    }
+
+    #[test]
+    fn user_exception_containment_is_an_explicit_whitelist() {
+        for vector in [0, 3, 6, 13, 14] {
+            assert!(user_exception_is_contained(vector));
+        }
+        for vector in [1, 2, 4, 5, 7, 8, 10, 17, 18, 21, 29, 30, 255] {
+            assert!(!user_exception_is_contained(vector));
+        }
     }
 
     #[test]

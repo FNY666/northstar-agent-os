@@ -16,6 +16,10 @@ user_entry:
     je .Ltrigger_gp
     cmpq $7, %r12
     je .Ltrigger_stack_guard
+    cmpq $8, %r12
+    je .Lprepare_de
+    cmpq $9, %r12
+    je .Lprepare_bp
 .Lunexpected_task:
     movq $3, %rax
     movq $99, %rdi
@@ -58,6 +62,28 @@ user_entry:
     leaq -4096(%r10), %r11
     movabsq $0x4755415244504147, %rax
     movq %rax, (%r11)
+    jmp .Lunexpected_task
+
+.Lprepare_de:
+    leaq .Lde_faulting_instruction(%rip), %rsi
+    movq $1, %rax
+    movq $31, %rdi
+    int $0x80
+    xorl %edx, %edx
+    xorl %ecx, %ecx
+    movl $1, %eax
+.Lde_faulting_instruction:
+    divl %ecx
+    jmp .Lunexpected_task
+
+.Lprepare_bp:
+    leaq .Lint3_resume(%rip), %rsi
+    movq $1, %rax
+    movq $31, %rdi
+    int $0x80
+.Ltrigger_int3:
+    int3
+.Lint3_resume:
     jmp .Lunexpected_task
 .size user_entry, .-user_entry
 .section .data.fault_probe,"aw",@progbits
