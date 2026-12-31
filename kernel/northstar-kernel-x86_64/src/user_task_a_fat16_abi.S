@@ -3,8 +3,8 @@
 .type user_entry,@function
 user_entry:
     /* Establish that this ELF is actually running as an untrusted CPL3 task. */
-    movq $1, %rax
-    movq $1, %rdi
+    movl $1, %eax
+    movl $1, %edi
     int $0x80
 
     /* Prove the ELF's separate writable PT_LOAD remains usable. */
@@ -116,22 +116,25 @@ user_a_lfn_open_check:
     testq %rax, %rax
     jne user_a_unexpected_return
 
-    /* Create a real LFN directory from CPL3 and reject duplicate creation. */
+    /* Create, delete, and rebuild a real empty LFN directory from CPL3. */
     movl $38, %eax
     leaq subdir_lfn_directory_path(%rip), %rdi
     int $0x80
     cmpq $0, %rax
-    je user_a_lfn_directory_first_boot
+    je user_a_lfn_directory_rebuild
     cmpq $-17, %rax
     jne user_a_unexpected_return
-    jmp user_a_lfn_directory_done
-user_a_lfn_directory_first_boot:
+user_a_lfn_directory_rebuild:
+    movl $37, %eax
+    leaq subdir_lfn_directory_path(%rip), %rdi
+    int $0x80
+    cmpq $0, %rax
+    jne user_a_unexpected_return
     movl $38, %eax
     leaq subdir_lfn_directory_path(%rip), %rdi
     int $0x80
-    cmpq $-17, %rax
+    cmpq $0, %rax
     jne user_a_unexpected_return
-user_a_lfn_directory_done:
     /* Invalid user path and malformed/missing names must return bounded errno. */
     movq $10, %rax
     movabsq $0x40002000, %rdi
