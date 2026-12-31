@@ -15,6 +15,19 @@ user_entry:
 8:
     cmpq $11, %r14
     jne .Lafter_timed_agent
+    /* No yield, sleep, IPC or exit until our parent has observed timeout. */
+.Lbusy_until_parent_returns:
+    movq $20000, %rcx
+.Lbusy_chunk:
+    decq %rcx
+    jnz .Lbusy_chunk
+    movq $1, %rax
+    movq $94, %rdi
+    int $0x80
+    testq %rax, %rax
+    jz .Lbusy_until_parent_returns
+    cmpq $1, %rax
+    jne child_fail
     movq $36, %rax
     movq $2, %rdi
     int $0x80
@@ -26,7 +39,7 @@ user_entry:
     cmpq $-110, %rax
     jne child_fail
     movq $3, %rax
-    movq $44, %rdi
+    movq $-110, %rdi
     int $0x80
     jmp child_hang
 .Lafter_timed_agent:
@@ -161,6 +174,23 @@ child_ipc:
     movabsq $0x1122334455667788, %rsi
     int $0x80
     testq %rax, %rax
+    jne child_fail
+    movq $2, %rax
+    int $0x80
+    testq %rax, %rax
+    jne child_fail
+    movq $1, %rax
+    movq $98, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne child_fail
+.Ltimed_wait_sibling_busy:
+    movq $1, %rax
+    movq $97, %rdi
+    int $0x80
+    testq %rax, %rax
+    jz .Ltimed_wait_sibling_busy
+    cmpq $1, %rax
     jne child_fail
     movq $3, %rax
     movq $31, %rdi

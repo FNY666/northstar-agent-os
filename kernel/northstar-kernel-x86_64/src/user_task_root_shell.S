@@ -173,6 +173,8 @@ check_run_prefix:
     movq $14, %rax
     movq %r12, %rdi
     int $0x80
+    testq %rdx, %rdx
+    jz child_wait_failed
     movq %rax, %r14
 
     leaq child_status_prefix(%rip), %rdi
@@ -420,6 +422,18 @@ launch_rejected:
     movq $launch_error_text_len, %rsi
     call tty_write
     jmp shell_prompt
+child_wait_failed:
+    cmpq $-5, %rax
+    je child_wait_audit_full
+    leaq child_wait_error_text(%rip), %rdi
+    movq $child_wait_error_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
+child_wait_audit_full:
+    leaq child_wait_audit_full_text(%rip), %rdi
+    movq $child_wait_audit_full_text_len, %rsi
+    call tty_write
+    jmp shell_prompt
 missing_program:
     leaq missing_program_text(%rip), %rdi
     movq $missing_program_text_len, %rsi
@@ -461,6 +475,12 @@ help_text:
 child_status_prefix:
     .ascii "child exit code: "
 .set child_status_prefix_len, .-child_status_prefix
+child_wait_error_text:
+    .ascii "error: child wait failed\r\n"
+.set child_wait_error_text_len, .-child_wait_error_text
+child_wait_audit_full_text:
+    .ascii "error: audit capacity full; child could not be reaped; reboot required\r\n"
+.set child_wait_audit_full_text_len, .-child_wait_audit_full_text
 line_break:
     .ascii "\r\n"
 write_success_text:

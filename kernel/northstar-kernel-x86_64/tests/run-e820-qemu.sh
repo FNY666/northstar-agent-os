@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-e820-qemu.XXXXXX")
 QEMU=${QEMU:-qemu-system-x86_64}
 TIMEOUT=${NORTHSTAR_QEMU_TIMEOUT:-30s}
@@ -24,8 +24,8 @@ IMAGE="$BUILD_DIR/northstar-kernel.img"
 
 for ram in 32M 64M 128M; do
   case "$ram" in
-    32M) expected_frames=7904 ;;
-    64M) expected_frames=16096 ;;
+    32M) expected_frames=7840 ;;
+    64M) expected_frames=16032 ;;
     128M) expected_frames=dynamic ;;
   esac
   SERIAL="$BUILD_DIR/kernel-$ram.serial"
@@ -101,3 +101,32 @@ for ram in 32M 64M 128M; do
   fi
   printf 'QEMU BIOS E820 discovery and E820-backed frame allocation passed for -m %s (frames=%s)\n' "$ram" "$reported_frames"
 done
+
+# Fail closed before painting the high bootstrap stack when E820 does not
+# describe the full reserved range as enabled usable RAM.
+STACK_REJECT_SERIAL="$BUILD_DIR/kernel-stack-e820-reject.serial"
+STACK_REJECT_DEBUG="$BUILD_DIR/kernel-stack-e820-reject.debug"
+set +e
+timeout 5s "$QEMU" \
+  -machine pc,accel=tcg \
+  -m 1M \
+  -drive "file=$IMAGE,format=raw,if=floppy" \
+  -boot order=a \
+  -serial "file:$STACK_REJECT_SERIAL" \
+  -debugcon "file:$STACK_REJECT_DEBUG" \
+  -global isa-debugcon.iobase=0xe9 \
+  -monitor none \
+  -display none
+stack_status=$?
+set -e
+if ! grep -Fq 'NORTHSTAR_BOOT_STACK_E820_REJECT' "$STACK_REJECT_DEBUG"; then
+  echo "bootstrap stack did not reject unavailable E820 range (qemu_status=$stack_status)" >&2
+  cat "$STACK_REJECT_SERIAL" >&2
+  exit 1
+fi
+if grep -Fq 'NORTHSTAR_KERNEL_BOOT_OK' "$STACK_REJECT_SERIAL"; then
+  echo "kernel entered Rust despite an unavailable bootstrap stack" >&2
+  exit 1
+fi
+printf 'QEMU bootstrap stack rejected uncovered E820 range before first stack write\n'
+sh "$ROOT/tests/verify_boot_stack_e820_qemu.sh"

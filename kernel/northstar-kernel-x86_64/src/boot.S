@@ -122,6 +122,97 @@ protected_mode_entry:
     cld
     rep stosl
 
+    /* Verify continuous enabled-RAM coverage before any high-stack write.
+       Merge adjacent E820 ranges in repeated passes, independent of order. */
+    cmpl $0x30323845, 0x0700
+    jne .Lboot_stack_e820_reject
+    cmpl $0, 0x0704
+    jne .Lboot_stack_e820_reject
+    cmpl $24, 0x070c
+    jne .Lboot_stack_e820_reject
+    movl 0x0708, %ecx
+    testl %ecx, %ecx
+    jz .Lboot_stack_e820_reject
+    cmpl $32, %ecx
+    ja .Lboot_stack_e820_reject
+
+    movl $0x00100000, %ebp         /* contiguous covered end so far */
+    xorl %edi, %edi                /* bounded interval-merge passes */
+.Lboot_stack_e820_pass:
+    xorl %ebx, %ebx                /* did this pass extend coverage? */
+    movl 0x0708, %ecx
+    movl $0x1000, %esi
+.Lboot_stack_e820_scan:
+    movl 4(%esi), %eax             /* base high: above 4 GiB cannot overlap */
+    testl %eax, %eax
+    jnz .Lboot_stack_e820_advance
+    movl 0(%esi), %eax             /* base low */
+    cmpl $0x00140000, %eax
+    jae .Lboot_stack_e820_advance
+    movl 12(%esi), %edx            /* length high */
+    testl %edx, %edx
+    jnz .Lboot_stack_e820_overlap
+    movl 8(%esi), %edx             /* length low */
+    addl %eax, %edx
+    jc .Lboot_stack_e820_overlap
+    cmpl $0x00100000, %edx
+    jbe .Lboot_stack_e820_advance
+.Lboot_stack_e820_overlap:
+    /* Every overlapping record must itself be enabled usable RAM. */
+    cmpl $1, 16(%esi)
+    jne .Lboot_stack_e820_reject
+    testl $1, 20(%esi)
+    jz .Lboot_stack_e820_reject
+    /* Extend through adjacent/overlapping usable ranges in any table order. */
+    cmpl %ebp, %eax
+    ja .Lboot_stack_e820_advance
+    movl 12(%esi), %edx
+    testl %edx, %edx
+    jnz .Lboot_stack_e820_cover_to_end
+    movl 8(%esi), %edx
+    addl %eax, %edx
+    jc .Lboot_stack_e820_cover_to_end
+    cmpl %ebp, %edx
+    jbe .Lboot_stack_e820_advance
+    cmpl $0x00140000, %edx
+    jae .Lboot_stack_e820_cover_to_end
+    movl %edx, %ebp
+    movl $1, %ebx
+    jmp .Lboot_stack_e820_advance
+.Lboot_stack_e820_cover_to_end:
+    movl $0x00140000, %ebp
+    movl $1, %ebx
+.Lboot_stack_e820_advance:
+    addl $24, %esi
+    loop .Lboot_stack_e820_scan
+    cmpl $0x00140000, %ebp
+    jae .Lboot_stack_e820_ok
+    testl %ebx, %ebx
+    jz .Lboot_stack_e820_reject
+    incl %edi
+    cmpl $32, %edi
+    ja .Lboot_stack_e820_reject
+    jmp .Lboot_stack_e820_pass
+.Lboot_stack_e820_reject:
+    movw $0x00e9, %dx
+    movl $.Lboot_stack_e820_reject_text, %esi
+.Lboot_stack_e820_emit:
+    lodsb
+    testb %al, %al
+    jz .Lboot_stack_e820_halt
+    outb %al, %dx
+    jmp .Lboot_stack_e820_emit
+.Lboot_stack_e820_halt:
+    cli
+    hlt
+    jmp .Lboot_stack_e820_halt
+.Lboot_stack_e820_ok:
+    /* The full stack interval is now validated; paint the 4-KiB low canary. */
+    movl $0x00100000, %edi
+    movl $1024, %ecx
+    movl $0x51ac7ead, %eax
+    rep stosl
+
     /* Identity-map the first GiB with supervisor-only 2 MiB pages. */
     movl $__pdpt, %eax
     orl $0x3, %eax
@@ -197,6 +288,10 @@ long_mode_entry:
     fxsave64 (%rdx)
     addq $512, %rdx
     fxsave64 (%rdx)
+    /* The legacy 0xa0000 transition stack is too small once Kernel grows.
+       Rust gets a reserved, linker-bounded BSS stack below BIOS staging. */
+    movq $0x00140000, %rsp
+    andq $-16, %rsp
     call kernel_main
 2:
     cli
@@ -238,6 +333,7 @@ __pdpt:
 .global __pd
 __pd:
     .skip 4096
+
 
 /*
  * Common CPL3 trap frame layout, from low to high addresses:
@@ -445,3 +541,7 @@ isr_stub_table:
     .rept 127
     .quad isr_unexpected
     .endr
+
+.section .rodata.boot_stack,"a",@progbits
+.Lboot_stack_e820_reject_text:
+    .asciz "NORTHSTAR_BOOT_STACK_E820_REJECT\r\n"

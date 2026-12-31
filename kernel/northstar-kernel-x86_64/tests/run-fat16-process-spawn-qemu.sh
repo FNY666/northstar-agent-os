@@ -3,9 +3,8 @@ set -eu
 
 AS=${NORTHSTAR_X86_AS:-x86_64-linux-gnu-as}
 LD=${NORTHSTAR_X86_LD:-x86_64-linux-gnu-ld}
-OBJCOPY=${NORTHSTAR_X86_OBJCOPY:-x86_64-linux-gnu-objcopy}
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-fat16-process-spawn.XXXXXX")
 QEMU=${QEMU:-qemu-system-x86_64}
 TIMEOUT=${NORTHSTAR_QEMU_TIMEOUT:-45s}
@@ -187,9 +186,17 @@ NORTHSTAR_PROCESS_SPAWNED task=13 parent=12 slot=3 source=fat16_root pages=2 arg
 NORTHSTAR_FS_FD_CLEANUP task=13 descriptors=1 reason=fault cleared=1
 NORTHSTAR_ORPHAN_REAPED task=13 parent=12 frames_released=12
 NORTHSTAR_IPC_TIMEOUT task=11 ticks=2 returned=ETIMEDOUT
+NORTHSTAR_WAIT_BLOCKED parent=2 child=9 budget_ticks=500
+NORTHSTAR_TIMED_WAIT_SIBLING_RUNNING task=10
+NORTHSTAR_WAIT_EARLY_TERMINAL parent=2 child=9 child_id=9 status=0x000000000000001e
+NORTHSTAR_WAIT_BLOCKED parent=2 child=11 budget_ticks=3
+NORTHSTAR_WAIT_DEFERRED_TICKS_INJECTED count=2 near_u32_limit=1
+NORTHSTAR_WAIT_BUDGET_OK requested=3 elapsed_ge_budget=1 u64_crossed_u32=1
+NORTHSTAR_WAIT_TIMEOUT parent=2 child=11 budget_ticks=3 errno=-110
+NORTHSTAR_WAIT_TERMINAL parent=2 child=11 child_id=11 status=0xffffffffffffff92
 NORTHSTAR_PROCESS_REAPED task=12 parent=2 state=exited status=42 frames_released=12
-NORTHSTAR_PROCESS_IPC_OK root_send_denied=1 root_receive_denied=1 agent_send=1 agent_receive=1 receive_block_wake=1 timed_receive=1 deadline_ticks=2 payload=1 sender=1 restricted_principal=1 principals_reaped=1
-NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7,8,9,10,11,12,13 parent_principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 concurrent_children=2 agent_children=4 ipc=send_receive_block_wake timed_receive=deadline_ticks_2 root_ipc_denied=2 wait_blocking=7 wait_immediate=2 exit=8 fault=2 root_reaped=1 parent_reaped=9 frames_restored=1
+NORTHSTAR_PROCESS_IPC_OK root_send_denied=1 root_receive_denied=1 agent_send=1 agent_receive=1 receive_block_wake=1 timed_receive=1 deadline_ticks=2 timed_child_wait=1 wait_timeout_ticks=3 deferred_tick_sync=1 u64_monotonic=1 early_child_completion=1 cpu_sibling=1 child_survived=1 payload=1 sender=1 restricted_principal=1 principals_reaped=1
+NORTHSTAR_PROCESS_SPAWN_EVIDENCE source=fat16_root children=4,5,6,7,8,9,10,11,12,13 parent_principal=OS_ROOT cpl3=1 arg_128=accepted arg_129=rejected elf_invalid=4 resource_limit=1 concurrent_children=2 agent_children=4 ipc=send_receive_block_wake timed_receive=deadline_ticks_2 timed_child_wait=deadline_ticks_3 child_exit_after_timeout=1 root_ipc_denied=2 wait_blocking=8 wait_immediate=1 exit=8 fault=2 root_reaped=1 parent_reaped=9 frames_restored=1
 NORTHSTAR_PROCESS_SPAWN_OK root_identity_inherited=1 raw_create_kernel_owned=1 direct_parent_wait=1 exit_fault_cleanup=1 runtime_slots=4 concurrent_child_slots=2 agent_ipc_capabilities=least_privilege principal_reap=1 slot_reuse=1 address_spaces_private=1 fd_tables_private=1'
 printf '%s\n' "$required_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$serial"; then

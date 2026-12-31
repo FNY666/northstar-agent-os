@@ -24,10 +24,14 @@ user_entry:
     int $0x80
     cmpq $-2, %rax
     jne process_test_fail
+    testq %rdx, %rdx
+    jne process_test_fail
     movq $14, %rax
     movq $99, %rdi
     int $0x80
     cmpq $-3, %rax
+    jne process_test_fail
+    testq %rdx, %rdx
     jne process_test_fail
 
     /* 129 bytes exceeds the exact argument block limit of 128. */
@@ -116,6 +120,8 @@ user_entry:
     movq $4, %rdi
     int $0x80
     cmpq $28, %rax
+    jne process_test_fail
+    cmpq $4, %rdx
     jne process_test_fail
     movq $14, %rax
     movq $5, %rdi
@@ -210,10 +216,20 @@ user_entry:
     int $0x80
     cmpq $10, %rax
     jne process_test_fail
-    movq $14, %rax
+    /* Wait for child 9 while child 10 becomes CPU-bound. The child exits
+       before this 500-tick deadline; the ready parent must not be starved. */
+    movq $37, %rax
     movq $9, %rdi
+    movq $500, %rsi
     int $0x80
     cmpq $30, %rax
+    jne process_test_fail
+    cmpq $9, %rdx
+    jne process_test_fail
+    movq $1, %rax
+    movq $97, %rdi
+    int $0x80
+    testq %rax, %rax
     jne process_test_fail
     movq $14, %rax
     movq $10, %rdi
@@ -221,7 +237,7 @@ user_entry:
     cmpq $31, %rax
     jne process_test_fail
 
-    /* Re-enable monotonic IRQ ticks without enabling process preemption. */
+    /* Keep IRQ0 available outside the measured four-slot round robin. */
     movq $1, %rax
     movq $93, %rdi
     int $0x80
@@ -235,10 +251,66 @@ user_entry:
     int $0x80
     cmpq $11, %rax
     jne process_test_fail
+    /* Reject a non-child and a 64-bit alias of our live task. */
+    movq $37, %rax
+    movq $3, %rdi
+    xorq %rsi, %rsi
+    movq $123, %rdx
+    int $0x80
+    cmpq $-2, %rax
+    jne process_test_fail
+    testq %rdx, %rdx
+    jne process_test_fail
+    movq $37, %rax
+    movabsq $0x10000000b, %rdi
+    int $0x80
+    cmpq $-22, %rax
+    jne process_test_fail
+
+    /* Poll, then block while child 11 runs without yielding. */
+    movq $37, %rax
+    movq $11, %rdi
+    xorq %rsi, %rsi
+    movq $123, %rdx
+    int $0x80
+    cmpq $-110, %rax
+    jne process_test_fail
+    testq %rdx, %rdx
+    jne process_test_fail
+    /* Simulate PIT ticks deferred during an ATA host wait. The next syscall
+       must sync them before arming a fresh three-tick deadline. */
+    movq $1, %rax
+    movq $95, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne process_test_fail
+    movq $37, %rax
+    movq $11, %rdi
+    movq $3, %rsi
+    int $0x80
+    cmpq $-110, %rax
+    jne process_test_fail
+    testq %rdx, %rdx
+    jne process_test_fail
+
+    /* Release the test rendezvous only after the timeout reached CPL3. */
+    movq $1, %rax
+    movq $94, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne process_test_fail
+    movq $37, %rax
+    movq $11, %rdi
+    movq $500, %rsi
+    int $0x80
+    cmpq $-110, %rax
+    jne process_test_fail
+    cmpq $11, %rdx
+    jne process_test_fail
     movq $14, %rax
     movq $11, %rdi
     int $0x80
-    cmpq $44, %rax
+    cmpq $-3, %rax             /* cannot reap twice */
     jne process_test_fail
 
     /* A nested service exits without waiting for its Agent. */

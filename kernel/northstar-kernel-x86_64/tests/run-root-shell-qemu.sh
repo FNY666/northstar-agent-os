@@ -1,8 +1,9 @@
 #!/bin/sh
 set -eu
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-root-shell.XXXXXX")
 QEMU=${QEMU:-qemu-system-x86_64}
+export QEMU
 trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
 for tool in "$QEMU" timeout python3; do
   command -v "$tool" >/dev/null 2>&1 || {
@@ -499,7 +500,7 @@ if benchmark_path:
 PY
 
 NORTHSTAR_SERIAL_SHELL=1 NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR/serial-shell-build" \
-  QEMU="$QEMU" python3 - "$ROOT/run-qemu.sh" "$QEMU" <<'PY'
+  python3 - "$ROOT/run-qemu.sh" "$QEMU" <<'PY'
 import os
 import pty
 import select
@@ -552,8 +553,34 @@ try:
     send(b"run CHILD.ELF\r")
     cursor = wait_for(b"CHILD: disk ELF ran under CPL3; returning to shell.", cursor)
     cursor = wait_for(b"child exit code: 23", cursor)
-    wait_for(b"northstar# ", cursor)
-    print("NORTHSTAR_SERIAL_SHELL=1: serial keyboard input, help/list, FAT16 child execution and prompt return passed")
+    cursor = wait_for(b"northstar# ", cursor)
+
+    audit_reaps = 1
+    audit_full = False
+    for _attempt in range(100):
+        before = len(output)
+        send(b"run CHILD.ELF\r")
+        cursor = wait_for(b"northstar# ", cursor, seconds=15)
+        cycle = bytes(output[before:cursor])
+        if b"error: audit capacity full; child could not be reaped" in cycle:
+            if os.environ.get("NORTHSTAR_WAIT_REAP_AUDIT_FULL_TEST") == "1":
+                if b"NORTHSTAR_WAIT_REAP_AUDIT_FULL_ARMED count=255" not in cycle:
+                    raise RuntimeError("wait/reap boundary test did not arm at audit count 255")
+                if b"NORTHSTAR_WAIT_REAP_AUDIT_FULL_RETAINED audit=256 child_terminal=1 cr3_nonzero=1 owned_frames=" not in cycle:
+                    raise RuntimeError("AuditFull did not preserve terminal child resources at count 256")
+                if b"NORTHSTAR_KERNEL_FAIL" in cycle:
+                    raise RuntimeError("wait/reap AuditFull caused a fatal kernel failure")
+            if b"child exit code:" in cycle:
+                raise RuntimeError("audit failure was also printed as a child exit code")
+            audit_full = True
+            break
+        if b"child exit code: 23" not in cycle or b"NORTHSTAR_PROCESS_REAPED" not in cycle:
+            raise RuntimeError(f"child wait failed without an explicit audit-capacity error: {cycle[-900:]!r}")
+        audit_reaps += 1
+    if not audit_full or not 1 <= audit_reaps < 100:
+        raise RuntimeError(f"audit capacity behavior not reached/observed: successful reaps={audit_reaps}")
+    print(f"Serial shell audit exhaustion: {audit_reaps} child reaps, then clear fail-closed error; no false exit status")
+    print("NORTHSTAR_SERIAL_SHELL=1: serial input, help/list, child reaping and audit-capacity handling passed")
 except Exception:
     print("Serial shell transcript before failure:", repr(bytes(output[-4000:])), file=sys.stderr)
     raise
