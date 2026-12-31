@@ -27,7 +27,8 @@ pub const MAX_UDP_PAYLOAD_BYTES: usize =
     MAX_IPV4_DATAGRAM_BYTES - IPV4_HEADER_BYTES - UDP_HEADER_BYTES;
 pub const ARP_PACKET_BYTES: usize = 28;
 pub const ARP_CACHE_CAPACITY: usize = 8;
-pub const E1000_RING_DESCRIPTORS: usize = 8;
+// Leave headroom for an RFC 6928 IW10 TCP burst and concurrent control frames.
+pub const E1000_RING_DESCRIPTORS: usize = 64;
 pub const BROADCAST_MAC: [u8; 6] = [0xff; 6];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

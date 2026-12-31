@@ -10350,13 +10350,15 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                 frame.rax = ABI_INVALID_ARGUMENT as u64;
             } else if frame.rdx as usize > tcp::MAX_STREAM_BYTES {
                 frame.rax = ABI_MESSAGE_TOO_LARGE as u64;
-            } else if !user_range_is_accessible(index, frame.rsi, frame.rdx as usize, false) {
-                frame.rax = ABI_BAD_ADDRESS as u64;
             } else {
                 let length = frame.rdx as usize;
-                let payload =
-                    unsafe { core::slice::from_raw_parts(frame.rsi as *const u8, length) };
-                frame.rax = os_network::tcp_socket_send(task_id, frame.rdi, payload) as u64;
+                let mut payload = [0u8; tcp::MAX_STREAM_BYTES];
+                if !copy_from_user(index, frame.rsi, &mut payload[..length]) {
+                    frame.rax = ABI_BAD_ADDRESS as u64;
+                } else {
+                    frame.rax =
+                        os_network::tcp_socket_send(task_id, frame.rdi, &payload[..length]) as u64;
+                }
             }
             frame as *mut TrapFrame
         }
@@ -13131,7 +13133,9 @@ fn report_pci_e1000(functions: usize, result: &Result<Option<e1000::DeviceInfo>,
             } else {
                 b" link=down"
             });
-            serial_write(b" dma=static_bounded_interrupt_rx ring=8\r\n");
+            serial_write(b" dma=static_bounded_interrupt_rx ring=");
+            serial_write_u32(network::E1000_RING_DESCRIPTORS as u32);
+            serial_write(b"\r\n");
         }
         Err(error) => {
             serial_write(b" e1000=unavailable\r\nNORTHSTAR_E1000_INIT_ERROR reason=");

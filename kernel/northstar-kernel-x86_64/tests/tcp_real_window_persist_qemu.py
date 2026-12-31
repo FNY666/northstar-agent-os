@@ -152,10 +152,10 @@ def assert_real_full_window_probe(relay: tcp_pair.EthernetRelay, client_output: 
         raise RuntimeError(f"expected one checksum-valid injected reset at the rejected byte, got {reset_frames!r}")
 
     intervals = re.findall(
-        rb"NORTHSTAR_NET_TCP_PERSIST_PROBE side=client seq=(\d+) interval_polls=(\d+)",
+        rb"NORTHSTAR_NET_TCP_PERSIST_PROBE side=client seq=(\d+) interval_ticks=(\d+)",
         client_output,
     )
-    if [int(item[1]) for item in intervals] != [10_000_000, 20_000_000, 40_000_000]:
+    if [int(item[1]) for item in intervals] != [100, 200, 400]:
         raise RuntimeError(f"client persist backoff log is incomplete or incorrect: {intervals!r}")
     if any(int(item[0]) != probe_sequence for item in intervals):
         raise RuntimeError(f"client advanced sequence while receiver window stayed closed: {intervals!r}")

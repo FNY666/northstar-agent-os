@@ -189,6 +189,7 @@ class EthernetSwitch:
         self.pumps_started = False
         self.events = []
         self.hold_client_sides: set[int] = set()
+        self.releasing_client_sides: set[int] = set()
         self.held_client_frames: list[tuple[int, bytes]] = []
         self.hold_server_ips: set[str] = set()
         self.held_server_frames: list[tuple[str, bytes]] = []
@@ -263,7 +264,9 @@ class EthernetSwitch:
                 )
                 if meta is not None:
                     with self.lock:
-                        if meta["payload"] and source in self.hold_client_sides:
+                        if (meta["payload"]
+                                and source in (self.hold_client_sides
+                                               | self.releasing_client_sides)):
                             self.held_client_frames.append((source, frame))
                             hold_frame = True
                         if source == 0 and meta["destination_ip"] in self.hold_server_ips:
@@ -456,13 +459,31 @@ class EthernetSwitch:
 
         self._forward(source, frame, injected=injected)
 
-    def release_client_frames(self):
+    def release_client_frames(self, client_side: int | None = None):
         with self.lock:
-            held = list(self.held_client_frames)
-            self.held_client_frames.clear()
-            self.hold_client_sides.clear()
-        for side, frame in held:
-            self._route(side, frame)
+            active_sides = (
+                set(self.hold_client_sides)
+                | {side for side, _ in self.held_client_frames}
+                if client_side is None else {client_side}
+            )
+            self.releasing_client_sides.update(active_sides)
+        while active_sides:
+            with self.lock:
+                held = [item for item in self.held_client_frames
+                        if item[0] in active_sides]
+                self.held_client_frames = [
+                    item for item in self.held_client_frames
+                    if item[0] not in active_sides
+                ]
+                if not held:
+                    self.releasing_client_sides.difference_update(active_sides)
+                    self.hold_client_sides.difference_update(active_sides)
+                    return
+            for side, frame in held:
+                self._route(side, frame)
+                # Preserve frame spacing while keeping any retransmission behind
+                # the original batch currently being drained.
+                time.sleep(0.01)
 
     def release_server_ip(self, destination_ip: str):
         with self.lock:
@@ -590,9 +611,9 @@ def wait_marker(node, marker: bytes, cursor: int, seconds: float = 30):
 
 
 def wait_two_markers(node, marker: bytes, cursor: int, seconds: float = 40):
-    cursor, output = wait_marker(node, marker, cursor, seconds)
-    cursor, output = wait_marker(node, marker, cursor, seconds)
-    return cursor, output
+    cursor, first_output = wait_marker(node, marker, cursor, seconds)
+    cursor, second_output = wait_marker(node, marker, cursor, seconds)
+    return cursor, first_output + second_output
 
 
 def launch_three(cases: Path, relay: EthernetSwitch):
@@ -779,7 +800,7 @@ def primary_two_peer_case(nodes, cursors, relay: EthernetSwitch):
     c_server, _ = wait_marker(
         server, b"NORTHSTAR_NET_TCP_SERVER_CONNECTED state=established", c_server, 20,
     )
-    relay.wait_held(client_count=2, client_sides={1, 2})
+    relay.wait_held(client_count=16, client_sides={1, 2})
 
     # The two real OS clients occupy both slots; a separate raw SYN probe from
     # this L2-only switch verifies that the fixed backlog rejects a third tuple.
@@ -791,32 +812,69 @@ def primary_two_peer_case(nodes, cursors, relay: EthernetSwitch):
                           "third SYN probe was reset while both Northstar peer slots were occupied")
     relay.wait_backlog_reset(port)
 
-    relay.release_client_frames()
-    c_server, _ = wait_two_markers(
-        server, b"NORTHSTAR_NET_TCP_SERVER_RX bytes=512", c_server, 60,
+    # Both peers occupy server slots, but keep B's flight queued until A's
+    # deliberately lost segment has proven the real duplicate-ACK recovery path.
+    relay.release_client_frames(client_side=1)
+    c_a, fast_retransmit_output = wait_marker(
+        client_a, b"NORTHSTAR_NET_TCP_FAST_RETRANSMIT segment=oldest_unacknowledged",
+        c_a, 30,
     )
+    if b"NORTHSTAR_NET_TCP_RETRANSMIT retry=" in fast_retransmit_output:
+        raise RuntimeError("client A used an RTO retry before the required fast retransmit")
+    relay.release_client_frames(client_side=2)
+    rx_start_cursor = c_server
+    c_server, server_after_a = wait_marker(
+        server, b"NORTHSTAR_NET_TCP_SERVER_SUCCESS bytes=512", c_server, 30,
+    )
+    shell.assert_contains(server_after_a, b"close=fin_ack_fin_ack",
+                          "peer A completed the FIN exchange without waiting for peer B")
+    shell.assert_contains(server_after_a, f"peer={CLIENT_A_IP}".encode(),
+                          "the first completed server stream belongs to peer A")
+    c_a, output_a = wait_marker(
+        client_a, b"TCP echo verified and connection closed", c_a, 30,
+    )
+    c_a, output_a = wait_marker(client_a, b"northstar# ", c_a, 15)
+    if b"TCP echo verified and connection closed" in shell.serial_bytes(client_b[2])[c_b:]:
+        raise RuntimeError("peer B closed before its held response was released")
+
+    try:
+        # Peer B's response stays held so A's FIN close and B's slot remain
+        # independently observable while the second stream is in flight.
+        c_server, output_server = wait_two_markers(
+            server, b"NORTHSTAR_NET_TCP_SERVER_RX bytes=512", rx_start_cursor, 600,
+        )
+    except TimeoutError:
+        for label, node in (("SERVER", server), ("CLIENT_A", client_a), ("CLIENT_B", client_b)):
+            print(f"THREE_GUEST_{label}_SERIAL_TAIL={shell.serial_bytes(node[2])[-1600:]!r}")
+        with relay.lock:
+            b_data = [event for event in relay.events
+                      if event["source_ip"] == CLIENT_B_IP
+                      and event["destination_ip"] == SERVER_IP
+                      and event["payload"]]
+            b_acks = [event for event in relay.events
+                      if event["source_ip"] == SERVER_IP
+                      and event["destination_ip"] == CLIENT_B_IP
+                      and event["flags"] & 0x10]
+        print("THREE_GUEST_CLIENT_B_DATA_EVENTS=" + repr([
+            (event["sequence"], len(event["payload"]), event["flags"],
+             event["forwarded"], event["injected"])
+            for event in b_data
+        ]))
+        print("THREE_GUEST_CLIENT_B_ACK_EVENTS=" + repr([
+            (event["acknowledgement"], event["window"], len(event["payload"]),
+             event["forwarded"], event["injected"])
+            for event in b_acks
+        ]))
+        raise
     relay.wait_held(
         server_ips={CLIENT_B_IP},
         fin_ack_ips={CLIENT_B_IP},
         timeout=20,
     )
 
-    # Peer A's echo and FIN ACK flow normally. Its final server FIN is released
-    # as soon as B's first echo payload is held, so A closes while B remains blocked.
-    c_a, output_a = wait_marker(
-        client_a, b"TCP echo verified and connection closed", c_a, 150,
-    )
-    c_a, output_a = wait_marker(client_a, b"northstar# ", c_a, 15)
-    c_server, server_after_a = wait_marker(
-        server, b"NORTHSTAR_NET_TCP_SERVER_SUCCESS bytes=512", c_server, 30,
-    )
-    if b"TCP echo verified and connection closed" in shell.serial_bytes(client_b[2])[c_b:]:
-        raise RuntimeError("peer B closed before its held response was released")
     with relay.lock:
         if not any(ip == CLIENT_B_IP for ip, _ in relay.held_server_frames):
-            raise RuntimeError("peer B response was not still held after peer A closed")
-        if any(ip == CLIENT_A_IP for ip, _ in relay.held_server_fin_frames):
-            raise RuntimeError("peer A final FIN remained held after peer A closed")
+            raise RuntimeError("peer B response was not held after peer A closed")
     relay.release_server_ip(CLIENT_B_IP)
     c_b, output_b = wait_marker(
         client_b, b"TCP echo verified and connection closed", c_b, 150,
@@ -825,6 +883,8 @@ def primary_two_peer_case(nodes, cursors, relay: EthernetSwitch):
     c_server, output_server = wait_marker(
         server, b"NORTHSTAR_NET_TCP_SERVER_SUCCESS bytes=512", c_server, 60,
     )
+    shell.assert_contains(output_server, f"peer={CLIENT_B_IP}".encode(),
+                          "the second completed server stream belongs to peer B")
     c_server, output_server = wait_marker(server, b"northstar# ", c_server, 15)
 
     for output, payload, label in ((output_a, payload_a, "peer A"),
@@ -839,13 +899,14 @@ def primary_two_peer_case(nodes, cursors, relay: EthernetSwitch):
     echo_b_segments = audit_stream(relay, SERVER_IP, CLIENT_B_IP, port, payload_b)
     if relay.dropped_data != 1:
         raise RuntimeError(f"expected exactly one client-A dropped segment, got {relay.dropped_data}")
+    complete_output_a = output_a
     shell.assert_contains(
-        output_a, b"NORTHSTAR_NET_TCP_FAST_RETRANSMIT segment=oldest_unacknowledged",
+        complete_output_a, b"NORTHSTAR_NET_TCP_FAST_RETRANSMIT segment=oldest_unacknowledged",
         "client A fast-retransmitted its deliberately lost segment",
     )
-    if output_a.count(b"NORTHSTAR_NET_TCP_FAST_RETRANSMIT") != 1:
+    if complete_output_a.count(b"NORTHSTAR_NET_TCP_FAST_RETRANSMIT") != 1:
         raise RuntimeError("client A fast-retransmitted more than once for its single lost segment")
-    if b"NORTHSTAR_NET_TCP_RETRANSMIT retry=" in output_a:
+    if b"NORTHSTAR_NET_TCP_RETRANSMIT retry=" in complete_output_a:
         raise RuntimeError("client A used an RTO retry despite qualifying duplicate ACKs")
     assert_single_fast_retransmission(relay, port, payload_a, missing_offset=128)
     shell.assert_contains(
@@ -935,8 +996,10 @@ def idle_timeout_and_reuse_case(nodes, cursors, relay: EthernetSwitch):
     shell.type_text(client_a[1], f"tcp-echo {SERVER_IP} {port} idle-held-data\n")
     c_server, _ = wait_marker(server, b"NORTHSTAR_NET_TCP_SERVER_CONNECTED state=established", c_server, 20)
     relay.wait_held(client_count=1)
+    # The server's monotonic idle timeout is 61 seconds; retain extra QEMU
+    # scheduling slack after the preceding multi-guest loss/retransmit workload.
     c_server, timeout_output = wait_marker(
-        server, b"NORTHSTAR_NET_TCP_SERVER_SLOT_END", c_server, 90,
+        server, b"NORTHSTAR_NET_TCP_SERVER_SLOT_END", c_server, 180,
     )
     shell.assert_contains(timeout_output, b"reason=timeout", "an idle established slot timed out independently")
     c_a, client_timeout = wait_marker(

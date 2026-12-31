@@ -3,13 +3,11 @@
 pub const HEADER_BYTES: usize = 20;
 pub const MAX_PAYLOAD_BYTES: usize = 96;
 pub const MAX_SEGMENT_BYTES: usize = HEADER_BYTES + MAX_PAYLOAD_BYTES;
-/// Polls between retransmissions and the maximum number of retransmissions.
+/// Legacy poll interval retained for bounded persist probing.
 pub const RETRY_POLL_LIMIT: u32 = 10_000_000;
 pub const MAX_RETRANSMISSIONS: u8 = 3;
 /// Allows one client retry plus scheduling skew before an accepted idle slot expires.
 pub const SERVER_IDLE_POLL_LIMIT: u32 = RETRY_POLL_LIMIT + RETRY_POLL_LIMIT / 2;
-/// Maximum client wait from the initial send through the final retry timeout.
-pub const MAX_RETRY_LIFETIME_POLL_LIMIT: u32 = RETRY_POLL_LIMIT * (MAX_RETRANSMISSIONS as u32 + 1);
 /// Northstar's fixed send MSS; smaller peer windows further reduce each segment.
 pub const MSS_BYTES: usize = 64;
 /// Maximum application byte stream held by one OS_ROOT-owned user TCP socket.
@@ -71,24 +69,76 @@ pub const INITIAL_CONGESTION_WINDOW_BYTES: usize =
 /// largest peer window representable by the TCP header.
 pub const MAX_CONGESTION_WINDOW_BYTES: usize = u16::MAX as usize;
 const SERIAL_HALF_RANGE: u32 = 1 << 31;
-/// RFC 9293 recommends starting persist after one RTO and exponentially
-/// backing off; cap at eight RTOs to retain bounded probe cadence.
-pub const PERSIST_INITIAL_POLL_LIMIT: u32 = RETRY_POLL_LIMIT;
-pub const PERSIST_MAX_POLL_LIMIT: u32 = RETRY_POLL_LIMIT * 8;
+pub const TCP_TICK_HZ: u64 = 100;
+pub const RTO_MIN_TICKS: u64 = TCP_TICK_HZ;
+/// Start conservatively at three seconds; valid RTT samples can lower this to
+/// the one-second minimum once the path has been measured.
+pub const RTO_INITIAL_TICKS: u64 = RTO_AFTER_SYN_TIMEOUT_TICKS;
+pub const RTO_MAX_TICKS: u64 = TCP_TICK_HZ * 60;
+pub const RTO_AFTER_SYN_TIMEOUT_TICKS: u64 = TCP_TICK_HZ * 3;
+/// Persist probes use the current RTO as their first elapsed-time interval.
+pub const PERSIST_INITIAL_TICKS: u64 = RTO_INITIAL_TICKS;
+/// Exponential persist backoff is capped at the maximum supported RTO.
+pub const PERSIST_MAX_TICKS: u64 = RTO_MAX_TICKS;
+
+/// SYN/FIN consume sequence space even at a zero window; persist data probes
+/// use their own timer and must not arm the ordinary retransmission timer.
+pub const fn should_arm_retransmission_timer(flags: u8, peer_window: u16) -> bool {
+    flags & (SYN | FIN) != 0 || peer_window != 0
+}
+
+/// Sum of each remaining RTO deadline through the final timeout after the
+/// configured number of retransmissions, with each interval capped at 60 s.
+pub const fn retry_lifetime_ticks(
+    current_rto_ticks: u64,
+    retries_already_sent: u8,
+    max_retransmissions: u8,
+) -> u64 {
+    if retries_already_sent > max_retransmissions {
+        return 0;
+    }
+    let mut interval = if current_rto_ticks < RTO_MIN_TICKS {
+        RTO_MIN_TICKS
+    } else if current_rto_ticks > RTO_MAX_TICKS {
+        RTO_MAX_TICKS
+    } else {
+        current_rto_ticks
+    };
+    let mut remaining_intervals = (max_retransmissions - retries_already_sent) as u16 + 1;
+    let mut lifetime = 0u64;
+    while remaining_intervals != 0 {
+        lifetime = lifetime.saturating_add(interval);
+        let doubled = interval.saturating_mul(2);
+        interval = if doubled > RTO_MAX_TICKS {
+            RTO_MAX_TICKS
+        } else {
+            doubled
+        };
+        remaining_intervals -= 1;
+    }
+    lifetime
+}
+
+/// Maximum no-RTT-sample TCP retry schedule: 1 + 2 + 4 + 8 seconds.
+pub const MAX_RETRY_LIFETIME_TICKS: u64 =
+    retry_lifetime_ticks(RTO_INITIAL_TICKS, 0, MAX_RETRANSMISSIONS);
+/// Strict ceiling when the estimator has reached the RFC-permitted 60-second cap.
+pub const TCP_MAX_RETRY_LIFETIME_TICKS: u64 =
+    retry_lifetime_ticks(RTO_MAX_TICKS, 0, MAX_RETRANSMISSIONS);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PersistTimer {
     armed: bool,
-    last_probe_poll: u32,
-    interval_poll_limit: u32,
+    last_probe_ticks: u64,
+    interval_ticks: u64,
 }
 
 impl PersistTimer {
     pub const fn new() -> Self {
         Self {
             armed: false,
-            last_probe_poll: 0,
-            interval_poll_limit: PERSIST_INITIAL_POLL_LIMIT,
+            last_probe_ticks: 0,
+            interval_ticks: PERSIST_INITIAL_TICKS,
         }
     }
 
@@ -96,34 +146,154 @@ impl PersistTimer {
         self.armed
     }
 
-    pub const fn interval_poll_limit(&self) -> u32 {
-        self.interval_poll_limit
+    pub const fn interval_ticks(&self) -> u64 {
+        self.interval_ticks
     }
 
-    pub fn arm(&mut self, now: u32) {
+    pub fn arm(&mut self, now_ticks: u64, initial_interval_ticks: u64) {
         if !self.armed {
             self.armed = true;
-            self.last_probe_poll = now;
-            self.interval_poll_limit = PERSIST_INITIAL_POLL_LIMIT;
+            self.last_probe_ticks = now_ticks;
+            self.interval_ticks = initial_interval_ticks
+                .max(RTO_MIN_TICKS)
+                .min(PERSIST_MAX_TICKS);
         }
     }
 
-    pub fn probe_due(&self, now: u32) -> bool {
-        self.armed && now.wrapping_sub(self.last_probe_poll) >= self.interval_poll_limit
+    pub fn probe_due(&self, now_ticks: u64) -> bool {
+        self.armed && now_ticks.saturating_sub(self.last_probe_ticks) >= self.interval_ticks
     }
 
     /// Record a probe and grow only the following interval.
-    pub fn record_probe(&mut self, now: u32) {
-        self.arm(now);
-        self.last_probe_poll = now;
-        self.interval_poll_limit = self
-            .interval_poll_limit
-            .saturating_mul(2)
-            .min(PERSIST_MAX_POLL_LIMIT);
+    pub fn record_probe(&mut self, now_ticks: u64) {
+        self.arm(now_ticks, PERSIST_INITIAL_TICKS);
+        self.last_probe_ticks = now_ticks;
+        self.interval_ticks = self.interval_ticks.saturating_mul(2).min(PERSIST_MAX_TICKS);
     }
 
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+}
+
+/// RFC 6298 retransmission timer and integer RTT estimator. Times are 100 Hz
+/// monotonic timer-IRQ ticks; the estimator keeps eight fractional bits per tick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetransmissionTimer {
+    started_at_ticks: Option<u64>,
+    rto_ticks: u64,
+    srtt_scaled: u64,
+    rttvar_scaled: u64,
+    measured: bool,
+}
+
+impl RetransmissionTimer {
+    pub const fn new() -> Self {
+        Self {
+            started_at_ticks: None,
+            rto_ticks: RTO_INITIAL_TICKS,
+            srtt_scaled: 0,
+            rttvar_scaled: 0,
+            measured: false,
+        }
+    }
+
+    pub const fn is_armed(&self) -> bool {
+        self.started_at_ticks.is_some()
+    }
+
+    pub const fn started_at_ticks(&self) -> Option<u64> {
+        self.started_at_ticks
+    }
+
+    pub const fn rto_ticks(&self) -> u64 {
+        self.rto_ticks
+    }
+
+    pub const fn srtt_ticks(&self) -> Option<u64> {
+        if self.measured {
+            Some(self.srtt_scaled / 8)
+        } else {
+            None
+        }
+    }
+
+    pub const fn rttvar_ticks(&self) -> Option<u64> {
+        if self.measured {
+            Some(self.rttvar_scaled / 8)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_due(&self, now_ticks: u64) -> bool {
+        self.started_at_ticks
+            .is_some_and(|started_at| now_ticks >= started_at.saturating_add(self.rto_ticks))
+    }
+
+    pub fn start_if_stopped(&mut self, now_ticks: u64) {
+        if self.started_at_ticks.is_none() {
+            self.started_at_ticks = Some(now_ticks);
+        }
+    }
+
+    pub fn restart(&mut self, now_ticks: u64) {
+        self.started_at_ticks = Some(now_ticks);
+    }
+
+    pub fn stop(&mut self) {
+        self.started_at_ticks = None;
+    }
+
+    /// ACK progress restarts the timer while any sequence space remains in flight.
+    /// The advertised window does not cancel RTO for already-sent data.
+    pub fn on_ack_progress(&mut self, now_ticks: u64, data_outstanding: bool) {
+        if data_outstanding {
+            self.restart(now_ticks);
+        } else {
+            self.stop();
+        }
+    }
+
+    /// Record an unambiguous RTT sample and recompute RTO per RFC 6298 (2.2-2.4).
+    pub fn sample(&mut self, sample_ticks: u64) {
+        let sample = sample_ticks.clamp(1, RTO_MAX_TICKS);
+        let sample_scaled = sample.saturating_mul(8);
+        if self.measured {
+            let difference = self.srtt_scaled.abs_diff(sample_scaled);
+            self.rttvar_scaled = self
+                .rttvar_scaled
+                .saturating_mul(3)
+                .saturating_add(difference)
+                / 4;
+            self.srtt_scaled = self
+                .srtt_scaled
+                .saturating_mul(7)
+                .saturating_add(sample_scaled)
+                / 8;
+        } else {
+            self.measured = true;
+            self.srtt_scaled = sample_scaled;
+            self.rttvar_scaled = sample.saturating_mul(4);
+        }
+        let margin_scaled = (self.rttvar_scaled.saturating_mul(4)).max(8);
+        let estimate = self.srtt_scaled.saturating_add(margin_scaled).div_ceil(8);
+        self.rto_ticks = estimate.clamp(RTO_MIN_TICKS, RTO_MAX_TICKS);
+    }
+
+    /// Double RTO after timeout, clamped to the RFC's permitted 60-second cap.
+    pub fn on_timeout(&mut self, now_ticks: u64) {
+        self.rto_ticks = self.rto_ticks.saturating_mul(2).min(RTO_MAX_TICKS);
+        self.started_at_ticks = Some(now_ticks);
+    }
+
+    /// RFC 6298 (5.7): raise a sub-3-second SYN RTO to 3 seconds for data.
+    pub fn reset_after_syn_timeout(&mut self) {
+        let rto_ticks = self.rto_ticks.max(RTO_AFTER_SYN_TIMEOUT_TICKS);
+        *self = Self {
+            rto_ticks,
+            ..Self::new()
+        };
     }
 }
 
@@ -173,6 +343,9 @@ pub struct OutboundSegment {
     pub flags: u8,
     pub payload: [u8; MSS_BYTES],
     pub length: usize,
+    sent_at_ticks: u64,
+    transmitted: bool,
+    retransmitted: bool,
 }
 
 impl OutboundSegment {
@@ -182,6 +355,9 @@ impl OutboundSegment {
             flags: 0,
             payload: [0; MSS_BYTES],
             length: 0,
+            sent_at_ticks: 0,
+            transmitted: false,
+            retransmitted: false,
         }
     }
 
@@ -284,6 +460,53 @@ impl SendWindow {
             return None;
         }
         self.segments[index]
+    }
+
+    /// Record a successful send; probes are never RTT samples, and later sends
+    /// of the same sequence are retransmissions under Karn's algorithm.
+    pub fn mark_transmitted(
+        &mut self,
+        index: usize,
+        now_ticks: u64,
+        rtt_sample_eligible: bool,
+    ) -> Result<(), SendWindowError> {
+        let Some(mut segment) = self.segments.get(index).copied().flatten() else {
+            return Err(SendWindowError::InconsistentState);
+        };
+        if segment.transmitted {
+            segment.retransmitted = true;
+        } else {
+            segment.transmitted = true;
+            segment.sent_at_ticks = now_ticks;
+            segment.retransmitted = !rtt_sample_eligible;
+        }
+        self.segments[index] = Some(segment);
+        Ok(())
+    }
+
+    /// Return one RFC 6298/Karn-safe RTT sample among segments fully covered by
+    /// this cumulative ACK. Retransmitted segments are deliberately excluded.
+    pub fn rtt_sample_ticks(
+        &self,
+        acknowledgement: u32,
+        send_unacknowledged: u32,
+        send_next: u32,
+        now_ticks: u64,
+    ) -> Option<u64> {
+        let mut remaining =
+            Self::acknowledgement_advance(acknowledgement, send_unacknowledged, send_next)?
+                as usize;
+        for segment in self.segments[..self.length].iter().flatten() {
+            let sequence_length = segment.sequence_length();
+            if remaining < sequence_length {
+                break;
+            }
+            if segment.transmitted && !segment.retransmitted {
+                return Some(now_ticks.saturating_sub(segment.sent_at_ticks).max(1));
+            }
+            remaining -= sequence_length;
+        }
+        None
     }
 
     pub fn last_flags(&self) -> Option<u8> {
@@ -1121,6 +1344,127 @@ mod tests {
     const SERVER: [u8; 4] = [192, 0, 2, 2];
 
     #[test]
+    fn retransmission_timer_uses_deadlines_exponential_backoff_and_caps() {
+        let mut timer = RetransmissionTimer::new();
+        let initial = RTO_INITIAL_TICKS;
+        assert_eq!(timer.rto_ticks(), RTO_INITIAL_TICKS);
+        assert!(!timer.is_armed());
+        timer.start_if_stopped(10);
+        assert_eq!(timer.started_at_ticks(), Some(10));
+        assert!(!timer.is_due(10 + initial - 1));
+        assert!(timer.is_due(10 + initial));
+        timer.on_timeout(10 + initial);
+        assert_eq!(timer.rto_ticks(), initial * 2);
+        assert!(!timer.is_due(10 + initial * 3 - 1));
+        assert!(timer.is_due(10 + initial * 3));
+        timer.on_timeout(10 + initial * 3);
+        assert_eq!(timer.rto_ticks(), initial * 4);
+        let mut now = 10 + initial * 3;
+        for _ in 0..8 {
+            now = now.saturating_add(timer.rto_ticks());
+            timer.on_timeout(now);
+        }
+        assert_eq!(timer.rto_ticks(), RTO_MAX_TICKS);
+        assert!(timer.is_due(u64::MAX));
+        timer.restart(20_000);
+        assert_eq!(timer.started_at_ticks(), Some(20_000));
+        assert!(!timer.is_due(25_999));
+        assert!(timer.is_due(26_000));
+        timer.stop();
+        assert!(!timer.is_armed());
+        assert_eq!(timer.started_at_ticks(), None);
+        assert!(!timer.is_due(u64::MAX));
+    }
+
+    #[test]
+    fn ack_progress_keeps_rto_armed_for_outstanding_data() {
+        let mut timer = RetransmissionTimer::new();
+        let initial = RTO_INITIAL_TICKS;
+        timer.start_if_stopped(10);
+        timer.on_ack_progress(50, true);
+        assert_eq!(timer.started_at_ticks(), Some(50));
+        assert!(!timer.is_due(50 + initial - 1));
+        assert!(timer.is_due(50 + initial));
+
+        timer.on_ack_progress(151, false);
+        assert!(!timer.is_armed());
+        assert!(!timer.is_due(u64::MAX));
+    }
+
+    #[test]
+    fn retransmission_timer_estimates_rtt_and_applies_syn_timeout_reset() {
+        let mut timer = RetransmissionTimer::new();
+        timer.sample(40);
+        assert_eq!(timer.srtt_ticks(), Some(40));
+        assert_eq!(timer.rttvar_ticks(), Some(20));
+        assert_eq!(timer.rto_ticks(), 120);
+        timer.sample(80);
+        assert_eq!(timer.srtt_ticks(), Some(45));
+        assert_eq!(timer.rttvar_ticks(), Some(25));
+        assert_eq!(timer.rto_ticks(), 145);
+        timer.sample(0);
+        assert_eq!(timer.rto_ticks(), 159);
+        timer.sample(RTO_MAX_TICKS);
+        assert_eq!(timer.rto_ticks(), RTO_MAX_TICKS);
+
+        timer.start_if_stopped(100);
+        timer.reset_after_syn_timeout();
+        assert!(!timer.is_armed());
+        assert_eq!(timer.rto_ticks(), RTO_MAX_TICKS);
+        assert_eq!(timer.srtt_ticks(), None);
+    }
+
+    #[test]
+    fn syn_timeout_reset_raises_one_retry_but_preserves_two_retry_backoff() {
+        let mut one_timeout = RetransmissionTimer::new();
+        one_timeout.sample(1);
+        one_timeout.on_timeout(100);
+        assert_eq!(one_timeout.rto_ticks(), 200);
+        one_timeout.reset_after_syn_timeout();
+        assert_eq!(one_timeout.rto_ticks(), RTO_AFTER_SYN_TIMEOUT_TICKS);
+
+        let mut two_timeouts = RetransmissionTimer::new();
+        two_timeouts.sample(1);
+        two_timeouts.on_timeout(100);
+        two_timeouts.on_timeout(300);
+        assert_eq!(two_timeouts.rto_ticks(), 400);
+        two_timeouts.reset_after_syn_timeout();
+        assert_eq!(two_timeouts.rto_ticks(), 400);
+    }
+
+    #[test]
+    fn retransmission_timer_arms_for_fin_at_zero_window_but_not_probe_data() {
+        assert!(should_arm_retransmission_timer(SYN, 0));
+        assert!(should_arm_retransmission_timer(FIN | ACK, 0));
+        assert!(should_arm_retransmission_timer(ACK, 1));
+        assert!(!should_arm_retransmission_timer(ACK | PSH, 0));
+    }
+
+    #[test]
+    fn send_window_rtt_samples_obey_karn_and_require_fully_acked_segments() {
+        let mut window = SendWindow::new();
+        window.queue(100, ACK, b"first").unwrap();
+        window.queue(105, ACK | PSH, b"second").unwrap();
+        window.mark_transmitted(0, 10, true).unwrap();
+        window.mark_transmitted(1, 20, true).unwrap();
+        assert_eq!(window.rtt_sample_ticks(104, 100, 111, 50), None);
+        assert_eq!(window.rtt_sample_ticks(105, 100, 111, 50), Some(40));
+
+        window.mark_transmitted(0, 60, true).unwrap();
+        assert_eq!(window.rtt_sample_ticks(111, 100, 111, 50), Some(30));
+        window.mark_transmitted(1, 60, true).unwrap();
+        assert_eq!(window.rtt_sample_ticks(111, 100, 111, 70), None);
+    }
+
+    #[test]
+    fn persist_probe_transmission_is_not_an_rtt_sample_candidate() {
+        let mut window = SendWindow::new();
+        window.queue(200, ACK | PSH, b"probe").unwrap();
+        window.mark_transmitted(0, 20, false).unwrap();
+        assert_eq!(window.rtt_sample_ticks(205, 200, 205, 70), None);
+    }
+
+    #[test]
     fn congestion_control_uses_iw10_slow_start_and_fractional_avoidance() {
         let mut congestion = CongestionControl::new();
         assert_eq!(congestion.congestion_window(), 640);
@@ -1577,13 +1921,19 @@ mod tests {
     }
 
     #[test]
-    fn peer_lifetime_covers_the_complete_retransmission_budget() {
+    fn retry_lifetime_covers_the_complete_exponential_backoff_schedule() {
         assert_eq!(RETRY_POLL_LIMIT, 10_000_000);
         assert_eq!(MAX_RETRANSMISSIONS, 3);
         assert_eq!(SERVER_IDLE_POLL_LIMIT, 15_000_000);
-        assert_eq!(MAX_RETRY_LIFETIME_POLL_LIMIT, 40_000_000);
-        assert!(SERVER_IDLE_POLL_LIMIT > RETRY_POLL_LIMIT);
-        assert!(SERVER_IDLE_POLL_LIMIT < MAX_RETRY_LIFETIME_POLL_LIMIT);
+        assert_eq!(MAX_RETRY_LIFETIME_TICKS, 4_500);
+        assert_eq!(TCP_MAX_RETRY_LIFETIME_TICKS, 24_000);
+        assert_eq!(retry_lifetime_ticks(200, 1, MAX_RETRANSMISSIONS), 1_400);
+        assert_eq!(retry_lifetime_ticks(0, 0, MAX_RETRANSMISSIONS), 1_500);
+        assert_eq!(
+            retry_lifetime_ticks(RTO_MAX_TICKS, 0, MAX_RETRANSMISSIONS),
+            24_000
+        );
+        assert_eq!(retry_lifetime_ticks(200, 4, MAX_RETRANSMISSIONS), 0);
     }
 
     #[test]
@@ -2152,27 +2502,28 @@ mod tests {
     }
 
     #[test]
-    fn persist_timer_waits_one_rto_then_exponentially_backs_off_and_caps() {
+    fn persist_timer_uses_elapsed_rto_ticks_and_exponentially_backs_off_and_caps() {
         let mut timer = PersistTimer::new();
-        let start = u32::MAX - 5;
-        timer.arm(start);
-        assert!(!timer.probe_due(start.wrapping_add(PERSIST_INITIAL_POLL_LIMIT - 1)));
-        let first = start.wrapping_add(PERSIST_INITIAL_POLL_LIMIT);
+        let start = 10_000;
+        timer.arm(start, 300);
+        assert_eq!(timer.interval_ticks(), 300);
+        assert!(!timer.probe_due(start + 299));
+        let first = start + 300;
         assert!(timer.probe_due(first));
         timer.record_probe(first);
-        assert_eq!(timer.interval_poll_limit(), PERSIST_INITIAL_POLL_LIMIT * 2);
-        assert!(!timer.probe_due(first.wrapping_add(PERSIST_INITIAL_POLL_LIMIT * 2 - 1)));
-        let second = first.wrapping_add(PERSIST_INITIAL_POLL_LIMIT * 2);
+        assert_eq!(timer.interval_ticks(), 600);
+        assert!(!timer.probe_due(first + 599));
+        let second = first + 600;
         assert!(timer.probe_due(second));
         timer.record_probe(second);
-        assert_eq!(timer.interval_poll_limit(), PERSIST_INITIAL_POLL_LIMIT * 4);
+        assert_eq!(timer.interval_ticks(), 1_200);
         for attempt in 0..8 {
             timer.record_probe(second.wrapping_add(attempt));
         }
-        assert_eq!(timer.interval_poll_limit(), PERSIST_MAX_POLL_LIMIT);
+        assert_eq!(timer.interval_ticks(), PERSIST_MAX_TICKS);
         timer.reset();
         assert!(!timer.is_armed());
-        assert_eq!(timer.interval_poll_limit(), PERSIST_INITIAL_POLL_LIMIT);
+        assert_eq!(timer.interval_ticks(), PERSIST_INITIAL_TICKS);
     }
 
     #[test]

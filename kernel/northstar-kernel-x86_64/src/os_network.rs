@@ -32,7 +32,7 @@ const MAX_UDP_COMMAND_BYTES: usize = 128;
 const MAX_UDP_RECEIVE_BYTES: usize = 512;
 const MAX_TCP_COMMAND_BYTES: usize = 640;
 const TCP_CLOSE_POLL_LIMIT: u32 = 80_000_000;
-const TCP_PERSIST_WAIT_POLL_LIMIT: u32 = tcp::PERSIST_MAX_POLL_LIMIT * 2;
+const TCP_PERSIST_WAIT_TICKS: u64 = tcp::PERSIST_MAX_TICKS * 2;
 const TCP_LOCAL_PORT_BASE: u16 = 49_152;
 #[cfg(northstar_tcp_time_wait_test)]
 const TCP_TIME_WAIT_TICKS: u64 = 600;
@@ -188,7 +188,7 @@ enum TcpState {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TcpFailure {
+pub(super) enum TcpFailure {
     Refused,
     Reset,
     Timeout,
@@ -215,12 +215,13 @@ pub(super) struct TcpControlBlock {
     peer_window: u16,
     peer_window_update: tcp::WindowUpdate,
     persist_timer: tcp::PersistTimer,
+    retransmission_timer: tcp::RetransmissionTimer,
     persist_probe_sequence: Option<u32>,
+    last_sent_byte: Option<u8>,
     send_window: tcp::SendWindow,
     fast_retransmit: tcp::FastRetransmit,
     congestion: tcp::CongestionControl,
     pending: bool,
-    pending_since: u32,
     retries: u8,
     polls: u32,
     application_length: usize,
@@ -231,9 +232,11 @@ pub(super) struct TcpControlBlock {
     peer_fin: bool,
     server_echo_offset: usize,
     server_echo_segments: usize,
+    server_tx_bytes: usize,
     server_rx_reported: bool,
     server_tx_reported: bool,
     last_activity_poll: u32,
+    last_activity_ticks: u64,
     peer_activity_generation: u32,
     failure: Option<TcpFailure>,
 }
@@ -256,12 +259,13 @@ impl TcpControlBlock {
             peer_window: 0,
             peer_window_update: tcp::WindowUpdate::new(),
             persist_timer: tcp::PersistTimer::new(),
+            retransmission_timer: tcp::RetransmissionTimer::new(),
             persist_probe_sequence: None,
+            last_sent_byte: None,
             send_window: tcp::SendWindow::new(),
             fast_retransmit: tcp::FastRetransmit::new(),
             congestion: tcp::CongestionControl::new(),
             pending: false,
-            pending_since: 0,
             retries: 0,
             polls: 0,
             application_length: 0,
@@ -272,9 +276,11 @@ impl TcpControlBlock {
             peer_fin: false,
             server_echo_offset: 0,
             server_echo_segments: 0,
+            server_tx_bytes: 0,
             server_rx_reported: false,
             server_tx_reported: false,
             last_activity_poll: 0,
+            last_activity_ticks: 0,
             peer_activity_generation: 0,
             failure: None,
         }
@@ -490,6 +496,10 @@ pub fn initialize_monotonic_clock() -> bool {
 
 fn monotonic_ticks() -> Option<u64> {
     Some(unsafe { crate::kernel_mut().timer_ticks() })
+}
+
+pub(super) fn tcp_current_ticks() -> Result<u64, TcpFailure> {
+    monotonic_ticks().ok_or(TcpFailure::Io)
 }
 
 fn next_dhcp_transaction_id(mac: [u8; 6]) -> u32 {
@@ -1196,8 +1206,9 @@ pub fn tcp_echo(index: usize, address: u64) -> i64 {
     crate::serial_write_u32(tcp::MSS_BYTES as u32);
     crate::serial_write(b" acknowledged=all\r\n");
 
-    if let Err(failure) = tcp_wait_for_peer_fin() {
-        return tcp_fail(failure, b"peer_fin");
+    let expected_echo_length = unsafe { (*addr_of!(TCP_CONNECTION)).application_length };
+    if let Err(failure) = tcp_wait_for_receive_bytes(expected_echo_length) {
+        return tcp_fail(failure, b"echo_receive");
     }
 
     let (received_length, matches_echo) = unsafe {
@@ -1216,14 +1227,47 @@ pub fn tcp_echo(index: usize, address: u64) -> i64 {
     crate::serial_write(b"NORTHSTAR_NET_TCP_RX bytes=");
     crate::serial_write_u32(received_length as u32);
     crate::serial_write(b" checksum=valid sequence=contiguous\r\n");
-    crate::serial_write(b"NORTHSTAR_NET_TCP_SUCCESS bytes=");
-    crate::serial_write_u32(received_length as u32);
-    crate::serial_write(b" close=fin_ack_fin_ack\r\n");
     crate::console_write(b"TCP echo response: ");
     crate::console_write(unsafe {
         &(&(*addr_of!(TCP_CONNECTION)).received_payload)[..received_length]
     });
     crate::console_write(b"\r\n");
+
+    let consume_result = unsafe {
+        let connection = &mut *addr_of_mut!(TCP_CONNECTION);
+        connection.receive_reassembly.consume_prefix(
+            received_length,
+            &mut connection.received_payload,
+            tcp::MAX_SHELL_STREAM_BYTES,
+            &mut connection.receive_next,
+            &mut connection.received_length,
+            connection.peer_fin,
+        )
+    };
+    if consume_result.is_err() {
+        return tcp_fail(TcpFailure::Protocol, b"echo_consume");
+    }
+    let (window, acknowledgement) = unsafe {
+        let connection = &*addr_of!(TCP_CONNECTION);
+        (tcp_receive_window(connection), connection.receive_next)
+    };
+    if let Err(failure) = tcp_send_ack() {
+        return tcp_fail(failure, b"echo_window_update");
+    }
+    crate::serial_write(b"NORTHSTAR_NET_TCP_CLIENT_WINDOW_UPDATE consumed=");
+    crate::serial_write_u32(received_length as u32);
+    crate::serial_write(b" advertised=");
+    crate::serial_write_u32(window as u32);
+    crate::serial_write(b" ack=");
+    crate::serial_write_u32(acknowledgement);
+    crate::serial_write(b"\r\n");
+
+    if let Err(failure) = tcp_wait_for_peer_fin() {
+        return tcp_fail(failure, b"peer_fin");
+    }
+    crate::serial_write(b"NORTHSTAR_NET_TCP_SUCCESS bytes=");
+    crate::serial_write_u32(received_length as u32);
+    crate::serial_write(b" close=fin_ack_fin_ack\r\n");
     tcp_time_wait_store_connection(unsafe { &*addr_of!(TCP_CONNECTION) });
     unsafe { addr_of_mut!(TCP_CONNECTION).write(TcpControlBlock::new()) };
     0
@@ -1988,6 +2032,9 @@ pub fn tcp_socket_shutdown_write(owner_task: u32, handle: u64) -> i64 {
             state,
             TcpState::FinWait1 | TcpState::FinWait2 | TcpState::Closing | TcpState::LastAck
         ) {
+            tcp_wait_for_pending_clear()
+                .and_then(|_| tcp_wait_for_fin_window())
+                .map_err(|failure| tcp_fail(failure, b"user_fin_window"))?;
             unsafe { (*addr_of_mut!(TCP_CONNECTION)).state = fin_state };
             tcp_queue_pending(tcp::FIN | tcp::ACK, &[])
                 .and_then(|_| tcp_send_pending())
@@ -2360,7 +2407,7 @@ pub fn tcp_user_api_slots_free() -> bool {
         && !unsafe { addr_of!(USER_TCP_LISTENER).read() }.in_use
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum TcpWaitCondition {
     State(TcpState),
     PendingClear,
@@ -2428,10 +2475,12 @@ fn tcp_queue_pending(flags: u8, payload: &[u8]) -> Result<(), TcpFailure> {
         let consumed = payload.len() as u32
             + u32::from(flags & tcp::SYN != 0)
             + u32::from(flags & tcp::FIN != 0);
+        if let Some(last_byte) = payload.last() {
+            connection.last_sent_byte = Some(*last_byte);
+        }
         connection.pending = true;
         connection.send_next = connection.send_next.wrapping_add(consumed);
         if was_empty {
-            connection.pending_since = connection.polls;
             connection.retries = 0;
         }
     }
@@ -2439,7 +2488,18 @@ fn tcp_queue_pending(flags: u8, payload: &[u8]) -> Result<(), TcpFailure> {
 }
 
 fn tcp_send_window_segment(index: usize) -> Result<(), TcpFailure> {
-    let (segment, acknowledgement, window) = unsafe {
+    tcp_send_window_segment_with_rtt(index, true)
+}
+
+fn tcp_send_window_probe(index: usize) -> Result<(), TcpFailure> {
+    tcp_send_window_segment_with_rtt(index, false)
+}
+
+fn tcp_send_window_segment_with_rtt(
+    index: usize,
+    rtt_sample_eligible: bool,
+) -> Result<(), TcpFailure> {
+    let (segment, acknowledgement, window, arm_rto) = unsafe {
         let connection = &*addr_of!(TCP_CONNECTION);
         let segment = connection
             .send_window
@@ -2453,6 +2513,7 @@ fn tcp_send_window_segment(index: usize) -> Result<(), TcpFailure> {
                 0
             },
             tcp_receive_window(connection),
+            tcp::should_arm_retransmission_timer(segment.flags, connection.peer_window),
         )
     };
     tcp_send_packet(
@@ -2461,7 +2522,19 @@ fn tcp_send_window_segment(index: usize) -> Result<(), TcpFailure> {
         segment.flags,
         window,
         &segment.payload[..segment.length],
-    )
+    )?;
+    let now_ticks = tcp_current_ticks()?;
+    unsafe {
+        let connection = &mut *addr_of_mut!(TCP_CONNECTION);
+        connection
+            .send_window
+            .mark_transmitted(index, now_ticks, rtt_sample_eligible)
+            .map_err(|_| TcpFailure::Protocol)?;
+        if arm_rto {
+            connection.retransmission_timer.start_if_stopped(now_ticks);
+        }
+    }
+    Ok(())
 }
 
 fn tcp_send_pending() -> Result<(), TcpFailure> {
@@ -2568,14 +2641,59 @@ fn tcp_send_packet(
 }
 
 fn tcp_wait_for(condition: TcpWaitCondition) -> Result<(), TcpFailure> {
-    for _ in 0..TCP_CLOSE_POLL_LIMIT {
-        let (failure, ready) = unsafe {
+    let mut now_ticks = tcp_current_ticks()?;
+    let (mut timer_started_at, mut rto_ticks, mut retries, persist_wait) = unsafe {
+        let connection = &*addr_of!(TCP_CONNECTION);
+        let oldest_segment = connection.send_window.segment(0);
+        let persist_wait = condition == TcpWaitCondition::PendingClear
+            && connection.peer_window == 0
+            && connection.pending
+            && oldest_segment.is_some_and(|segment| {
+                segment.length != 0 && connection.persist_probe_sequence == Some(segment.sequence)
+            });
+        (
+            connection.retransmission_timer.started_at_ticks(),
+            connection.retransmission_timer.rto_ticks(),
+            connection.retries,
+            persist_wait,
+        )
+    };
+    let mut persist_wait_started_at = persist_wait.then_some(now_ticks);
+    let mut deadline = now_ticks.saturating_add(if timer_started_at.is_some() {
+        tcp::retry_lifetime_ticks(rto_ticks, retries, tcp::MAX_RETRANSMISSIONS)
+    } else {
+        tcp::MAX_RETRY_LIFETIME_TICKS
+    });
+    loop {
+        let (
+            failure,
+            ready,
+            current_started_at,
+            current_rto_ticks,
+            current_retries,
+            current_persist_wait,
+        ) = unsafe {
             let connection = &*addr_of!(TCP_CONNECTION);
             let ready = match condition {
                 TcpWaitCondition::State(state) => connection.state == state,
                 TcpWaitCondition::PendingClear => !connection.pending,
             };
-            (connection.failure, ready)
+            let oldest_segment = connection.send_window.segment(0);
+            let persist_wait = condition == TcpWaitCondition::PendingClear
+                && connection.peer_window == 0
+                && connection.pending
+                && oldest_segment.is_some_and(|segment| {
+                    segment.length != 0
+                        && connection.persist_probe_sequence == Some(segment.sequence)
+                });
+            (
+                connection.failure,
+                ready,
+                connection.retransmission_timer.started_at_ticks(),
+                connection.retransmission_timer.rto_ticks(),
+                connection.retries,
+                persist_wait,
+            )
         };
         if let Some(failure) = failure {
             return Err(failure);
@@ -2583,9 +2701,32 @@ fn tcp_wait_for(condition: TcpWaitCondition) -> Result<(), TcpFailure> {
         if ready {
             return Ok(());
         }
+        now_ticks = tcp_current_ticks()?;
+        if (current_started_at, current_rto_ticks, current_retries)
+            != (timer_started_at, rto_ticks, retries)
+        {
+            timer_started_at = current_started_at;
+            rto_ticks = current_rto_ticks;
+            retries = current_retries;
+            deadline = now_ticks.saturating_add(if timer_started_at.is_some() {
+                tcp::retry_lifetime_ticks(rto_ticks, retries, tcp::MAX_RETRANSMISSIONS)
+            } else {
+                tcp::MAX_RETRY_LIFETIME_TICKS
+            });
+        }
+        if current_persist_wait {
+            let since = *persist_wait_started_at.get_or_insert(now_ticks);
+            if now_ticks.saturating_sub(since) >= TCP_PERSIST_WAIT_TICKS {
+                return Err(TcpFailure::Timeout);
+            }
+        } else {
+            persist_wait_started_at = None;
+            if now_ticks >= deadline {
+                return Err(TcpFailure::Timeout);
+            }
+        }
         tcp_poll_step()?;
     }
-    Err(TcpFailure::Timeout)
 }
 
 fn tcp_wait_for_state(state: TcpState) -> Result<(), TcpFailure> {
@@ -2604,6 +2745,60 @@ fn tcp_send_window_available(connection: &TcpControlBlock) -> usize {
         .saturating_sub(outstanding)
         .min((connection.peer_window as usize).saturating_sub(outstanding))
         .min(connection.congestion.available_bytes(outstanding))
+}
+
+fn tcp_wait_for_fin_window() -> Result<(), TcpFailure> {
+    let started_ticks = tcp_current_ticks()?;
+    let deadline = started_ticks.saturating_add(TCP_PERSIST_WAIT_TICKS);
+    loop {
+        let now_ticks = tcp_current_ticks()?;
+        let (can_send_fin, fin_probe) = unsafe {
+            let connection = &mut *addr_of_mut!(TCP_CONNECTION);
+            if connection.peer_window == 0 && connection.last_sent_byte.is_some() {
+                if !connection.persist_timer.is_armed() {
+                    let initial_interval = connection.retransmission_timer.rto_ticks();
+                    connection.persist_timer.arm(now_ticks, initial_interval);
+                }
+            } else if connection.peer_window != 0 && connection.persist_timer.is_armed() {
+                connection.persist_timer.reset();
+            }
+            let can_send_fin = !connection.pending
+                && connection.send_window.available_slots() != 0
+                && tcp_send_window_available(connection) != 0;
+            let fin_probe =
+                if connection.peer_window == 0 && connection.persist_timer.probe_due(now_ticks) {
+                    connection.last_sent_byte.map(|last_byte| {
+                        let probe = (
+                            connection.send_next.wrapping_sub(1),
+                            connection.receive_next,
+                            tcp_receive_window(connection),
+                            last_byte,
+                            connection.persist_timer.interval_ticks(),
+                        );
+                        connection.persist_timer.record_probe(now_ticks);
+                        probe
+                    })
+                } else {
+                    None
+                };
+            (can_send_fin, fin_probe)
+        };
+        if can_send_fin {
+            return Ok(());
+        }
+        if now_ticks >= deadline {
+            return Err(TcpFailure::Timeout);
+        }
+        if let Some((sequence, acknowledgement, window, last_byte, interval)) = fin_probe {
+            crate::serial_write(b"NORTHSTAR_NET_TCP_FIN_PERSIST_PROBE side=client seq=");
+            crate::serial_write_u32(sequence);
+            crate::serial_write(b" interval_ticks=");
+            crate::serial_write_u32(interval as u32);
+            crate::serial_write(b"\r\n");
+            tcp_send_packet(sequence, acknowledgement, tcp::ACK, window, &[last_byte])?;
+        }
+        tcp_poll_step()?;
+    }
 }
 
 pub(super) fn tcp_send_segment_length(
@@ -2664,9 +2859,8 @@ fn tcp_send_stream(payload: &[u8]) -> Result<usize, TcpFailure> {
     tcp_send_stream_inner(payload, false)
 }
 
-/// Send a one-shot request and half-close with the final data segment when the
-/// peer's window permits it. This lets the server ACK EOF before its response
-/// fills the client's bounded receive window.
+/// Send a one-shot request, then half-close only when the peer has sequence space
+/// for a standalone FIN.
 fn tcp_send_stream_with_fin(payload: &[u8]) -> Result<usize, TcpFailure> {
     tcp_send_stream_inner(payload, true)
 }
@@ -2679,44 +2873,40 @@ fn tcp_send_stream_inner(payload: &[u8], close_after_send: bool) -> Result<usize
     }
     let mut offset = 0usize;
     let mut segments = 0usize;
-    let mut fin_queued = false;
-    let mut blocked_since = None;
+    let mut persist_blocked_since = None;
     while offset < payload.len() {
-        let (
-            mut window_bytes,
-            mut available_slots,
-            peer_window,
-            polls,
-            persist_due,
-            persist_interval,
-        ) = unsafe {
+        let now_ticks = tcp_current_ticks()?;
+        let (mut window_bytes, mut available_slots, peer_window, persist_due, persist_interval) = unsafe {
             let connection = &mut *addr_of_mut!(TCP_CONNECTION);
-            let polls = connection.polls;
             if connection.peer_window == 0 {
-                connection.persist_timer.arm(polls);
+                let initial_interval = connection.retransmission_timer.rto_ticks();
+                connection.persist_timer.arm(now_ticks, initial_interval);
             }
             let connection = &*addr_of!(TCP_CONNECTION);
             (
                 tcp_send_window_available(connection),
                 connection.send_window.available_slots(),
                 connection.peer_window,
-                polls,
-                connection.persist_timer.probe_due(polls),
-                connection.persist_timer.interval_poll_limit(),
+                connection.persist_timer.probe_due(now_ticks),
+                connection.persist_timer.interval_ticks(),
             )
         };
         if window_bytes == 0 || available_slots == 0 {
-            let since = *blocked_since.get_or_insert(polls);
-            let wait_limit = if peer_window == 0 {
-                TCP_PERSIST_WAIT_POLL_LIMIT
+            if peer_window == 0 {
+                let since = *persist_blocked_since.get_or_insert(now_ticks);
+                if now_ticks.saturating_sub(since) >= TCP_PERSIST_WAIT_TICKS {
+                    return Err(TcpFailure::Timeout);
+                }
             } else {
-                TCP_CLOSE_POLL_LIMIT
-            };
-            if polls.wrapping_sub(since) >= wait_limit {
-                return Err(TcpFailure::Timeout);
+                persist_blocked_since = None;
+                if !unsafe { (*addr_of!(TCP_CONNECTION)).pending } {
+                    return Err(TcpFailure::Protocol);
+                }
+                tcp_wait_for_pending_clear()?;
+                continue;
             }
         } else {
-            blocked_since = None;
+            persist_blocked_since = None;
         }
         if peer_window == 0 {
             let can_probe = unsafe {
@@ -2733,15 +2923,15 @@ fn tcp_send_stream_inner(payload: &[u8], close_after_send: bool) -> Result<usize
                 };
                 unsafe {
                     let connection = &mut *addr_of_mut!(TCP_CONNECTION);
-                    connection.persist_timer.record_probe(connection.polls);
+                    connection.persist_timer.record_probe(now_ticks);
                     connection.persist_probe_sequence = Some(sequence);
                 }
                 crate::serial_write(b"NORTHSTAR_NET_TCP_PERSIST_PROBE side=client seq=");
                 crate::serial_write_u32(sequence);
-                crate::serial_write(b" interval_polls=");
-                crate::serial_write_u32(persist_interval);
+                crate::serial_write(b" interval_ticks=");
+                crate::serial_write_u32(persist_interval as u32);
                 crate::serial_write(b"\r\n");
-                tcp_send_window_segment(0)?;
+                tcp_send_window_probe(0)?;
                 offset = end;
                 segments += 1;
                 continue;
@@ -2758,19 +2948,7 @@ fn tcp_send_stream_inner(payload: &[u8], close_after_send: bool) -> Result<usize
                 break;
             }
             let end = offset + length;
-            let mut flags = tcp::ACK | if end == payload.len() { tcp::PSH } else { 0 };
-            if close_after_send && end == payload.len() {
-                unsafe {
-                    let connection = &mut *addr_of_mut!(TCP_CONNECTION);
-                    connection.state = if connection.state == TcpState::CloseWait {
-                        TcpState::LastAck
-                    } else {
-                        TcpState::FinWait1
-                    };
-                }
-                flags |= tcp::FIN;
-                fin_queued = true;
-            }
+            let flags = tcp::ACK | if end == payload.len() { tcp::PSH } else { 0 };
             tcp_queue_pending(flags, &payload[offset..end])?;
             let index = unsafe { (*addr_of!(TCP_CONNECTION)).send_window.len() - 1 };
             tcp_send_window_segment(index)?;
@@ -2786,7 +2964,8 @@ fn tcp_send_stream_inner(payload: &[u8], close_after_send: bool) -> Result<usize
         }
     }
     tcp_wait_for_pending_clear()?;
-    if close_after_send && !fin_queued {
+    if close_after_send {
+        tcp_wait_for_fin_window()?;
         unsafe {
             let connection = &mut *addr_of_mut!(TCP_CONNECTION);
             connection.state = if connection.state == TcpState::CloseWait {
@@ -2804,21 +2983,20 @@ fn tcp_send_stream_inner(payload: &[u8], close_after_send: bool) -> Result<usize
 }
 
 fn tcp_wait_for_peer_fin() -> Result<(), TcpFailure> {
-    let base_budget = TCP_CLOSE_POLL_LIMIT as u64;
-    // Allow one retransmission interval for each newly observed response
-    // segment, plus the peer's full bounded persist wait once response data starts.
-    // A peer may need several zero-window probes before it can send the rest.
-    let polls_per_segment = tcp::RETRY_POLL_LIMIT as u64;
+    // Bound silence by two maximum persist intervals, then extend by one full
+    // retry lifetime for each peer progress event, capped to the stream size.
+    let started_ticks = tcp_current_ticks()?;
     let max_segments = tcp::MAX_STREAM_BYTES.div_ceil(tcp::MSS_BYTES) as u64;
-    let max_budget = base_budget + max_segments * polls_per_segment;
-    let mut budget = base_budget;
-    let mut polls = 0u64;
+    let hard_deadline = started_ticks
+        .saturating_add(tcp::TCP_MAX_RETRY_LIFETIME_TICKS.saturating_mul(max_segments + 1));
+    let mut deadline = started_ticks
+        .saturating_add(TCP_PERSIST_WAIT_TICKS)
+        .min(hard_deadline);
     let mut observed_segments = 0u64;
-    let mut persist_grace_applied = false;
     let mut observed_peer_activity =
         unsafe { (*addr_of!(TCP_CONNECTION)).peer_activity_generation };
 
-    while polls < budget {
+    loop {
         let (failure, peer_fin, received_length, peer_activity_generation) = unsafe {
             let connection = &*addr_of!(TCP_CONNECTION);
             (
@@ -2834,31 +3012,32 @@ fn tcp_wait_for_peer_fin() -> Result<(), TcpFailure> {
         if peer_fin {
             return Ok(());
         }
+        let now_ticks = tcp_current_ticks()?;
+        if now_ticks >= deadline {
+            return Err(TcpFailure::Timeout);
+        }
 
         let received_segments = received_length.div_ceil(tcp::MSS_BYTES) as u64;
         if received_segments > observed_segments {
-            budget = budget
-                .saturating_add((received_segments - observed_segments) * polls_per_segment)
-                .min(max_budget);
+            deadline = deadline
+                .saturating_add(
+                    (received_segments - observed_segments)
+                        .saturating_mul(tcp::TCP_MAX_RETRY_LIFETIME_TICKS),
+                )
+                .min(hard_deadline);
             observed_segments = received_segments;
-            if !persist_grace_applied {
-                budget = budget
-                    .saturating_add(TCP_PERSIST_WAIT_POLL_LIMIT as u64)
-                    .min(max_budget);
-                persist_grace_applied = true;
-            }
         }
         let new_peer_activity = peer_activity_generation.wrapping_sub(observed_peer_activity);
         if new_peer_activity != 0 {
-            budget = budget
-                .saturating_add(u64::from(new_peer_activity) * polls_per_segment)
-                .min(max_budget);
+            deadline = deadline
+                .saturating_add(
+                    u64::from(new_peer_activity).saturating_mul(tcp::TCP_MAX_RETRY_LIFETIME_TICKS),
+                )
+                .min(hard_deadline);
             observed_peer_activity = peer_activity_generation;
         }
         tcp_poll_step()?;
-        polls += 1;
     }
-    Err(TcpFailure::Timeout)
 }
 
 #[unsafe(link_section = ".northstar.hot.tcp_wait")]
@@ -2866,19 +3045,18 @@ fn tcp_wait_for_receive_bytes(minimum: usize) -> Result<(), TcpFailure> {
     if minimum == 0 {
         return Ok(());
     }
-    let base_budget = TCP_CLOSE_POLL_LIMIT as u64;
-    let polls_per_segment = tcp::RETRY_POLL_LIMIT as u64;
+    let started_ticks = tcp_current_ticks()?;
     let max_segments = tcp::MAX_STREAM_BYTES.div_ceil(tcp::MSS_BYTES) as u64;
-    let max_budget =
-        base_budget + max_segments * polls_per_segment + TCP_PERSIST_WAIT_POLL_LIMIT as u64;
-    let mut budget = base_budget;
-    let mut polls = 0u64;
+    let hard_deadline = started_ticks
+        .saturating_add(tcp::TCP_MAX_RETRY_LIFETIME_TICKS.saturating_mul(max_segments + 1));
+    let mut deadline = started_ticks
+        .saturating_add(TCP_PERSIST_WAIT_TICKS)
+        .min(hard_deadline);
     let mut observed_segments = 0u64;
-    let mut persist_grace_applied = false;
     let mut observed_peer_activity =
         unsafe { (*addr_of!(TCP_CONNECTION)).peer_activity_generation };
 
-    while polls < budget {
+    loop {
         let (failure, peer_fin, received_length, peer_activity_generation) = unsafe {
             let connection = &*addr_of!(TCP_CONNECTION);
             (
@@ -2894,35 +3072,37 @@ fn tcp_wait_for_receive_bytes(minimum: usize) -> Result<(), TcpFailure> {
         if received_length >= minimum || peer_fin {
             return Ok(());
         }
+        let now_ticks = tcp_current_ticks()?;
+        if now_ticks >= deadline {
+            return Err(TcpFailure::Timeout);
+        }
 
         let received_segments = received_length.div_ceil(tcp::MSS_BYTES) as u64;
         if received_segments > observed_segments {
-            budget = budget
-                .saturating_add((received_segments - observed_segments) * polls_per_segment)
-                .min(max_budget);
+            deadline = deadline
+                .saturating_add(
+                    (received_segments - observed_segments)
+                        .saturating_mul(tcp::TCP_MAX_RETRY_LIFETIME_TICKS),
+                )
+                .min(hard_deadline);
             observed_segments = received_segments;
-            if !persist_grace_applied {
-                budget = budget
-                    .saturating_add(TCP_PERSIST_WAIT_POLL_LIMIT as u64)
-                    .min(max_budget);
-                persist_grace_applied = true;
-            }
         }
         let new_peer_activity = peer_activity_generation.wrapping_sub(observed_peer_activity);
         if new_peer_activity != 0 {
-            budget = budget
-                .saturating_add(u64::from(new_peer_activity) * polls_per_segment)
-                .min(max_budget);
+            deadline = deadline
+                .saturating_add(
+                    u64::from(new_peer_activity).saturating_mul(tcp::TCP_MAX_RETRY_LIFETIME_TICKS),
+                )
+                .min(hard_deadline);
             observed_peer_activity = peer_activity_generation;
         }
         tcp_poll_step()?;
-        polls += 1;
     }
-    Err(TcpFailure::Timeout)
 }
 
 #[unsafe(link_section = ".northstar.hot.tcp_step")]
 fn tcp_poll_step() -> Result<(), TcpFailure> {
+    let now_ticks = tcp_current_ticks()?;
     let retry = unsafe {
         let connection = &mut *addr_of_mut!(TCP_CONNECTION);
         connection.polls = connection.polls.wrapping_add(1);
@@ -2935,11 +3115,12 @@ fn tcp_poll_step() -> Result<(), TcpFailure> {
             segment.length != 0 && connection.persist_probe_sequence == Some(segment.sequence)
         });
         if connection.peer_window == 0 && connection.pending && oldest_data {
-            connection.persist_timer.arm(connection.polls);
+            let initial_interval = connection.retransmission_timer.rto_ticks();
+            connection.persist_timer.arm(now_ticks, initial_interval);
         } else if connection.peer_window != 0 && connection.persist_timer.is_armed() {
             connection.persist_timer.reset();
             if connection.pending {
-                connection.pending_since = connection.polls;
+                connection.retransmission_timer.restart(now_ticks);
                 connection.retries = 0;
             }
         }
@@ -2947,23 +3128,23 @@ fn tcp_poll_step() -> Result<(), TcpFailure> {
             && connection.pending
             && oldest_data
             && persist_probe_outstanding
-            && connection.persist_timer.probe_due(connection.polls)
+            && connection.persist_timer.probe_due(now_ticks)
         {
-            let interval = connection.persist_timer.interval_poll_limit();
-            connection.persist_timer.record_probe(connection.polls);
-            connection.pending_since = connection.polls;
+            let interval = connection.persist_timer.interval_ticks() as u32;
+            connection.persist_timer.record_probe(now_ticks);
             let segment = connection.send_window.segment(0).unwrap();
             Some((true, 0, segment.flags, segment.sequence, interval, 0))
         } else if connection.pending
             && !persist_probe_outstanding
-            && connection.polls.wrapping_sub(connection.pending_since) >= tcp::RETRY_POLL_LIMIT
+            && connection.retransmission_timer.is_due(now_ticks)
         {
             if connection.retries >= tcp::MAX_RETRANSMISSIONS {
                 connection.failure = Some(TcpFailure::Timeout);
                 return Err(TcpFailure::Timeout);
             }
             connection.retries += 1;
-            connection.pending_since = connection.polls;
+            let interval = connection.retransmission_timer.rto_ticks() as u32;
+            connection.retransmission_timer.on_timeout(now_ticks);
             let flags = connection
                 .send_window
                 .segment(0)
@@ -2981,7 +3162,14 @@ fn tcp_poll_step() -> Result<(), TcpFailure> {
                     connection.send_next,
                 );
             }
-            Some((false, connection.retries, flags, sequence, 0, flight_size))
+            Some((
+                false,
+                connection.retries,
+                flags,
+                sequence,
+                interval,
+                flight_size,
+            ))
         } else {
             None
         }
@@ -2990,27 +3178,45 @@ fn tcp_poll_step() -> Result<(), TcpFailure> {
         if persist {
             crate::serial_write(b"NORTHSTAR_NET_TCP_PERSIST_PROBE side=client seq=");
             crate::serial_write_u32(sequence);
-            crate::serial_write(b" interval_polls=");
-            crate::serial_write_u32(interval);
+            crate::serial_write(b" interval_ticks=");
+            crate::serial_write_u32(interval as u32);
             crate::serial_write(b"\r\n");
-            tcp_send_window_segment(0)?;
+            tcp_send_window_probe(0)?;
         } else {
             crate::serial_write(b"NORTHSTAR_NET_TCP_RETRANSMIT retry=");
             crate::serial_write_u32(retries as u32);
             crate::serial_write(b" flags=");
             crate::serial_write_u32(flags as u32);
+            crate::serial_write(b" interval_ticks=");
+            crate::serial_write_u32(interval as u32);
+            crate::serial_write(b" next_rto_ticks=");
+            crate::serial_write_u32(unsafe {
+                (*addr_of!(TCP_CONNECTION)).retransmission_timer.rto_ticks() as u32
+            });
             crate::serial_write(b"\r\n");
             if flight_size != 0 {
                 let connection = unsafe { &*addr_of!(TCP_CONNECTION) };
                 tcp_report_congestion(b"client", None, b"rto", connection, flight_size);
             }
-            tcp_send_pending()?;
+            tcp_send_window_segment(0)?;
         }
     }
-    if let Err(error) = poll_once() {
-        report_tcp_io_error(error);
-        unsafe { (*addr_of_mut!(TCP_CONNECTION)).failure = Some(TcpFailure::Io) };
-        return Err(TcpFailure::Io);
+    // Drain a bounded batch while briefly allowing timer/NIC IRQs through.
+    // Sleeping here can leave a burst queued long enough to overflow the NIC
+    // ring; the short IRQ windows still let TCP deadlines advance.
+    for _ in 0..32 {
+        unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
+        let result = poll_once();
+        unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+        match result {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(error) => {
+                report_tcp_io_error(error);
+                unsafe { (*addr_of_mut!(TCP_CONNECTION)).failure = Some(TcpFailure::Io) };
+                return Err(TcpFailure::Io);
+            }
+        }
     }
     Ok(())
 }
@@ -3154,6 +3360,7 @@ fn tcp_update_peer_window(
     sequence: u32,
     acknowledgement: u32,
     window: u16,
+    now_ticks: u64,
 ) -> bool {
     if !connection
         .peer_window_update
@@ -3168,7 +3375,7 @@ fn tcp_update_peer_window(
     if window != 0 && connection.persist_timer.is_armed() {
         connection.persist_timer.reset();
         if connection.pending {
-            connection.pending_since = connection.polls;
+            connection.retransmission_timer.restart(now_ticks);
             connection.retries = 0;
         }
     }
@@ -3178,7 +3385,33 @@ fn tcp_update_peer_window(
 fn tcp_apply_ack(
     connection: &mut TcpControlBlock,
     acknowledgement: u32,
+    now_ticks: u64,
 ) -> Result<tcp::SendAck, TcpFailure> {
+    if let Some(sample_ticks) = connection.send_window.rtt_sample_ticks(
+        acknowledgement,
+        connection.send_unacknowledged,
+        connection.send_next,
+        now_ticks,
+    ) {
+        connection.retransmission_timer.sample(sample_ticks);
+        crate::serial_write(b"NORTHSTAR_NET_TCP_RTT_SAMPLE side=");
+        crate::serial_write(if connection.server_side {
+            b"server"
+        } else {
+            b"client"
+        });
+        crate::serial_write(b" local_port=");
+        crate::serial_write_u32(connection.local_port as u32);
+        crate::serial_write(b" remote_port=");
+        crate::serial_write_u32(connection.remote_port as u32);
+        crate::serial_write(b" ack=");
+        crate::serial_write_u32(acknowledgement);
+        crate::serial_write(b" sample_ticks=");
+        crate::serial_write_u32(sample_ticks as u32);
+        crate::serial_write(b" rto_ticks=");
+        crate::serial_write_u32(connection.retransmission_timer.rto_ticks() as u32);
+        crate::serial_write(b"\r\n");
+    }
     let acknowledged = connection
         .send_window
         .acknowledge(
@@ -3191,7 +3424,9 @@ fn tcp_apply_ack(
         connection.send_unacknowledged = acknowledgement;
         connection.persist_probe_sequence = None;
         connection.pending = !connection.send_window.is_empty();
-        connection.pending_since = connection.polls;
+        connection
+            .retransmission_timer
+            .on_ack_progress(now_ticks, connection.pending);
         connection.retries = 0;
     }
     Ok(acknowledged)
@@ -3273,8 +3508,10 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
     let mut send_ack = false;
     let mut retransmit_fast = false;
     let mut retransmit_partial_ack = false;
+    let mut syn_timeout_reset = false;
     let mut congestion_event: Option<(&'static [u8], usize)> = None;
     let mut drop_reason: Option<&'static [u8]> = None;
+    let now_ticks = monotonic_ticks().unwrap_or(0);
     unsafe {
         let connection = &mut *addr_of_mut!(TCP_CONNECTION);
         if connection.state == TcpState::SynSent {
@@ -3289,9 +3526,15 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                 && segment.acknowledgement == connection.send_next
                 && segment.payload.is_empty()
             {
+                let had_syn_timeout = connection.retries != 0;
                 connection.send_unacknowledged = segment.acknowledgement;
                 connection.send_window.clear();
                 connection.pending = false;
+                connection.retransmission_timer.stop();
+                if had_syn_timeout {
+                    connection.retransmission_timer.reset_after_syn_timeout();
+                    syn_timeout_reset = true;
+                }
                 connection.retries = 0;
                 connection.receive_next = segment.sequence.wrapping_add(1);
                 connection.receive_reassembly.begin(connection.receive_next);
@@ -3300,6 +3543,7 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                     segment.sequence,
                     segment.acknowledgement,
                     segment.window,
+                    now_ticks,
                 );
                 connection
                     .fast_retransmit
@@ -3359,6 +3603,7 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                 segment.sequence,
                 segment.acknowledgement,
                 segment.window,
+                now_ticks,
             );
             let oldest_segment_has_data = connection
                 .send_window
@@ -3398,7 +3643,6 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                 connection.peer_window,
                 oldest_segment_has_data,
             ) {
-                connection.pending_since = connection.polls;
                 if in_recovery {
                     retransmit_partial_ack = true;
                 } else {
@@ -3408,7 +3652,7 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                     congestion_event = Some((b"fast_retransmit", flight_size));
                 }
             }
-            let acknowledged = match tcp_apply_ack(connection, segment.acknowledgement) {
+            let acknowledged = match tcp_apply_ack(connection, segment.acknowledgement, now_ticks) {
                 Ok(acknowledged) => Some(acknowledged),
                 Err(_) => {
                     connection.failure = Some(TcpFailure::Protocol);
@@ -3484,6 +3728,13 @@ fn tcp_handle_segment(segment: TcpSegment<'_>) {
                 }
             }
         }
+    }
+    if syn_timeout_reset {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_RTO_RESET reason=syn_timeout ticks=");
+        crate::serial_write_u32(unsafe {
+            (*addr_of!(TCP_CONNECTION)).retransmission_timer.rto_ticks() as u32
+        });
+        crate::serial_write(b"\r\n");
     }
     if let Some(reason) = drop_reason {
         crate::serial_write(b"NORTHSTAR_NET_TCP_DROP reason=");

@@ -13,10 +13,12 @@ use super::{TcpControlBlock, TcpFailure, TcpState};
 
 const MAX_SERVER_ARGUMENT_BYTES: usize = 16;
 const TCP_SERVER_MAX_SLOTS: usize = 2;
-const TCP_SERVER_POLL_LIMIT: u32 = 80_000_000;
-const TCP_SERVER_PERSIST_POLL_LIMIT: u32 = TCP_SERVER_POLL_LIMIT + tcp::PERSIST_MAX_POLL_LIMIT;
+// A zero-window peer cannot keep its slot alive indefinitely by sending probes.
+const TCP_SERVER_PERSIST_TIMEOUT_TICKS: u64 = tcp::TCP_MAX_RETRY_LIFETIME_TICKS;
 const TCP_SERVER_FIN_MAX_RETRANSMISSIONS: u8 = 6;
 const TCP_SERVER_IDLE_POLL_LIMIT: u32 = tcp::SERVER_IDLE_POLL_LIMIT;
+const TCP_SERVER_IDLE_TIMEOUT_TICKS: u64 = tcp::RTO_MAX_TICKS + tcp::TCP_TICK_HZ;
+const TCP_SERVER_INCOMPLETE_WAIT_TICKS: u64 = TCP_SERVER_IDLE_TIMEOUT_TICKS + tcp::TCP_TICK_HZ;
 
 static mut SERVER_CONNECTIONS: [TcpControlBlock; TCP_SERVER_MAX_SLOTS] =
     [TcpControlBlock::new(), TcpControlBlock::new()];
@@ -140,6 +142,7 @@ pub(super) fn service_user_pending() -> Result<(), TcpFailure> {
     if !unsafe { addr_of!(USER_LISTENER_MODE).read() } {
         return Ok(());
     }
+    let now_ticks = super::tcp_current_ticks()?;
     let limit = unsafe { addr_of!(SERVER_MAX_CONNECTIONS).read() };
     for slot in 0..limit {
         if connection(slot).state == TcpState::Closed {
@@ -164,16 +167,16 @@ pub(super) fn service_user_pending() -> Result<(), TcpFailure> {
         }
         let retry = {
             let peer = connection(slot);
-            if peer.pending && peer.polls.wrapping_sub(peer.pending_since) >= tcp::RETRY_POLL_LIMIT
-            {
+            if peer.pending && peer.retransmission_timer.is_due(now_ticks) {
                 if peer.retries >= retransmission_limit(peer) {
                     Some(Err(TcpFailure::Timeout))
                 } else {
                     let retry_count = peer.retries + 1;
+                    let interval = peer.retransmission_timer.rto_ticks();
                     let peer = connection_mut(slot);
                     peer.retries = retry_count;
-                    peer.pending_since = peer.polls;
-                    Some(Ok(retry_count))
+                    peer.retransmission_timer.on_timeout(now_ticks);
+                    Some(Ok((retry_count, interval)))
                 }
             } else {
                 None
@@ -185,13 +188,19 @@ pub(super) fn service_user_pending() -> Result<(), TcpFailure> {
                     log_slot_failure(slot, failure);
                     *connection_mut(slot) = TcpControlBlock::new();
                 }
-                Ok(retry_count) => {
+                Ok((retry_count, interval)) => {
                     crate::serial_write(b"NORTHSTAR_NET_TCP_USER_RETRANSMIT slot=");
                     crate::serial_write_u32(slot as u32);
                     crate::serial_write(b" retry=");
                     crate::serial_write_u32(retry_count as u32);
+                    crate::serial_write(b" interval_ticks=");
+                    crate::serial_write_u32(interval as u32);
+                    crate::serial_write(b" next_rto_ticks=");
+                    crate::serial_write_u32(
+                        connection(slot).retransmission_timer.rto_ticks() as u32
+                    );
                     crate::serial_write(b"\r\n");
-                    if let Err(failure) = send_pending(slot) {
+                    if let Err(failure) = send_window_segment(slot, 0) {
                         *connection_mut(slot) = TcpControlBlock::new();
                         return Err(failure);
                     }
@@ -247,34 +256,99 @@ pub(super) fn serve(index: usize, address: u64) -> i64 {
     crate::serial_write_u32(tcp::MAX_SHELL_STREAM_BYTES as u32);
     crate::serial_write(b" mss=");
     crate::serial_write_u32(tcp::MSS_BYTES as u32);
-    crate::serial_write(b" poll_limit=");
-    crate::serial_write_u32(TCP_SERVER_POLL_LIMIT);
-    crate::serial_write(b" persist_poll_limit=");
-    crate::serial_write_u32(TCP_SERVER_PERSIST_POLL_LIMIT);
+    crate::serial_write(b" persist_timeout_ticks=");
+    crate::serial_write_u32(TCP_SERVER_PERSIST_TIMEOUT_TICKS as u32);
     crate::serial_write(b" slot_idle_poll_limit=");
     crate::serial_write_u32(TCP_SERVER_IDLE_POLL_LIMIT);
+    crate::serial_write(b" idle_timeout_ticks=");
+    crate::serial_write_u32(TCP_SERVER_IDLE_TIMEOUT_TICKS as u32);
+    crate::serial_write(b" incomplete_rx_idle_ticks=");
+    crate::serial_write_u32(TCP_SERVER_IDLE_TIMEOUT_TICKS as u32);
     crate::serial_write(b"\r\n");
 
     let mut polls = 0u32;
     let mut observed_activity = unsafe { addr_of!(SERVER_ACTIVITY_GENERATION).read() };
+    let mut last_activity_ticks = match super::tcp_current_ticks() {
+        Ok(ticks) => ticks,
+        Err(_) => return super::ERROR_IO,
+    };
+    let mut persist_wait_started_ticks = [None; TCP_SERVER_MAX_SLOTS];
     let mut io_failure = false;
     loop {
+        let now_ticks = match super::tcp_current_ticks() {
+            Ok(ticks) => ticks,
+            Err(failure) => {
+                crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_FAILURE reason=");
+                write_failure(failure);
+                crate::serial_write(b"\r\n");
+                io_failure = true;
+                break;
+            }
+        };
         let activity = unsafe { addr_of!(SERVER_ACTIVITY_GENERATION).read() };
         if activity != observed_activity {
             observed_activity = activity;
             polls = 0;
+            last_activity_ticks = now_ticks;
+        }
+        let mut expired_persist_slots = [false; TCP_SERVER_MAX_SLOTS];
+        for slot in 0..TCP_SERVER_MAX_SLOTS {
+            let peer = connection(slot);
+            let persist_wait_active = peer.state != TcpState::Closed
+                && (peer.persist_timer.is_armed()
+                    || peer.peer_window == 0
+                    || (receive_window(peer) == 0 && !peer.peer_fin));
+            if persist_wait_active {
+                let started_ticks = *persist_wait_started_ticks[slot].get_or_insert(now_ticks);
+                let elapsed_ticks = now_ticks.saturating_sub(started_ticks);
+                expired_persist_slots[slot] = elapsed_ticks >= TCP_SERVER_PERSIST_TIMEOUT_TICKS;
+            } else {
+                persist_wait_started_ticks[slot] = None;
+            }
+        }
+        for slot in 0..TCP_SERVER_MAX_SLOTS {
+            if !expired_persist_slots[slot] {
+                continue;
+            }
+            let peer = connection(slot);
+            let _ = send_packet(
+                slot,
+                peer.send_next,
+                peer.receive_next,
+                tcp::RST | tcp::ACK,
+                0,
+                &[],
+            );
+            crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_PERSIST_TIMEOUT slot=");
+            crate::serial_write_u32(slot as u32);
+            crate::serial_write(b" timeout_ticks=");
+            crate::serial_write_u32(TCP_SERVER_PERSIST_TIMEOUT_TICKS as u32);
+            crate::serial_write(b"\r\n");
+            log_slot_failure(slot, TcpFailure::Timeout);
+            *connection_mut(slot) = TcpControlBlock::new();
+            persist_wait_started_ticks[slot] = None;
+            note_server_activity();
         }
         let persist_wait_active = (0..TCP_SERVER_MAX_SLOTS).any(|slot| {
             let peer = connection(slot);
             peer.state != TcpState::Closed
-                && (peer.persist_timer.is_armed() || receive_window(peer) == 0)
+                && (peer.persist_timer.is_armed()
+                    || peer.peer_window == 0
+                    || (receive_window(peer) == 0 && !peer.peer_fin))
         });
-        let poll_limit = if persist_wait_active {
-            TCP_SERVER_PERSIST_POLL_LIMIT
+        let incomplete_receive_active =
+            (0..TCP_SERVER_MAX_SLOTS).any(|slot| has_incomplete_receive(connection(slot)));
+        let active_connection =
+            (0..TCP_SERVER_MAX_SLOTS).any(|slot| connection(slot).state != TcpState::Closed);
+        let retry_wait_ticks = server_retry_wait_ticks();
+        let retry_wait_ticks = if incomplete_receive_active {
+            retry_wait_ticks.max(TCP_SERVER_INCOMPLETE_WAIT_TICKS)
         } else {
-            TCP_SERVER_POLL_LIMIT
+            retry_wait_ticks
         };
-        if polls >= poll_limit
+        let retry_lifetime_elapsed =
+            now_ticks.saturating_sub(last_activity_ticks) >= retry_wait_ticks;
+        if (!active_connection && !persist_wait_active && retry_lifetime_elapsed)
             || unsafe { addr_of!(SERVER_COMPLETED).read() }
                 >= unsafe { addr_of!(SERVER_REQUESTED_COMPLETIONS).read() }
         {
@@ -285,7 +359,6 @@ pub(super) fn serve(index: usize, address: u64) -> i64 {
             io_failure = true;
             break;
         }
-        polls = polls.wrapping_add(1);
         if let Err(failure) = service_connections() {
             crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_FAILURE reason=");
             write_failure(failure);
@@ -293,12 +366,27 @@ pub(super) fn serve(index: usize, address: u64) -> i64 {
             io_failure = true;
             break;
         }
-        core::hint::spin_loop();
+        polls = polls.wrapping_add(1);
+        // This listener runs inside an interrupt-gate syscall. Sleep with IRQs
+        // briefly enabled so the monotonic timer can advance its persist/RTO
+        // deadlines and the NIC can wake the loop immediately for new frames.
+        unsafe { core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack)) };
     }
 
     let completed = unsafe { addr_of!(SERVER_COMPLETED).read() };
     let accepted = unsafe { addr_of!(SERVER_ACCEPTED).read() };
     for slot in 0..TCP_SERVER_MAX_SLOTS {
+        let peer = connection(slot);
+        if peer.state != TcpState::Closed {
+            let _ = send_packet(
+                slot,
+                peer.send_next,
+                peer.receive_next,
+                tcp::RST | tcp::ACK,
+                0,
+                &[],
+            );
+        }
         *connection_mut(slot) = TcpControlBlock::new();
     }
     unsafe { addr_of_mut!(SERVER_ACTIVE).write(false) };
@@ -529,6 +617,7 @@ fn accept_syn(
     local_port: u16,
     segment: tcp::Segment<'_>,
 ) {
+    let now_ticks = super::tcp_current_ticks().unwrap_or(0);
     let sequence = unsafe {
         let value = addr_of!(super::TCP_SEQUENCE).read().wrapping_add(1);
         addr_of_mut!(super::TCP_SEQUENCE).write(value);
@@ -553,8 +642,9 @@ fn accept_syn(
         peer.send_unacknowledged = initial_sequence;
         peer.send_next = initial_sequence;
         peer.receive_next = segment.sequence.wrapping_add(1);
+        peer.last_activity_ticks = now_ticks;
         peer.receive_reassembly.begin(peer.receive_next);
-        super::tcp_update_peer_window(peer, segment.sequence, 0, segment.window);
+        super::tcp_update_peer_window(peer, segment.sequence, 0, segment.window, now_ticks);
     }
     unsafe {
         let accepted = addr_of!(SERVER_ACCEPTED).read().wrapping_add(1);
@@ -582,9 +672,11 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
     let mut retransmit_syn_ack = false;
     let mut retransmit_fast = false;
     let mut retransmit_partial_ack = false;
+    let mut syn_timeout_reset = false;
     let mut connected = false;
     let mut congestion_event: Option<(&'static [u8], usize)> = None;
     let mut drop_reason: Option<&'static [u8]> = None;
+    let now_ticks = super::tcp_current_ticks().unwrap_or(0);
     {
         let peer = connection_mut(slot);
         match peer.state {
@@ -612,20 +704,28 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                     && final_ack_sequence_valid
                     && segment.acknowledgement == peer.send_next
                 {
+                    let had_syn_timeout = peer.retries != 0;
                     peer.send_unacknowledged = segment.acknowledgement;
                     peer.send_window.clear();
                     peer.pending = false;
+                    peer.retransmission_timer.stop();
+                    if had_syn_timeout {
+                        peer.retransmission_timer.reset_after_syn_timeout();
+                        syn_timeout_reset = true;
+                    }
                     peer.retries = 0;
                     super::tcp_update_peer_window(
                         peer,
                         segment.sequence,
                         segment.acknowledgement,
                         segment.window,
+                        now_ticks,
                     );
                     peer.fast_retransmit
                         .reset_baseline(segment.acknowledgement, peer.peer_window);
                     peer.state = TcpState::Established;
                     peer.last_activity_poll = peer.polls;
+                    peer.last_activity_ticks = now_ticks;
                     note_server_activity();
                     connected = true;
                     congestion_event = Some((b"init", 0));
@@ -684,6 +784,7 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                         && super::tcp_ack_is_valid(peer, segment.acknowledgement)
                     {
                         peer.last_activity_poll = peer.polls;
+                        peer.last_activity_ticks = now_ticks;
                         note_server_activity();
                     }
                     drop_reason = Some(reason);
@@ -692,11 +793,13 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                     drop_reason = Some(b"acknowledgement");
                 } else {
                     peer.last_activity_poll = peer.polls;
+                    peer.last_activity_ticks = now_ticks;
                     super::tcp_update_peer_window(
                         peer,
                         segment.sequence,
                         segment.acknowledgement,
                         segment.window,
+                        now_ticks,
                     );
                     note_server_activity();
                     let oldest_segment_has_data = peer
@@ -737,7 +840,6 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                         peer.peer_window,
                         oldest_segment_has_data,
                     ) {
-                        peer.pending_since = peer.polls;
                         if in_recovery {
                             retransmit_partial_ack = true;
                         } else {
@@ -747,15 +849,16 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
                             congestion_event = Some((b"fast_retransmit", flight_size));
                         }
                     }
-                    let acknowledged = match super::tcp_apply_ack(peer, segment.acknowledgement) {
-                        Ok(acknowledged) => Some(acknowledged),
-                        Err(_) => {
-                            peer.failure = Some(TcpFailure::Protocol);
-                            send_ack = true;
-                            drop_reason = Some(b"acknowledgement_state");
-                            None
-                        }
-                    };
+                    let acknowledged =
+                        match super::tcp_apply_ack(peer, segment.acknowledgement, now_ticks) {
+                            Ok(acknowledged) => Some(acknowledged),
+                            Err(_) => {
+                                peer.failure = Some(TcpFailure::Protocol);
+                                send_ack = true;
+                                drop_reason = Some(b"acknowledgement_state");
+                                None
+                            }
+                        };
                     if let Some(acknowledged) = acknowledged {
                         if acknowledgement_advanced {
                             if in_recovery {
@@ -807,6 +910,11 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
             }
             _ => return,
         }
+    }
+    if syn_timeout_reset {
+        crate::serial_write(b"NORTHSTAR_NET_TCP_RTO_RESET reason=syn_timeout ticks=");
+        crate::serial_write_u32(connection(slot).retransmission_timer.rto_ticks() as u32);
+        crate::serial_write(b"\r\n");
     }
     if let Some(reason) = drop_reason {
         crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_DROP reason=");
@@ -872,6 +980,7 @@ fn handle_segment(slot: usize, segment: tcp::Segment<'_>) {
 }
 
 fn service_connections() -> Result<(), TcpFailure> {
+    let now_ticks = super::tcp_current_ticks()?;
     let max_connections = unsafe { addr_of!(SERVER_MAX_CONNECTIONS).read() };
     for slot in 0..max_connections {
         if connection(slot).state == TcpState::Closed {
@@ -886,30 +995,38 @@ fn service_connections() -> Result<(), TcpFailure> {
             if let Some(failure) = peer.failure {
                 log_slot_failure(slot, failure);
                 *peer = TcpControlBlock::new();
+                note_server_activity();
                 continue;
             }
+            let idle_expired =
+                now_ticks.saturating_sub(peer.last_activity_ticks) >= TCP_SERVER_IDLE_TIMEOUT_TICKS;
             if !peer.pending
                 && !peer.persist_timer.is_armed()
                 && peer.peer_window != 0
-                && receive_window(peer) != 0
-                && peer.polls.wrapping_sub(peer.last_activity_poll) >= TCP_SERVER_IDLE_POLL_LIMIT
+                && (receive_window(peer) != 0 || peer.peer_fin)
+                && idle_expired
             {
                 log_slot_failure(slot, TcpFailure::Timeout);
                 *peer = TcpControlBlock::new();
+                note_server_activity();
                 continue;
             }
             let oldest_data = peer
                 .send_window
                 .segment(0)
                 .is_some_and(|segment| segment.length != 0);
-            let unsent_echo = peer.message_ready && peer.server_echo_offset < peer.received_length;
-            if peer.peer_window == 0 && (oldest_data || unsent_echo) {
-                peer.persist_timer.arm(peer.polls);
+            let unsent_echo =
+                peer.application_length != 0 && peer.server_echo_offset < peer.application_length;
+            let fin_waiting_for_window =
+                peer.application_length != 0 && server_fin_waiting_for_window(peer);
+            if peer.peer_window == 0 && (oldest_data || unsent_echo || fin_waiting_for_window) {
+                let initial_interval = peer.retransmission_timer.rto_ticks();
+                peer.persist_timer.arm(now_ticks, initial_interval);
             } else if peer.peer_window != 0 {
                 if peer.persist_timer.is_armed() {
                     peer.persist_timer.reset();
                     if peer.pending {
-                        peer.pending_since = peer.polls;
+                        peer.retransmission_timer.restart(now_ticks);
                         peer.retries = 0;
                     }
                 }
@@ -926,11 +1043,10 @@ fn service_connections() -> Result<(), TcpFailure> {
                 segment.length != 0 && peer.persist_probe_sequence == Some(segment.sequence)
             });
             if peer.peer_window == 0 && peer.pending && oldest_data && persist_probe_outstanding {
-                if peer.persist_timer.probe_due(peer.polls) {
+                if peer.persist_timer.probe_due(now_ticks) {
                     let peer = connection_mut(slot);
-                    let interval = peer.persist_timer.interval_poll_limit();
-                    peer.persist_timer.record_probe(peer.polls);
-                    peer.pending_since = peer.polls;
+                    let interval = peer.persist_timer.interval_ticks() as u32;
+                    peer.persist_timer.record_probe(now_ticks);
                     let segment = peer.send_window.segment(0).unwrap();
                     Some(Ok((true, 0, segment.flags, segment.sequence, interval, 0)))
                 } else {
@@ -938,7 +1054,7 @@ fn service_connections() -> Result<(), TcpFailure> {
                 }
             } else if peer.pending
                 && !persist_probe_outstanding
-                && peer.polls.wrapping_sub(peer.pending_since) >= tcp::RETRY_POLL_LIMIT
+                && peer.retransmission_timer.is_due(now_ticks)
             {
                 if peer.retries >= retransmission_limit(peer) {
                     Some(Err(TcpFailure::Timeout))
@@ -946,7 +1062,8 @@ fn service_connections() -> Result<(), TcpFailure> {
                     let retry_count = peer.retries + 1;
                     let peer = connection_mut(slot);
                     peer.retries = retry_count;
-                    peer.pending_since = peer.polls;
+                    let interval = peer.retransmission_timer.rto_ticks() as u32;
+                    peer.retransmission_timer.on_timeout(now_ticks);
                     let flags = peer
                         .send_window
                         .segment(0)
@@ -964,7 +1081,14 @@ fn service_connections() -> Result<(), TcpFailure> {
                             peer.send_next,
                         );
                     }
-                    Some(Ok((false, retry_count, flags, sequence, 0, flight_size)))
+                    Some(Ok((
+                        false,
+                        retry_count,
+                        flags,
+                        sequence,
+                        interval,
+                        flight_size,
+                    )))
                 }
             } else {
                 None
@@ -975,6 +1099,7 @@ fn service_connections() -> Result<(), TcpFailure> {
                 Err(failure) => {
                     log_slot_failure(slot, failure);
                     *connection_mut(slot) = TcpControlBlock::new();
+                    note_server_activity();
                     continue;
                 }
                 Ok((true, _, _, sequence, interval, _)) => {
@@ -982,18 +1107,24 @@ fn service_connections() -> Result<(), TcpFailure> {
                     crate::serial_write_u32(slot as u32);
                     crate::serial_write(b" seq=");
                     crate::serial_write_u32(sequence);
-                    crate::serial_write(b" interval_polls=");
-                    crate::serial_write_u32(interval);
+                    crate::serial_write(b" interval_ticks=");
+                    crate::serial_write_u32(interval as u32);
                     crate::serial_write(b"\r\n");
-                    send_window_segment(slot, 0)?;
+                    send_window_probe(slot, 0)?;
                 }
-                Ok((false, retry_count, flags, _, _, flight_size)) => {
+                Ok((false, retry_count, flags, _, interval, flight_size)) => {
                     crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_RETRANSMIT slot=");
                     crate::serial_write_u32(slot as u32);
                     crate::serial_write(b" retry=");
                     crate::serial_write_u32(retry_count as u32);
                     crate::serial_write(b" flags=");
                     crate::serial_write_u32(flags as u32);
+                    crate::serial_write(b" interval_ticks=");
+                    crate::serial_write_u32(interval as u32);
+                    crate::serial_write(b" next_rto_ticks=");
+                    crate::serial_write_u32(
+                        connection(slot).retransmission_timer.rto_ticks() as u32
+                    );
                     crate::serial_write(b"\r\n");
                     if flight_size != 0 {
                         super::tcp_report_congestion(
@@ -1004,7 +1135,7 @@ fn service_connections() -> Result<(), TcpFailure> {
                             flight_size,
                         );
                     }
-                    send_pending(slot)?;
+                    send_window_segment(slot, 0)?;
                 }
             }
         }
@@ -1014,33 +1145,61 @@ fn service_connections() -> Result<(), TcpFailure> {
             peer.message_ready && !peer.server_rx_reported
         };
         if report_rx {
-            let peer = connection_mut(slot);
-            peer.server_rx_reported = true;
+            let consumed = connection(slot).received_length;
+            {
+                let peer = connection_mut(slot);
+                peer.server_rx_reported = true;
+                peer.application_length = consumed;
+                peer.application_payload[..consumed]
+                    .copy_from_slice(&peer.received_payload[..consumed]);
+                peer.receive_reassembly
+                    .consume_prefix(
+                        consumed,
+                        &mut peer.received_payload,
+                        tcp::MAX_SHELL_STREAM_BYTES,
+                        &mut peer.receive_next,
+                        &mut peer.received_length,
+                        peer.peer_fin,
+                    )
+                    .map_err(|_| TcpFailure::Protocol)?;
+                peer.message_ready = false;
+            }
             crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_RX bytes=");
-            crate::serial_write_u32(peer.received_length as u32);
+            crate::serial_write_u32(consumed as u32);
             crate::serial_write(b" checksum=valid sequence=contiguous slot=");
             crate::serial_write_u32(slot as u32);
+            crate::serial_write(b"\r\n");
+            send_ack_for(slot)?;
+            let peer = connection(slot);
+            crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_WINDOW_UPDATE consumed=");
+            crate::serial_write_u32(consumed as u32);
+            crate::serial_write(b" advertised=");
+            crate::serial_write_u32(receive_window(peer) as u32);
+            crate::serial_write(b" ack=");
+            crate::serial_write_u32(peer.receive_next);
             crate::serial_write(b"\r\n");
         }
 
         loop {
             let next_segment = {
                 let peer = connection(slot);
-                if !peer.message_ready
-                    || peer.server_echo_offset >= peer.received_length
+                if peer.application_length == 0
+                    || peer.server_echo_offset >= peer.application_length
                     || !matches!(peer.state, TcpState::Established | TcpState::CloseWait)
                     || peer.send_window.available_slots() == 0
                 {
                     None
                 } else {
                     let window_bytes = super::tcp_send_window_available(peer);
-                    let available = peer.received_length.saturating_sub(peer.server_echo_offset);
+                    let available = peer
+                        .application_length
+                        .saturating_sub(peer.server_echo_offset);
                     let persist_probe = peer.peer_window == 0
                         && window_bytes == 0
                         && peer.send_window.is_empty()
-                        && peer.persist_timer.probe_due(peer.polls);
+                        && peer.persist_timer.probe_due(now_ticks);
                     let persist_interval = if persist_probe {
-                        peer.persist_timer.interval_poll_limit()
+                        peer.persist_timer.interval_ticks()
                     } else {
                         0
                     };
@@ -1055,12 +1214,12 @@ fn service_connections() -> Result<(), TcpFailure> {
                         let start = peer.server_echo_offset;
                         let end = start + length;
                         let mut payload = [0u8; tcp::MSS_BYTES];
-                        payload[..length].copy_from_slice(&peer.received_payload[start..end]);
+                        payload[..length].copy_from_slice(&peer.application_payload[start..end]);
                         Some((
                             peer.send_window.len(),
                             end,
                             tcp::ACK
-                                | if end == peer.received_length {
+                                | if end == peer.application_length {
                                     tcp::PSH
                                 } else {
                                     0
@@ -1079,14 +1238,13 @@ fn service_connections() -> Result<(), TcpFailure> {
                 break;
             };
             if persist_probe {
-                let now = connection(slot).polls;
-                connection_mut(slot).persist_timer.record_probe(now);
+                connection_mut(slot).persist_timer.record_probe(now_ticks);
                 crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_PERSIST_PROBE slot=");
                 crate::serial_write_u32(slot as u32);
                 crate::serial_write(b" seq=");
                 crate::serial_write_u32(connection(slot).send_next);
-                crate::serial_write(b" interval_polls=");
-                crate::serial_write_u32(persist_interval);
+                crate::serial_write(b" interval_ticks=");
+                crate::serial_write_u32(persist_interval as u32);
                 crate::serial_write(b"\r\n");
             }
             queue_pending(slot, flags, &payload[..length])?;
@@ -1100,7 +1258,12 @@ fn service_connections() -> Result<(), TcpFailure> {
             }
             connection_mut(slot).server_echo_offset = end;
             connection_mut(slot).server_echo_segments += 1;
-            send_window_segment(slot, index)?;
+            connection_mut(slot).server_tx_bytes += length;
+            if persist_probe {
+                send_window_probe(slot, index)?;
+            } else {
+                send_window_segment(slot, index)?;
+            }
             super::tcp_report_congestion(
                 b"server",
                 Some(slot),
@@ -1110,21 +1273,70 @@ fn service_connections() -> Result<(), TcpFailure> {
             );
         }
 
+        let release_request = {
+            let peer = connection(slot);
+            peer.application_length != 0
+                && peer.server_echo_offset >= peer.application_length
+                && !peer.pending
+                && peer.send_window.is_empty()
+                && peer.peer_window != 0
+                && !peer.peer_fin
+        };
+        if release_request {
+            let peer = connection_mut(slot);
+            peer.application_length = 0;
+            peer.server_echo_offset = 0;
+            peer.server_rx_reported = false;
+            peer.message_ready = false;
+        }
+
         let finish_stream = {
             let peer = connection(slot);
-            peer.message_ready
-                && peer.peer_fin
-                && !peer.pending
-                && peer.server_echo_offset >= peer.received_length
-                && matches!(peer.state, TcpState::Established | TcpState::CloseWait)
+            server_fin_waiting_for_window(peer) && super::tcp_send_window_available(peer) != 0
         };
+        let fin_wait_probe = {
+            let peer = connection(slot);
+            if peer.peer_window == 0
+                && peer.application_length != 0
+                && server_fin_waiting_for_window(peer)
+                && peer.persist_timer.probe_due(now_ticks)
+            {
+                Some((
+                    peer.send_next.wrapping_sub(1),
+                    peer.receive_next,
+                    receive_window(peer),
+                    peer.application_payload[peer.application_length - 1],
+                    peer.persist_timer.interval_ticks(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((sequence, acknowledgement, window, last_byte, interval)) = fin_wait_probe {
+            connection_mut(slot).persist_timer.record_probe(now_ticks);
+            crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_FIN_PERSIST_PROBE slot=");
+            crate::serial_write_u32(slot as u32);
+            crate::serial_write(b" seq=");
+            crate::serial_write_u32(sequence);
+            crate::serial_write(b" interval_ticks=");
+            crate::serial_write_u32(interval as u32);
+            crate::serial_write(b"\r\n");
+            send_packet(
+                slot,
+                sequence,
+                acknowledgement,
+                tcp::ACK,
+                window,
+                &[last_byte],
+            )?;
+        }
         if finish_stream {
             let report_tx = !connection(slot).server_tx_reported;
             if report_tx {
                 let peer = connection_mut(slot);
                 peer.server_tx_reported = true;
                 crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_TX bytes=");
-                crate::serial_write_u32(peer.received_length as u32);
+                crate::serial_write_u32(peer.server_tx_bytes as u32);
                 crate::serial_write(b" segments=");
                 crate::serial_write_u32(peer.server_echo_segments as u32);
                 crate::serial_write(b" mss=64 acknowledged=all slot=");
@@ -1143,6 +1355,20 @@ fn service_connections() -> Result<(), TcpFailure> {
     Ok(())
 }
 
+fn server_fin_waiting_for_window(peer: &TcpControlBlock) -> bool {
+    peer.peer_fin
+        && !peer.pending
+        && peer.send_window.is_empty()
+        && peer.server_echo_offset >= peer.application_length
+        && peer.received_length == 0
+        && peer
+            .receive_reassembly
+            .buffered_bytes(tcp::MAX_SHELL_STREAM_BYTES)
+            == 0
+        && peer.send_window.available_slots() != 0
+        && matches!(peer.state, TcpState::Established | TcpState::CloseWait)
+}
+
 fn retransmission_limit(peer: &TcpControlBlock) -> u8 {
     if peer
         .send_window
@@ -1155,21 +1381,50 @@ fn retransmission_limit(peer: &TcpControlBlock) -> u8 {
     }
 }
 
-fn report_success(slot: usize) {
-    let (length, peer_ip, peer_port, payload) = {
+fn has_incomplete_receive(peer: &TcpControlBlock) -> bool {
+    peer.state != TcpState::Closed
+        && !peer.peer_fin
+        && (peer.application_length != 0
+            || peer.message_ready
+            || peer.received_length != 0
+            || peer
+                .receive_reassembly
+                .buffered_bytes(tcp::MAX_SHELL_STREAM_BYTES)
+                != 0)
+}
+
+fn server_retry_wait_ticks() -> u64 {
+    let mut lifetime = tcp::MAX_RETRY_LIFETIME_TICKS;
+    let limit = unsafe { addr_of!(SERVER_MAX_CONNECTIONS).read() };
+    for slot in 0..limit {
         let peer = connection(slot);
+        if peer.pending && peer.retransmission_timer.is_armed() {
+            lifetime = lifetime.max(tcp::retry_lifetime_ticks(
+                peer.retransmission_timer.rto_ticks(),
+                peer.retries,
+                retransmission_limit(peer),
+            ));
+        }
+    }
+    lifetime
+}
+
+fn report_success(slot: usize) {
+    let (byte_count, payload_length, peer_ip, peer_port, payload) = {
+        let peer = connection(slot);
+        let payload_length = peer.application_length;
         let mut payload = [0u8; tcp::MAX_SHELL_STREAM_BYTES];
-        payload[..peer.received_length]
-            .copy_from_slice(&peer.received_payload[..peer.received_length]);
+        payload[..payload_length].copy_from_slice(&peer.application_payload[..payload_length]);
         (
-            peer.received_length,
+            peer.server_tx_bytes,
+            payload_length,
             peer.remote_ip,
             peer.remote_port,
             payload,
         )
     };
     crate::serial_write(b"NORTHSTAR_NET_TCP_SERVER_SUCCESS bytes=");
-    crate::serial_write_u32(length as u32);
+    crate::serial_write_u32(byte_count as u32);
     crate::serial_write(b" close=fin_ack_fin_ack slot=");
     crate::serial_write_u32(slot as u32);
     crate::serial_write(b" peer=");
@@ -1178,7 +1433,7 @@ fn report_success(slot: usize) {
     crate::serial_write_u32(peer_port as u32);
     crate::serial_write(b"\r\n");
     crate::console_write(b"TCP server echoed: ");
-    crate::console_write(&payload[..length]);
+    crate::console_write(&payload[..payload_length]);
     crate::console_write(b"\r\n");
     unsafe {
         let completed = addr_of!(SERVER_COMPLETED).read().wrapping_add(1);
@@ -1233,7 +1488,6 @@ fn queue_pending(slot: usize, flags: u8, payload: &[u8]) -> Result<(), TcpFailur
     peer.pending = true;
     peer.send_next = peer.send_next.wrapping_add(consumed);
     if was_empty {
-        peer.pending_since = peer.polls;
         peer.retries = 0;
     }
     Ok(())
@@ -1251,12 +1505,25 @@ fn send_pending(slot: usize) -> Result<(), TcpFailure> {
 }
 
 fn send_window_segment(slot: usize, index: usize) -> Result<(), TcpFailure> {
-    let (segment, acknowledgement, window) = {
+    send_window_segment_with_rtt(slot, index, true)
+}
+
+fn send_window_probe(slot: usize, index: usize) -> Result<(), TcpFailure> {
+    send_window_segment_with_rtt(slot, index, false)
+}
+
+fn send_window_segment_with_rtt(
+    slot: usize,
+    index: usize,
+    rtt_sample_eligible: bool,
+) -> Result<(), TcpFailure> {
+    let (segment, acknowledgement, window, arm_rto) = {
         let peer = connection(slot);
         let segment = peer
             .send_window
             .segment(index)
             .ok_or(TcpFailure::Protocol)?;
+        let arm_rto = tcp::should_arm_retransmission_timer(segment.flags, peer.peer_window);
         (
             segment,
             if segment.flags & tcp::ACK != 0 {
@@ -1265,6 +1532,7 @@ fn send_window_segment(slot: usize, index: usize) -> Result<(), TcpFailure> {
                 0
             },
             receive_window(peer),
+            arm_rto,
         )
     };
     send_packet(
@@ -1274,7 +1542,16 @@ fn send_window_segment(slot: usize, index: usize) -> Result<(), TcpFailure> {
         segment.flags,
         window,
         &segment.payload[..segment.length],
-    )
+    )?;
+    let now_ticks = super::tcp_current_ticks()?;
+    let peer = connection_mut(slot);
+    peer.send_window
+        .mark_transmitted(index, now_ticks, rtt_sample_eligible)
+        .map_err(|_| TcpFailure::Protocol)?;
+    if arm_rto {
+        peer.retransmission_timer.start_if_stopped(now_ticks);
+    }
+    Ok(())
 }
 
 fn send_ack_for(slot: usize) -> Result<(), TcpFailure> {

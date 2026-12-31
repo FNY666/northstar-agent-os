@@ -1,10 +1,13 @@
 //! Boot-time integration tests for the interrupt-driven e1000 driver.
 
 use crate::e1000::{self, DeviceInfo, Error};
-use crate::network::{parse_ethernet_header, FrameError, MAX_ETHERNET_FRAME_BYTES};
+use crate::network::{
+    parse_ethernet_header, FrameError, E1000_RING_DESCRIPTORS, MAX_ETHERNET_FRAME_BYTES,
+};
 
 const TEST_ETHERTYPE: u16 = 0x88b5;
-const TEST_FRAME_COUNT: usize = 12;
+// Two rounds of 33 unique frames force each 64-entry ring through wraparound.
+const TEST_FRAME_COUNT: usize = 33;
 const TEST_ROUNDS: usize = 2;
 const TEST_RETRIES: usize = 8;
 const TEST_POLL_SPINS: usize = 250_000;
@@ -64,7 +67,9 @@ fn run_pair(info: DeviceInfo) -> ! {
     write_mac(info.mac);
     crate::serial_write(b" peer=");
     write_mac(peer);
-    crate::serial_write(b" ring=8 max_frame=1514\r\n");
+    crate::serial_write(b" ring=");
+    crate::serial_write_u32(E1000_RING_DESCRIPTORS as u32);
+    crate::serial_write(b" max_frame=1514\r\n");
     let mut empty_probe = [0u8; MAX_ETHERNET_FRAME_BYTES];
     let reads_before_empty_probe = e1000::interrupt_counters().2;
     for _ in 0..4_096 {
@@ -91,7 +96,7 @@ fn run_pair(info: DeviceInfo) -> ! {
         core::hint::spin_loop();
     }
 
-    let mut seen = 0u16;
+    let mut seen = 0u64;
     let mut matched_bytes = 0u64;
     let mut tx_frame = [0u8; MAX_ETHERNET_FRAME_BYTES];
     let mut rx_frame = [0u8; MAX_ETHERNET_FRAME_BYTES];
@@ -120,7 +125,7 @@ fn run_pair(info: DeviceInfo) -> ! {
                                         crate::exit_qemu(0x11)
                                     }
                                 };
-                            seen |= 1u16 << received_sequence;
+                            seen |= 1u64 << received_sequence;
                             matched_bytes = matched_bytes.saturating_add(length as u64);
                             if received_sequence == sequence {
                                 peer_acknowledged = true;
@@ -411,8 +416,8 @@ fn peer_mac(local: [u8; 6]) -> Option<[u8; 6]> {
     Some(peer)
 }
 
-const fn complete_mask() -> u16 {
-    (1u16 << TEST_FRAME_COUNT) - 1
+const fn complete_mask() -> u64 {
+    (1u64 << TEST_FRAME_COUNT) - 1
 }
 
 fn write_mac(mac: [u8; 6]) {
