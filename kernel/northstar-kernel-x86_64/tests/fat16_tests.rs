@@ -553,6 +553,59 @@ fn supports_two_level_subdirectory_file_lifecycle() {
 }
 
 #[test]
+fn renames_nonempty_nested_directory_without_moving_its_subtree() {
+    let mut disk = MemoryDisk::new();
+    let mut cache = SectorCache::new();
+    let mut volume = Volume::mount_cached(&mut disk, &mut cache).expect("mount");
+    let mut scratch = [0u8; 512];
+    volume
+        .create_directory(&mut disk, "SUBDIR", &mut scratch)
+        .expect("create parent directory");
+    volume
+        .create_directory(&mut disk, "SUBDIR/SUB2", &mut scratch)
+        .expect("create child directory");
+    let mut file = volume
+        .create_file(&mut disk, "SUBDIR/SUB2/CHILD.TXT")
+        .expect("create nested child");
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, b"directory rename payload"),
+        Ok(24)
+    );
+
+    volume
+        .rename_file(&mut disk, "SUBDIR/SUB2", "SUBDIR/RENAMED")
+        .expect("rename non-empty directory");
+    assert_eq!(
+        volume.open_file(&mut disk, "SUBDIR/SUB2/CHILD.TXT"),
+        Err(Error::FileNotFound)
+    );
+    let reopened = volume
+        .open_file(&mut disk, "SUBDIR/RENAMED/CHILD.TXT")
+        .expect("child remains under renamed directory");
+    let mut output = [0xa5; 32];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 0, &mut output),
+        Ok(24)
+    );
+    assert_eq!(&output[..24], b"directory rename payload");
+
+    volume
+        .create_directory(&mut disk, "SUBDIR/TARGET", &mut scratch)
+        .expect("create rename target");
+    assert_eq!(
+        volume.rename_file(&mut disk, "SUBDIR/RENAMED", "SUBDIR/TARGET"),
+        Err(Error::FileExists)
+    );
+    volume
+        .create_directory(&mut disk, "OTHER", &mut scratch)
+        .expect("create second parent");
+    assert_eq!(
+        volume.rename_file(&mut disk, "SUBDIR/RENAMED", "OTHER/MOVED"),
+        Err(Error::UnsupportedOperation)
+    );
+}
+
+#[test]
 fn truncates_and_appends_two_level_subdirectory_files_across_clusters() {
     let mut disk = MemoryDisk::new();
     let mut cache = SectorCache::new();

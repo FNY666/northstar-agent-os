@@ -234,7 +234,7 @@ impl CachedVolume<'_> {
         self.volume.open_file_io(device, self.cache, path)
     }
 
-    /// Rename a regular file in the fixed root directory without touching its FAT chain.
+    /// Rename a file or directory in one parent directory without touching its FAT chain.
     pub fn rename_file<D: SectorDevice>(
         &mut self,
         device: &mut D,
@@ -884,10 +884,15 @@ impl Volume {
         }
         let old_directory = self.resolve_parent_directory_io(device, cache, &old_parts)?;
         let new_directory = self.resolve_parent_directory_io(device, cache, &new_parts)?;
-        let (_, _, directory_lba, directory_offset) = self.find_directory_file_io(device, cache, old_directory, &old_name)?;
+        if old_directory != new_directory {
+            return Err(Error::UnsupportedOperation);
+        }
+        let (_, _, directory_lba, directory_offset, attributes) =
+            self.find_directory_entry_io(device, cache, old_directory, &old_name)?;
         match self.find_directory_file_io(device, cache, new_directory, &new_name) {
             Ok(_) => return Err(Error::FileExists),
             Err(Error::FileNotFound) => {}
+            Err(Error::IsDirectory) => return Err(Error::FileExists),
             Err(error) => return Err(error),
         }
         let mut sector = [0u8; SECTOR_SIZE];
@@ -902,6 +907,7 @@ impl Volume {
             || entry[11] == 0x0f
             || entry[11] & 0x08 != 0
             || entry[..11] != old_name
+            || entry[11] != attributes
         {
             return Err(Error::UnsupportedOperation);
         }

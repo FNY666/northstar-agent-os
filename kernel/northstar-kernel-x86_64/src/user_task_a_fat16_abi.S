@@ -963,6 +963,64 @@ user_a_check_zero_chunk:
     testq %rax, %rax
     jne user_a_unexpected_return
 
+    /* Rename a non-empty directory in place; its child must follow the same cluster. */
+    movl $38, %eax
+    leaq subdir_moved_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $19, %eax
+    leaq subdir_moved_child_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movl $18, %eax
+    movl $1, %edi
+    leaq subdir_text(%rip), %rsi
+    movl $subdir_text_len, %edx
+    int $0x80
+    cmpq $subdir_text_len, %rax
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movl $1, %edi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $36, %eax
+    leaq subdir_moved_path(%rip), %rdi
+    leaq subdir_renamed_dir_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_moved_child_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_renamed_child_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movl $11, %eax
+    movl $1, %edi
+    leaq user_buffer(%rip), %rsi
+    movl $subdir_text_len, %edx
+    int $0x80
+    cmpq $subdir_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq subdir_text(%rip), %rsi
+    movl $subdir_text_len, %ecx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movl $1, %edi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+
     movq $1, %rax
     movq $81, %rdi
     int $0x80
@@ -1153,6 +1211,34 @@ user_a_check_truncated_zero:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_renamed_child_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movl $11, %eax
+    movl $1, %edi
+    leaq user_buffer(%rip), %rsi
+    movl $subdir_text_len, %edx
+    int $0x80
+    cmpq $subdir_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq subdir_text(%rip), %rsi
+    movl $subdir_text_len, %ecx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movl $1, %edi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_moved_child_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
     movq $1, %rax
     movq $82, %rdi
     int $0x80
@@ -1342,6 +1428,14 @@ subdir_sub2_renamed_path:
     .asciz "SUBDIR/SUB2/RENAMED.TXT"
 subdir_sub2_persist_path:
     .asciz "SUBDIR/SUB2/PERSIST.TXT"
+subdir_moved_path:
+    .asciz "SUBDIR/MOVED"
+subdir_renamed_dir_path:
+    .asciz "SUBDIR/RENAMED"
+subdir_moved_child_path:
+    .asciz "SUBDIR/MOVED/CHILD.TXT"
+subdir_renamed_child_path:
+    .asciz "SUBDIR/RENAMED/CHILD.TXT"
 subdir_lfn_path:
     .asciz "SUBDIR/Long LFN Filename.txt"
 subdir_lfn_reuse_path:
