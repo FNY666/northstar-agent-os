@@ -385,6 +385,7 @@ impl FrameAllocator {
         northstar_process_lifecycle_test,
         northstar_user_fault_test,
         northstar_anon_reclaim_test,
+        northstar_mmap_protection_test,
         test
     ))]
     pub fn allocate_contiguous(&mut self, count: usize) -> Option<usize> {

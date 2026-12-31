@@ -93,6 +93,7 @@ if [ "$COMPAT_BUILD" != 1 ]; then
     || [ "${NORTHSTAR_DEMAND_PAGING_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_ANON_RECLAIM_TEST:-0}" = 1 ] \
     || [ "${NORTHSTAR_BRK_TEST:-0}" = 1 ] \
+    || [ "${NORTHSTAR_MMAP_PROTECTION_TEST:-0}" = 1 ] \
     || [ "$E1000_TEST" = 1 ] \
     || [ "$PCI_MSI_TEST" = 1 ]; then
     ROOT_SHELL_BUILD=0
@@ -200,6 +201,19 @@ elif [ "${NORTHSTAR_BRK_TEST:-0}" = 1 ]; then
   as --64 "$ROOT/src/user_task_a_brk.S" -o "$USER_OBJ"
   ld -m elf_x86_64 -s -z max-page-size=0x200 \
     -T "$ROOT/user_elf_compact.ld" --build-id=none \
+    -o "$USER_ELF" "$USER_OBJ"
+elif [ "${NORTHSTAR_MMAP_PROTECTION_TEST:-0}" = 1 ]; then
+  PROTECTION_SCENARIO=${NORTHSTAR_MMAP_PROTECTION_SCENARIO:-committed}
+  case "$PROTECTION_SCENARIO" in
+    committed) PROTECTION_SCENARIO_ID=0 ;;
+    lazy) PROTECTION_SCENARIO_ID=1 ;;
+    *) echo "NORTHSTAR_MMAP_PROTECTION_SCENARIO must be committed or lazy" >&2; exit 1 ;;
+  esac
+  USER_OBJ="$BUILD_DIR/user-task-a-mmap-protection.o"
+  as --64 --defsym=NORTHSTAR_MMAP_PROTECTION_SCENARIO="$PROTECTION_SCENARIO_ID" \
+    "$ROOT/src/user_task_a_mmap_protection.S" -o "$USER_OBJ"
+  ld -m elf_x86_64 -s -z max-page-size=0x200 \
+    -T "$ROOT/user_elf_mmap_protection.ld" --build-id=none \
     -o "$USER_ELF" "$USER_OBJ"
 elif [ "${NORTHSTAR_ANON_RECLAIM_TEST:-0}" = 1 ]; then
   USER_OBJ="$BUILD_DIR/user-task-a-anon-reclaim.o"

@@ -25,11 +25,13 @@ pub enum MappingError {
 struct Region {
     start: u64,
     length: u64,
+    read_only: bool,
 }
 
 const EMPTY_REGION: Region = Region {
     start: 0,
     length: 0,
+    read_only: false,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -99,7 +101,11 @@ impl MmapState {
             return Err(MappingError::NoMemory);
         }
 
-        self.regions[region_slot] = Region { start, length };
+        self.regions[region_slot] = Region {
+            start,
+            length,
+            read_only: false,
+        };
         for offset in 0..page_count {
             let slot = free_slots[offset];
             self.pages[slot] = Page {
@@ -177,6 +183,45 @@ impl MmapState {
         self.regions
             .iter()
             .any(|region| region.start == start && region.length == length)
+    }
+
+    /// Return whether one exact active reservation has been made read-only.
+    pub fn region_is_read_only(&self, start: u64, length: u64) -> Option<bool> {
+        self.regions
+            .iter()
+            .find(|region| region.start == start && region.length == length)
+            .map(|region| region.read_only)
+    }
+
+    /// Return the write policy for an exact page in an active reservation.
+    pub fn page_is_read_only(&self, page_address: u64) -> Option<bool> {
+        self.page_slot(page_address)?;
+        self.regions
+            .iter()
+            .find(|region| {
+                let Some(end) = region.start.checked_add(region.length) else {
+                    return false;
+                };
+                region.length != 0 && page_address >= region.start && page_address < end
+            })
+            .map(|region| region.read_only)
+    }
+
+    /// Apply the only supported protection transition to one exact region.
+    /// A second call is rejected; permissions can never be restored here.
+    pub fn protect_read_only(&mut self, start: u64, length: u64) -> bool {
+        let Some(region) = self
+            .regions
+            .iter_mut()
+            .find(|region| region.start == start && region.length == length)
+        else {
+            return false;
+        };
+        if region.read_only {
+            return false;
+        }
+        region.read_only = true;
+        true
     }
 
     pub fn active_region_count(&self) -> usize {

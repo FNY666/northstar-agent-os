@@ -148,3 +148,56 @@ fn independently_created_task_states_allow_same_virtual_range() {
         second.physical_for_page(MMAP_BASE)
     );
 }
+
+#[test]
+fn read_only_policy_covers_committed_and_lazy_pages_and_cannot_be_restored() {
+    let mut state = MmapState::empty();
+    assert_eq!(state.reserve(MMAP_BASE, 2 * PAGE_SIZE), Ok(()));
+    assert!(state.record_frame(MMAP_BASE, 0x1234_5000));
+    assert_eq!(
+        state.region_is_read_only(MMAP_BASE, 2 * PAGE_SIZE),
+        Some(false)
+    );
+    assert_eq!(state.page_is_read_only(MMAP_BASE), Some(false));
+    assert_eq!(state.page_is_read_only(MMAP_BASE + PAGE_SIZE), Some(false));
+
+    assert!(state.protect_read_only(MMAP_BASE, 2 * PAGE_SIZE));
+    assert_eq!(
+        state.region_is_read_only(MMAP_BASE, 2 * PAGE_SIZE),
+        Some(true)
+    );
+    assert_eq!(state.page_is_read_only(MMAP_BASE), Some(true));
+    assert_eq!(state.page_is_read_only(MMAP_BASE + PAGE_SIZE), Some(true));
+    assert_eq!(state.physical_for_page(MMAP_BASE), Some(0x1234_5000));
+    assert_eq!(state.physical_for_page(MMAP_BASE + PAGE_SIZE), Some(0));
+    assert!(!state.protect_read_only(MMAP_BASE, 2 * PAGE_SIZE));
+}
+
+#[test]
+fn rejected_read_only_requests_leave_all_region_and_page_state_unchanged() {
+    let mut state = MmapState::empty();
+    assert_eq!(state.reserve(MMAP_BASE, 2 * PAGE_SIZE), Ok(()));
+    assert_eq!(state.reserve(MMAP_BASE + 4 * PAGE_SIZE, PAGE_SIZE), Ok(()));
+    assert!(state.record_frame(MMAP_BASE, 0x1234_5000));
+    let before = state;
+
+    assert!(!state.protect_read_only(MMAP_BASE, PAGE_SIZE));
+    assert!(!state.protect_read_only(MMAP_BASE + 1, 2 * PAGE_SIZE));
+    assert!(!state.protect_read_only(MMAP_BASE, 0));
+    assert_eq!(state, before);
+
+    assert!(state.protect_read_only(MMAP_BASE, 2 * PAGE_SIZE));
+    let protected = state;
+    assert!(!state.protect_read_only(MMAP_BASE, 2 * PAGE_SIZE));
+    assert!(!state.protect_read_only(MMAP_BASE + 4 * PAGE_SIZE, PAGE_SIZE - 1));
+    assert_eq!(state, protected);
+}
+
+#[test]
+fn page_policy_rejects_unreserved_and_unaligned_addresses() {
+    let mut state = MmapState::empty();
+    assert_eq!(state.reserve(MMAP_BASE, PAGE_SIZE), Ok(()));
+    assert_eq!(state.page_is_read_only(MMAP_BASE), Some(false));
+    assert_eq!(state.page_is_read_only(MMAP_BASE + 1), None);
+    assert_eq!(state.page_is_read_only(MMAP_BASE + PAGE_SIZE), None);
+}

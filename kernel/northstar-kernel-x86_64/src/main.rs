@@ -63,6 +63,10 @@ mod anonymous_mmap;
 mod brk;
 use anonymous_mmap::{MappingError, MmapState, MAX_MMAP_PAGES, MMAP_BASE, MMAP_END};
 mod page_table;
+#[cfg(any(northstar_fat16_boot, northstar_mmap_protection_test))]
+use page_table::user_leaf_read_only_entry;
+#[cfg(northstar_mmap_protection_test)]
+use page_table::user_leaf_read_only_matches;
 use page_table::{supervisor_leaf_entry, user_leaf_entry};
 #[allow(dead_code)]
 mod ata_pio;
@@ -156,17 +160,22 @@ const USER_FAULT_TEST_KERNEL_STACK_PAGES: usize = 16;
 const ANON_RECLAIM_TEST_KERNEL_STACK_PAGES: usize = 4;
 #[cfg(all(not(northstar_fat16_boot), northstar_process_lifecycle_test))]
 const PROCESS_LIFECYCLE_TEST_KERNEL_STACK_PAGES: usize = 16;
+#[cfg(all(not(northstar_fat16_boot), northstar_mmap_protection_test))]
+const MMAP_PROTECTION_TEST_KERNEL_STACK_PAGES: usize = 4;
 #[cfg(all(not(northstar_fat16_boot), northstar_user_fault_test))]
 const MAX_OWNED_KERNEL_STACK_PAGES: usize = USER_FAULT_TEST_KERNEL_STACK_PAGES;
 #[cfg(all(not(northstar_fat16_boot), northstar_anon_reclaim_test))]
 const MAX_OWNED_KERNEL_STACK_PAGES: usize = ANON_RECLAIM_TEST_KERNEL_STACK_PAGES;
 #[cfg(all(not(northstar_fat16_boot), northstar_process_lifecycle_test))]
 const MAX_OWNED_KERNEL_STACK_PAGES: usize = PROCESS_LIFECYCLE_TEST_KERNEL_STACK_PAGES;
+#[cfg(all(not(northstar_fat16_boot), northstar_mmap_protection_test))]
+const MAX_OWNED_KERNEL_STACK_PAGES: usize = MMAP_PROTECTION_TEST_KERNEL_STACK_PAGES;
 #[cfg(all(
     not(northstar_fat16_boot),
     not(northstar_user_fault_test),
     not(northstar_anon_reclaim_test),
-    not(northstar_process_lifecycle_test)
+    not(northstar_process_lifecycle_test),
+    not(northstar_mmap_protection_test)
 ))]
 const MAX_OWNED_KERNEL_STACK_PAGES: usize = 1;
 // Keep full fixed capacity for page tables, user pages, kernel stacks, and
@@ -252,6 +261,8 @@ const SYS_CREATE: u64 = 8;
 const SYS_BRK: u64 = 9;
 const SYS_MMAP: u64 = 20;
 const SYS_MUNMAP: u64 = 21;
+#[cfg(any(northstar_fat16_boot, northstar_mmap_protection_test))]
+const SYS_MMAP_PROTECT_READ_ONLY: u64 = 86;
 #[cfg(northstar_fat16_boot)]
 const SYS_FS_OPEN: u64 = 10;
 #[cfg(northstar_fat16_boot)]
@@ -802,6 +813,20 @@ static mut OBSERVED_DENIAL: bool = false;
 static mut OBSERVED_PRIVATE_WRITE: bool = false;
 static mut OBSERVED_ELF_DATA_WRITE: bool = false;
 static mut OBSERVED_USER_FAULT: bool = false;
+#[cfg(northstar_mmap_protection_test)]
+static mut OBSERVED_MMAP_PROTECTION_EXPECTED_RIP: u64 = 0;
+#[cfg(northstar_mmap_protection_test)]
+static mut OBSERVED_MMAP_PROTECTION_PROTECT_OK: bool = false;
+#[cfg(northstar_mmap_protection_test)]
+static mut OBSERVED_MMAP_PROTECTION_INVALID_REJECTED: bool = false;
+#[cfg(northstar_mmap_protection_test)]
+static mut OBSERVED_MMAP_PROTECTION_REPEAT_DENIED: bool = false;
+#[cfg(northstar_mmap_protection_test)]
+static mut OBSERVED_MMAP_PROTECTION_LAZY_MAP: bool = false;
+#[cfg(northstar_mmap_protection_test)]
+static mut OBSERVED_MMAP_PROTECTION_FAULT_VERIFIED: bool = false;
+#[cfg(northstar_mmap_protection_test)]
+static mut OBSERVED_MMAP_PROTECTION_SIBLING_AFTER_FAULT: bool = false;
 #[cfg(northstar_elf_page_permissions_test)]
 static mut OBSERVED_ELF_PTE_VALID_ACCESS: bool = false;
 #[cfg(northstar_elf_page_permissions_test)]
@@ -3951,6 +3976,12 @@ fn resolve_anonymous_mmap_fault(
     {
         return false;
     }
+    #[cfg(any(northstar_fat16_boot, northstar_mmap_protection_test))]
+    let Some(read_only) = runtime.mmap_state.page_is_read_only(page_address) else {
+        return false;
+    };
+    #[cfg(not(any(northstar_fat16_boot, northstar_mmap_protection_test)))]
+    let read_only = false;
     #[cfg(northstar_anon_reclaim_test)]
     let was_reclaimed = runtime.mmap_state.was_reclaimed(page_address);
     let page_table = match ensure_mmap_page_table(runtime) {
@@ -3970,7 +4001,8 @@ fn resolve_anonymous_mmap_fault(
     let Some(physical_address) = allocate_anonymous_zero_frame(runtime) else {
         return false;
     };
-    let Some(entry) = user_leaf_entry(physical_address, PF_R | PF_W, true) else {
+    let flags = if read_only { PF_R } else { PF_R | PF_W };
+    let Some(entry) = user_leaf_entry(physical_address, flags, true) else {
         serial_write(b"NORTHSTAR_KERNEL_FAIL mmap_leaf_policy\r\n");
         exit_qemu(0x11);
     };
@@ -3997,6 +4029,26 @@ fn resolve_anonymous_mmap_fault(
     unsafe {
         page_table.add(index).write_volatile(entry);
         asm!("invlpg [{}]", in(reg) page_address, options(nostack, preserves_flags));
+    }
+    #[cfg(northstar_mmap_protection_test)]
+    if read_only && page_address == USER_MMAP_BASE {
+        if env!("NORTHSTAR_MMAP_PROTECTION_SCENARIO") != "lazy"
+            || error_code != 0x6
+            || !user_leaf_read_only_matches(entry, physical_address, true)
+        {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL mmap_protection_lazy_map_policy\r\n");
+            exit_qemu(0x11);
+        }
+        unsafe { addr_of_mut!(OBSERVED_MMAP_PROTECTION_LAZY_MAP).write(true) };
+        serial_write(b"NORTHSTAR_MMAP_PROTECTION_LAZY_MAP task=");
+        serial_write_u32(runtime.task_id.get());
+        serial_write(b" va=");
+        serial_write_hex(page_address);
+        serial_write(b" frame=");
+        serial_write_hex(physical_address);
+        serial_write(b" pte=");
+        serial_write_hex(entry);
+        serial_write(b" error=0x0000000000000006 ro_nx=1 retry_write_fault_expected=1\r\n");
     }
     serial_write(b"NORTHSTAR_MMAP_ZERO_MAP task=");
     serial_write_u32(runtime.task_id.get());
@@ -4410,6 +4462,7 @@ fn allocate_owned_frame(owned: &mut OwnedFrames) -> Option<u64> {
     northstar_fat16_boot,
     northstar_user_fault_test,
     northstar_anon_reclaim_test,
+    northstar_mmap_protection_test,
     northstar_process_lifecycle_test
 ))]
 fn allocate_owned_contiguous_frames(owned: &mut OwnedFrames, count: usize) -> bool {
@@ -7429,11 +7482,15 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     let a_frame_count = PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1;
     #[cfg(all(not(northstar_fat16_boot), northstar_process_lifecycle_test))]
     let a_frame_count = PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1;
+    #[cfg(all(not(northstar_fat16_boot), northstar_mmap_protection_test))]
+    let a_frame_count =
+        PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1 + MMAP_PROTECTION_TEST_KERNEL_STACK_PAGES;
     #[cfg(all(
         not(northstar_fat16_boot),
         not(northstar_user_fault_test),
         not(northstar_anon_reclaim_test),
-        not(northstar_process_lifecycle_test)
+        not(northstar_process_lifecycle_test),
+        not(northstar_mmap_protection_test)
     ))]
     let a_frame_count = PAGE_TABLE_FRAME_COUNT + loaded.page_count + 2;
     if allocate_owned_frames(&mut a_frames, a_frame_count).is_err() {
@@ -7456,6 +7513,11 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     }
     #[cfg(all(not(northstar_fat16_boot), northstar_process_lifecycle_test))]
     if !allocate_owned_contiguous_frames(&mut a_frames, PROCESS_LIFECYCLE_TEST_KERNEL_STACK_PAGES) {
+        let _ = release_owned_frames(&mut a_frames);
+        return false;
+    }
+    #[cfg(all(not(northstar_fat16_boot), northstar_mmap_protection_test))]
+    if !allocate_owned_contiguous_frames(&mut a_frames, MMAP_PROTECTION_TEST_KERNEL_STACK_PAGES) {
         let _ = release_owned_frames(&mut a_frames);
         return false;
     }
@@ -7550,11 +7612,15 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     #[cfg(all(not(northstar_fat16_boot), northstar_process_lifecycle_test))]
     let a_kernel_stack_top = a_frames.addresses[a_kernel_stack_index]
         + (PROCESS_LIFECYCLE_TEST_KERNEL_STACK_PAGES * PAGE_SIZE) as u64;
+    #[cfg(all(not(northstar_fat16_boot), northstar_mmap_protection_test))]
+    let a_kernel_stack_top = a_frames.addresses[a_kernel_stack_index]
+        + (MMAP_PROTECTION_TEST_KERNEL_STACK_PAGES * PAGE_SIZE) as u64;
     #[cfg(all(
         not(northstar_fat16_boot),
         not(northstar_user_fault_test),
         not(northstar_anon_reclaim_test),
-        not(northstar_process_lifecycle_test)
+        not(northstar_process_lifecycle_test),
+        not(northstar_mmap_protection_test)
     ))]
     let a_kernel_stack_top = a_frames.addresses[a_kernel_stack_index] + PAGE_SIZE as u64;
 
@@ -7574,11 +7640,14 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     let b_frame_count = PAGE_TABLE_FRAME_COUNT + 3;
     #[cfg(all(not(northstar_fat16_boot), northstar_process_lifecycle_test))]
     let b_frame_count = PAGE_TABLE_FRAME_COUNT + 3;
+    #[cfg(all(not(northstar_fat16_boot), northstar_mmap_protection_test))]
+    let b_frame_count = PAGE_TABLE_FRAME_COUNT + 3 + MMAP_PROTECTION_TEST_KERNEL_STACK_PAGES;
     #[cfg(all(
         not(northstar_fat16_boot),
         not(northstar_user_fault_test),
         not(northstar_anon_reclaim_test),
-        not(northstar_process_lifecycle_test)
+        not(northstar_process_lifecycle_test),
+        not(northstar_mmap_protection_test)
     ))]
     let b_frame_count = PAGE_TABLE_FRAME_COUNT + 4;
     if allocate_owned_frames(&mut b_frames, b_frame_count).is_err() {
@@ -7605,6 +7674,12 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     }
     #[cfg(all(not(northstar_fat16_boot), northstar_process_lifecycle_test))]
     if !allocate_owned_contiguous_frames(&mut b_frames, PROCESS_LIFECYCLE_TEST_KERNEL_STACK_PAGES) {
+        let _ = release_owned_frames(&mut b_frames);
+        let _ = release_owned_frames(&mut a_frames);
+        return false;
+    }
+    #[cfg(all(not(northstar_fat16_boot), northstar_mmap_protection_test))]
+    if !allocate_owned_contiguous_frames(&mut b_frames, MMAP_PROTECTION_TEST_KERNEL_STACK_PAGES) {
         let _ = release_owned_frames(&mut b_frames);
         let _ = release_owned_frames(&mut a_frames);
         return false;
@@ -7671,11 +7746,15 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     #[cfg(all(not(northstar_fat16_boot), northstar_process_lifecycle_test))]
     let b_kernel_stack_top = b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 3]
         + (PROCESS_LIFECYCLE_TEST_KERNEL_STACK_PAGES * PAGE_SIZE) as u64;
+    #[cfg(all(not(northstar_fat16_boot), northstar_mmap_protection_test))]
+    let b_kernel_stack_top = b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 3]
+        + (MMAP_PROTECTION_TEST_KERNEL_STACK_PAGES * PAGE_SIZE) as u64;
     #[cfg(all(
         not(northstar_fat16_boot),
         not(northstar_user_fault_test),
         not(northstar_anon_reclaim_test),
-        not(northstar_process_lifecycle_test)
+        not(northstar_process_lifecycle_test),
+        not(northstar_mmap_protection_test)
     ))]
     let b_kernel_stack_top = b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 3] + PAGE_SIZE as u64;
     let Some(a_code_index) = loaded.mappings[..loaded.page_count]
@@ -9818,6 +9897,215 @@ fn handle_mmap(index: usize, task_id: u32, start: u64, length: u64) -> i64 {
     }
 }
 
+#[cfg(any(northstar_fat16_boot, northstar_mmap_protection_test))]
+fn handle_mmap_protect_read_only(index: usize, task_id: u32, start: u64, length: u64) -> i64 {
+    if index >= MAX_RUNTIME_TASKS {
+        return ABI_INVALID_ARGUMENT;
+    }
+    let runtime_pointer = unsafe { addr_of_mut!(RUNTIME_TASKS).cast::<RuntimeTask>().add(index) };
+    let runtime = unsafe { &mut *runtime_pointer };
+    if runtime.task_id.get() != task_id
+        || runtime.cr3 == 0
+        || !unsafe { addr_of!(NX_ENABLED).read() }
+    {
+        return ABI_INVALID_ARGUMENT;
+    }
+    match runtime.mmap_state.region_is_read_only(start, length) {
+        Some(false) => {}
+        Some(true) | None => {
+            #[cfg(northstar_mmap_protection_test)]
+            unsafe {
+                if task_id == 2
+                    && runtime.mmap_state.region_is_read_only(start, length) == Some(true)
+                {
+                    addr_of_mut!(OBSERVED_MMAP_PROTECTION_REPEAT_DENIED).write(true);
+                } else if task_id == 2
+                    && start == USER_MMAP_BASE + PAGE_SIZE as u64
+                    && length == PAGE_SIZE as u64
+                    && runtime
+                        .mmap_state
+                        .region_is_read_only(USER_MMAP_BASE, 2 * PAGE_SIZE as u64)
+                        == Some(false)
+                {
+                    addr_of_mut!(OBSERVED_MMAP_PROTECTION_INVALID_REJECTED).write(true);
+                }
+            }
+            serial_write(b"NORTHSTAR_MMAP_PROTECT_CALL task=");
+            serial_write_u32(task_id);
+            serial_write(b" addr=");
+            serial_write_hex(start);
+            serial_write(b" length=");
+            serial_write_hex(length);
+            serial_write(
+                if runtime.mmap_state.region_is_read_only(start, length) == Some(true) {
+                    b" status=invalid errno=-22 reason=already_read_only\r\n"
+                } else {
+                    b" status=invalid errno=-22 reason=not_exact_region\r\n"
+                },
+            );
+            return ABI_INVALID_ARGUMENT;
+        }
+    }
+
+    let page_count = match usize::try_from(length / PAGE_SIZE as u64) {
+        Ok(count) if count != 0 && count <= MAX_MMAP_PAGES => count,
+        _ => return ABI_INVALID_ARGUMENT,
+    };
+    let Some(end) = start.checked_add(length) else {
+        return ABI_INVALID_ARGUMENT;
+    };
+    if start < USER_MMAP_BASE || end > USER_MMAP_END {
+        return ABI_INVALID_ARGUMENT;
+    }
+
+    // Validate the live CR3 and the existing mmap PDE before examining leaves.
+    // A missing mmap table is valid only when the directory entry is still zero.
+    if active_anonymous_leaf(runtime, USER_HEAP_START, false).is_none() {
+        return ABI_INVALID_ARGUMENT;
+    }
+    let directory = runtime.owned_frames.addresses[2] as *const u64;
+    let directory_index = ((USER_MMAP_BASE >> 21) & 0x1ff) as usize;
+    let directory_entry = unsafe { directory.add(directory_index).read_volatile() };
+    #[cfg(northstar_mmap_protection_test)]
+    let (code_leaf, code_entry_before) = {
+        let code_pde_index = ((USER_BASE >> 21) & 0x1ff) as usize;
+        let code_pde = unsafe { directory.add(code_pde_index).read_volatile() };
+        let code_table_frame = code_pde & PAGE_TABLE_ADDRESS_MASK;
+        let code_table_valid = code_pde & 0x7 == 0x7
+            && code_pde & PAGE_HUGE == 0
+            && code_table_frame != 0
+            && runtime.owned_frames.count <= MAX_TASK_OWNED_FRAMES
+            && runtime.owned_frames.addresses[..runtime.owned_frames.count]
+                .contains(&code_table_frame)
+            && frame_allocator_mut().is_allocated_address(code_table_frame);
+        if !code_table_valid {
+            return ABI_INVALID_ARGUMENT;
+        }
+        let code_index = ((USER_BASE >> 12) & 0x1ff) as usize;
+        let code_leaf = unsafe { (code_table_frame as *const u64).add(code_index) };
+        let code_entry = unsafe { code_leaf.read_volatile() };
+        let code_frame = code_entry & PAGE_TABLE_ADDRESS_MASK;
+        if code_entry & 0x5 != 0x5
+            || code_entry & (1 << 63) != 0
+            || code_frame == 0
+            || !runtime.owned_frames.addresses[..runtime.owned_frames.count].contains(&code_frame)
+            || !frame_allocator_mut().is_allocated_address(code_frame)
+        {
+            return ABI_INVALID_ARGUMENT;
+        }
+        (code_leaf, code_entry)
+    };
+    let page_table = if runtime.mmap_page_table_frame == 0 {
+        if directory_entry != 0 {
+            return ABI_INVALID_ARGUMENT;
+        }
+        None
+    } else {
+        if active_anonymous_leaf(runtime, start, true).is_none() {
+            return ABI_INVALID_ARGUMENT;
+        }
+        Some(runtime.mmap_page_table_frame as *mut u64)
+    };
+
+    let nx_enabled = unsafe { addr_of!(NX_ENABLED).read() };
+    let mut physical_frames = [0u64; MAX_MMAP_PAGES];
+    let mut downgraded_entries = [0u64; MAX_MMAP_PAGES];
+    let mut changed_pages = 0usize;
+    for offset in 0..page_count {
+        let Some(page_address) = start.checked_add((offset as u64) * PAGE_SIZE as u64) else {
+            return ABI_INVALID_ARGUMENT;
+        };
+        let Some(physical_frame) = runtime.mmap_state.physical_for_page(page_address) else {
+            return ABI_INVALID_ARGUMENT;
+        };
+        let leaf = if let Some(page_table) = page_table {
+            let leaf_index = ((page_address - USER_MMAP_BASE) / PAGE_SIZE as u64) as usize;
+            if leaf_index >= 512 {
+                return ABI_INVALID_ARGUMENT;
+            }
+            unsafe { page_table.add(leaf_index).read_volatile() }
+        } else {
+            0
+        };
+        if physical_frame == 0 {
+            if leaf != 0 {
+                return ABI_INVALID_ARGUMENT;
+            }
+            continue;
+        }
+        if page_table.is_none()
+            || runtime.owned_frames.count > MAX_TASK_OWNED_FRAMES
+            || !runtime.owned_frames.addresses[..runtime.owned_frames.count]
+                .contains(&physical_frame)
+            || anonymous_owned_frame_occurrences(runtime, physical_frame) != Some(1)
+            || !frame_allocator_mut().is_allocated_address(physical_frame)
+        {
+            return ABI_INVALID_ARGUMENT;
+        }
+        let Some(read_only_leaf) = user_leaf_read_only_entry(leaf, physical_frame, nx_enabled)
+        else {
+            return ABI_INVALID_ARGUMENT;
+        };
+        physical_frames[offset] = physical_frame;
+        downgraded_entries[offset] = read_only_leaf;
+        changed_pages += 1;
+    }
+
+    // Every region page and every committed PTE has passed validation. Only now
+    // change leaves, invalidate each affected translation, and commit metadata.
+    if let Some(page_table) = page_table {
+        for offset in 0..page_count {
+            if physical_frames[offset] == 0 {
+                continue;
+            }
+            let page_address = start + offset as u64 * PAGE_SIZE as u64;
+            let leaf_index = ((page_address - USER_MMAP_BASE) / PAGE_SIZE as u64) as usize;
+            unsafe {
+                page_table
+                    .add(leaf_index)
+                    .write_volatile(downgraded_entries[offset]);
+                asm!("invlpg [{}]", in(reg) page_address, options(nostack, preserves_flags));
+            }
+        }
+    }
+    #[cfg(northstar_mmap_protection_test)]
+    if task_id == 2 && unsafe { code_leaf.read_volatile() } != code_entry_before {
+        let code_entry_after = unsafe { code_leaf.read_volatile() };
+        serial_write(b"NORTHSTAR_KERNEL_FAIL mmap_protection_changed_code_pte\r\n");
+        serial_write(b"NORTHSTAR_MMAP_PROTECT_CODE_PTE_DELTA before=");
+        serial_write_hex(code_entry_before);
+        serial_write(b" after=");
+        serial_write_hex(code_entry_after);
+        serial_write(b" leaf=");
+        serial_write_hex(code_leaf as u64);
+        serial_write(b" mmap_table=");
+        serial_write_hex(runtime.mmap_page_table_frame);
+        serial_write(b"\r\n");
+        exit_qemu(0x11);
+    }
+    if !runtime.mmap_state.protect_read_only(start, length) {
+        serial_write(b"NORTHSTAR_KERNEL_FAIL mmap_protection_commit_after_preflight\r\n");
+        exit_qemu(0x11);
+    }
+    #[cfg(northstar_mmap_protection_test)]
+    if task_id == 2 {
+        unsafe { addr_of_mut!(OBSERVED_MMAP_PROTECTION_PROTECT_OK).write(true) };
+        serial_write(b"NORTHSTAR_MMAP_PROTECT_CODE_PTE_UNCHANGED task=2 present_user_exec=1\r\n");
+    }
+    serial_write(b"NORTHSTAR_MMAP_PROTECT_CALL task=");
+    serial_write_u32(task_id);
+    serial_write(b" addr=");
+    serial_write_hex(start);
+    serial_write(b" length=");
+    serial_write_hex(length);
+    serial_write(b" status=ok policy=ro_nx pages=");
+    serial_write_u32(page_count as u32);
+    serial_write(b" ptes_downgraded=");
+    serial_write_u32(changed_pages as u32);
+    serial_write(b" invlpg=per_changed_page\r\n");
+    0
+}
+
 fn handle_munmap(index: usize, task_id: u32, start: u64, length: u64) -> i64 {
     let mut runtime = runtime_task(index);
     if runtime.task_id.get() != task_id || runtime.cr3 == 0 {
@@ -9950,6 +10238,50 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                     serial_write_hex(frame.rdx);
                     serial_write(b" modulo8=1 saved_rflags_ac=1\r\n");
                 }
+            }
+            #[cfg(northstar_mmap_protection_test)]
+            if index == 0 && frame.rdi == 16 {
+                if frame.rsi < USER_BASE
+                    || frame.rsi >= USER_ELF_WINDOW_END
+                    || frame.rdx != USER_MMAP_BASE
+                    || unsafe { addr_of!(OBSERVED_MMAP_PROTECTION_EXPECTED_RIP).read() } != 0
+                {
+                    serial_write(b"NORTHSTAR_KERNEL_FAIL mmap_protection_expected_rip_state\r\n");
+                    exit_qemu(0x11);
+                }
+                unsafe {
+                    addr_of_mut!(OBSERVED_MMAP_PROTECTION_EXPECTED_RIP).write(frame.rsi);
+                }
+                serial_write(b"NORTHSTAR_MMAP_PROTECTION_EXPECTED_FAULT task=");
+                serial_write_u32(task_id);
+                serial_write(b" rip=");
+                serial_write_hex(frame.rsi);
+                serial_write(b" va=");
+                serial_write_hex(frame.rdx);
+                serial_write(b"\r\n");
+                frame.rax = 0;
+                return frame as *mut TrapFrame;
+            }
+            #[cfg(northstar_mmap_protection_test)]
+            if index == 1 && frame.rdi == 15 {
+                if unsafe { addr_of!(OBSERVED_MMAP_PROTECTION_FAULT_VERIFIED).read() } {
+                    if unsafe { addr_of!(OBSERVED_MMAP_PROTECTION_SIBLING_AFTER_FAULT).read() } {
+                        serial_write(
+                            b"NORTHSTAR_KERNEL_FAIL mmap_protection_sibling_marker_duplicate\r\n",
+                        );
+                        exit_qemu(0x11);
+                    }
+                    unsafe {
+                        addr_of_mut!(OBSERVED_MMAP_PROTECTION_SIBLING_AFTER_FAULT).write(true);
+                    }
+                    serial_write(b"NORTHSTAR_MMAP_PROTECTION_SIBLING_AFTER_FAULT task=");
+                    serial_write_u32(task_id);
+                    serial_write(b" fault_task=2 continued=1\r\n");
+                    frame.rax = 0;
+                } else {
+                    frame.rax = ABI_INVALID_STATE as u64;
+                }
+                return frame as *mut TrapFrame;
             }
             frame.rax = emit_marker(index, frame.rdi) as u64;
             frame as *mut TrapFrame
@@ -10338,6 +10670,11 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         SYS_MUNMAP => {
             frame.rax = handle_munmap(index, task_id, frame.rdi, frame.rsi) as u64;
+            frame as *mut TrapFrame
+        }
+        #[cfg(any(northstar_fat16_boot, northstar_mmap_protection_test))]
+        SYS_MMAP_PROTECT_READ_ONLY => {
+            frame.rax = handle_mmap_protect_read_only(index, task_id, frame.rdi, frame.rsi) as u64;
             frame as *mut TrapFrame
         }
         #[cfg(northstar_fat16_boot)]
@@ -11661,6 +11998,121 @@ fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         return frame as *mut TrapFrame;
     }
+    #[cfg(northstar_mmap_protection_test)]
+    if frame.vector == IDT_PAGE_FAULT_VECTOR {
+        let expected_rip = unsafe { addr_of!(OBSERVED_MMAP_PROTECTION_EXPECTED_RIP).read() };
+        let physical_frame = runtime
+            .mmap_state
+            .physical_for_page(USER_MMAP_BASE)
+            .unwrap_or(0);
+        let leaf = active_anonymous_leaf(&runtime, USER_MMAP_BASE, true);
+        let leaf_entry = leaf.map_or(0, |entry| unsafe { entry.read_volatile() });
+        let lazy = env!("NORTHSTAR_MMAP_PROTECTION_SCENARIO") == "lazy";
+        let expected_word = if lazy { 0 } else { 0x1122_3344_5566_7788 };
+        let ledger_safe = physical_frame != 0
+            && physical_frame & (PAGE_SIZE as u64 - 1) == 0
+            && runtime.owned_frames.count <= MAX_TASK_OWNED_FRAMES
+            && runtime.owned_frames.addresses[..runtime.owned_frames.count]
+                .contains(&physical_frame);
+        let unique_owner =
+            ledger_safe && anonymous_owned_frame_occurrences(&runtime, physical_frame) == Some(1);
+        let allocated = unique_owner && frame_allocator_mut().is_allocated_address(physical_frame);
+        let actual_word = if allocated {
+            unsafe { (physical_frame as *const u64).read_volatile() }
+        } else {
+            u64::MAX
+        };
+        let valid = index == 0
+            && task_id == 2
+            && frame.error_code == 0x7
+            && address == USER_MMAP_BASE
+            && expected_rip != 0
+            && frame.rip == expected_rip
+            && runtime
+                .mmap_state
+                .region_is_read_only(USER_MMAP_BASE, 2 * PAGE_SIZE as u64)
+                == Some(true)
+            && ledger_safe
+            && unique_owner
+            && allocated
+            && leaf.is_some()
+            && user_leaf_read_only_matches(leaf_entry, physical_frame, unsafe {
+                addr_of!(NX_ENABLED).read()
+            })
+            && actual_word == expected_word
+            && unsafe { addr_of!(OBSERVED_MMAP_PROTECTION_PROTECT_OK).read() }
+            && unsafe { addr_of!(OBSERVED_MMAP_PROTECTION_INVALID_REJECTED).read() }
+            && unsafe { addr_of!(OBSERVED_MMAP_PROTECTION_REPEAT_DENIED).read() }
+            && unsafe { addr_of!(OBSERVED_MMAP_PROTECTION_LAZY_MAP).read() } == lazy;
+        if !valid {
+            let directory_frame = if runtime.owned_frames.count > 2
+                && runtime.owned_frames.count <= MAX_TASK_OWNED_FRAMES
+            {
+                runtime.owned_frames.addresses[2]
+            } else {
+                0
+            };
+            let directory_valid = directory_frame != 0
+                && directory_frame & (PAGE_SIZE as u64 - 1) == 0
+                && runtime.owned_frames.addresses[..runtime.owned_frames.count]
+                    .contains(&directory_frame)
+                && frame_allocator_mut().is_allocated_address(directory_frame);
+            let code_pde = if directory_valid {
+                unsafe { (directory_frame as *const u64).read_volatile() }
+            } else {
+                0
+            };
+            let code_table_frame = code_pde & PAGE_TABLE_ADDRESS_MASK;
+            let code_table_valid = directory_valid
+                && code_pde & 0x7 == 0x7
+                && runtime.owned_frames.addresses[..runtime.owned_frames.count]
+                    .contains(&code_table_frame)
+                && frame_allocator_mut().is_allocated_address(code_table_frame);
+            let code_pte = if code_table_valid {
+                unsafe { (code_table_frame as *const u64).read_volatile() }
+            } else {
+                u64::MAX
+            };
+            serial_write(b"NORTHSTAR_KERNEL_FAIL mmap_protection_fault_invariant task=");
+            serial_write_u32(task_id);
+            serial_write(b" error=");
+            serial_write_hex(frame.error_code);
+            serial_write(b" cr2=");
+            serial_write_hex(address);
+            serial_write(b" rip=");
+            serial_write_hex(frame.rip);
+            serial_write(b" expected_rip=");
+            serial_write_hex(expected_rip);
+            serial_write(b" pte=");
+            serial_write_hex(leaf_entry);
+            serial_write(b" frame=");
+            serial_write_hex(physical_frame);
+            serial_write(b" data=");
+            serial_write_hex(actual_word);
+            serial_write(b" code_table=");
+            serial_write_hex(code_table_frame);
+            serial_write(b" code_pde=");
+            serial_write_hex(code_pde);
+            serial_write(b" code_pte=");
+            serial_write_hex(code_pte);
+            serial_write(b"\r\n");
+            exit_qemu(0x11);
+        }
+        unsafe { addr_of_mut!(OBSERVED_MMAP_PROTECTION_FAULT_VERIFIED).write(true) };
+        serial_write(b"NORTHSTAR_MMAP_PROTECTION_FAULT_VERIFIED task=2 vector=14 error=0x0000000000000007 cr2=");
+        serial_write_hex(address);
+        serial_write(b" rip=");
+        serial_write_hex(frame.rip);
+        serial_write(b" frame=");
+        serial_write_hex(physical_frame);
+        serial_write(b" pte=");
+        serial_write_hex(leaf_entry);
+        serial_write(if lazy {
+            b" scenario=lazy content_zero=1 ro_nx=1 frame_owned=1\r\n"
+        } else {
+            b" scenario=committed content_preserved=1 ro_nx=1 frame_owned=1\r\n"
+        });
+    }
     #[cfg(northstar_fat16_user_abi_test)]
     let fs_fault_cleanup_count = clear_runtime_file_descriptors(&mut runtime, b"fault");
     #[cfg(all(northstar_fat16_boot, not(northstar_fat16_user_abi_test)))]
@@ -12559,7 +13011,150 @@ extern "C" fn kernel_schedule_finished() -> ! {
     exit_qemu(0x11)
 }
 
+#[cfg(northstar_mmap_protection_test)]
+#[unsafe(no_mangle)]
+extern "C" fn kernel_schedule_finished() -> ! {
+    let kernel = unsafe { kernel_mut() };
+    let runtimes = unsafe { addr_of!(RUNTIME_TASKS).read() };
+    let root_runtime = runtimes[0];
+    let sibling_runtime = runtimes[1];
+    let root_state = kernel.task_record(root_runtime.task_id);
+    let sibling_state = kernel.task_record(sibling_runtime.task_id);
+    let lazy = env!("NORTHSTAR_MMAP_PROTECTION_SCENARIO") == "lazy";
+    let physical_frame = root_runtime
+        .mmap_state
+        .physical_for_page(USER_MMAP_BASE)
+        .unwrap_or(0);
+    let frame_valid = physical_frame != 0
+        && physical_frame & (PAGE_SIZE as u64 - 1) == 0
+        && root_runtime.owned_frames.count <= MAX_TASK_OWNED_FRAMES
+        && root_runtime.owned_frames.addresses[..root_runtime.owned_frames.count]
+            .contains(&physical_frame)
+        && frame_allocator_mut().is_allocated_address(physical_frame);
+    let table_valid = root_runtime.mmap_page_table_frame != 0
+        && root_runtime.mmap_page_table_frame & (PAGE_SIZE as u64 - 1) == 0
+        && root_runtime.owned_frames.count <= MAX_TASK_OWNED_FRAMES
+        && root_runtime.owned_frames.addresses[..root_runtime.owned_frames.count]
+            .contains(&root_runtime.mmap_page_table_frame)
+        && frame_allocator_mut().is_allocated_address(root_runtime.mmap_page_table_frame);
+    let first_entry = if table_valid {
+        unsafe { (root_runtime.mmap_page_table_frame as *const u64).read_volatile() }
+    } else {
+        0
+    };
+    let second_entry = if table_valid {
+        unsafe {
+            (root_runtime.mmap_page_table_frame as *const u64)
+                .add(1)
+                .read_volatile()
+        }
+    } else {
+        u64::MAX
+    };
+    let word = if frame_valid {
+        unsafe { (physical_frame as *const u64).read_volatile() }
+    } else {
+        u64::MAX
+    };
+    let expected_word = if lazy { 0 } else { 0x1122_3344_5566_7788 };
+    let fault_record_valid = root_runtime.fault_record.is_some_and(|fault| {
+        fault.vector == IDT_PAGE_FAULT_VECTOR
+            && fault.error_code == 0x7
+            && fault.fault_address == USER_MMAP_BASE
+            && fault.instruction_pointer
+                == unsafe { addr_of!(OBSERVED_MMAP_PROTECTION_EXPECTED_RIP).read() }
+    });
+    let root_faulted = root_state.is_some_and(|task| task.state == TaskState::Faulted);
+    let sibling_exited = sibling_state
+        .is_some_and(|task| task.state == TaskState::Exited && task.exit_code == Some(0));
+    let fault_audit = audit_contains(
+        kernel,
+        Operation::FaultSelf,
+        root_runtime.task_id.get(),
+        Some(root_runtime.task_id.get()),
+        Outcome::Success,
+    );
+    let sibling_exit_audit = audit_contains(
+        kernel,
+        Operation::ExitSelf,
+        sibling_runtime.task_id.get(),
+        Some(sibling_runtime.task_id.get()),
+        Outcome::Success,
+    );
+    let pte_valid = table_valid
+        && frame_valid
+        && user_leaf_read_only_matches(first_entry, physical_frame, unsafe {
+            addr_of!(NX_ENABLED).read()
+        })
+        && second_entry == 0
+        && root_runtime
+            .mmap_state
+            .region_is_read_only(USER_MMAP_BASE, 2 * PAGE_SIZE as u64)
+            == Some(true)
+        && root_runtime
+            .mmap_state
+            .mapped_page_count(USER_MMAP_BASE, 2 * PAGE_SIZE as u64)
+            == Ok(1)
+        && word == expected_word;
+    let observations_valid = unsafe {
+        addr_of!(OBSERVED_MMAP_PROTECTION_EXPECTED_RIP).read() != 0
+            && addr_of!(OBSERVED_MMAP_PROTECTION_PROTECT_OK).read()
+            && addr_of!(OBSERVED_MMAP_PROTECTION_INVALID_REJECTED).read()
+            && addr_of!(OBSERVED_MMAP_PROTECTION_REPEAT_DENIED).read()
+            && addr_of!(OBSERVED_MMAP_PROTECTION_LAZY_MAP).read() == lazy
+            && addr_of!(OBSERVED_MMAP_PROTECTION_FAULT_VERIFIED).read()
+            && addr_of!(OBSERVED_MMAP_PROTECTION_SIBLING_AFTER_FAULT).read()
+            && addr_of!(OBSERVED_USER_FAULT).read()
+            && addr_of!(OBSERVED_RING3_MASK).read() == 1
+            && addr_of!(OBSERVED_SWITCHES).read() >= 1
+    };
+    let passed = root_runtime.task_id.get() == 2
+        && sibling_runtime.task_id.get() == 3
+        && root_faulted
+        && sibling_exited
+        && fault_record_valid
+        && fault_audit
+        && sibling_exit_audit
+        && pte_valid
+        && observations_valid;
+    if passed {
+        serial_write(if lazy {
+            b"NORTHSTAR_MMAP_PROTECTION_OK scenario=lazy syscall=86 exact_region=1 one_way=1 rejected_partial=1 rejected_repeat=1 lazy_ro_nx=1 retry_fault=0x7 cr2_exact=1 rip_exact=1 frame_unchanged_zero=1 pte_frame_user_nx=1 rw_clear=1 tlb_fault=1 containment=1 sibling_after_fault=1\r\n"
+        } else {
+            b"NORTHSTAR_MMAP_PROTECTION_OK scenario=committed syscall=86 exact_region=1 one_way=1 rejected_partial=1 rejected_repeat=1 prewrite=1 rw_downgrade=1 invlpg=1 retry_fault=0x7 cr2_exact=1 rip_exact=1 frame_unchanged=1 pte_frame_user_nx=1 rw_clear=1 containment=1 sibling_after_fault=1\r\n"
+        });
+        exit_qemu(0x10);
+    }
+    serial_write(b"NORTHSTAR_MMAP_PROTECTION_FINAL_FAIL root_faulted=");
+    serial_write_byte(if root_faulted { b'1' } else { b'0' });
+    serial_write(b" sibling_exited=");
+    serial_write_byte(if sibling_exited { b'1' } else { b'0' });
+    serial_write(b" fault_record=");
+    serial_write_byte(if fault_record_valid { b'1' } else { b'0' });
+    serial_write(b" audit=");
+    serial_write_byte(if fault_audit && sibling_exit_audit {
+        b'1'
+    } else {
+        b'0'
+    });
+    serial_write(b" pte=");
+    serial_write_byte(if pte_valid { b'1' } else { b'0' });
+    serial_write(b" observations=");
+    serial_write_byte(if observations_valid { b'1' } else { b'0' });
+    serial_write(b" first_pte=");
+    serial_write_hex(first_entry);
+    serial_write(b" second_pte=");
+    serial_write_hex(second_entry);
+    serial_write(b" frame=");
+    serial_write_hex(physical_frame);
+    serial_write(b" content=");
+    serial_write_hex(word);
+    serial_write(b"\r\n");
+    exit_qemu(0x11)
+}
+
 #[cfg(all(
+    not(northstar_mmap_protection_test),
     not(northstar_timer_preemption_test),
     not(northstar_timer_preemption_profile),
     not(northstar_idle_task_test),

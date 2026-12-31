@@ -95,7 +95,25 @@ fn main() {
     let kernel_wx_test = env::var("NORTHSTAR_KERNEL_WX_TEST").ok().as_deref() == Some("1");
     let kernel_smep_test = env::var("NORTHSTAR_KERNEL_SMEP_TEST").ok().as_deref() == Some("1");
     let kernel_smap_test = env::var("NORTHSTAR_KERNEL_SMAP_TEST").ok().as_deref() == Some("1");
+    let mmap_protection_test =
+        env::var("NORTHSTAR_MMAP_PROTECTION_TEST").ok().as_deref() == Some("1");
+    if let Ok(value) = env::var("NORTHSTAR_MMAP_PROTECTION_TEST") {
+        if !matches!(value.as_str(), "0" | "1") {
+            panic!("NORTHSTAR_MMAP_PROTECTION_TEST must be 0 or 1");
+        }
+    }
+    let mmap_protection_scenario = if mmap_protection_test {
+        let scenario = env::var("NORTHSTAR_MMAP_PROTECTION_SCENARIO")
+            .unwrap_or_else(|_| "committed".to_string());
+        if !matches!(scenario.as_str(), "committed" | "lazy") {
+            panic!("NORTHSTAR_MMAP_PROTECTION_SCENARIO must be committed or lazy");
+        }
+        Some(scenario)
+    } else {
+        None
+    };
     let kernel_cpu_test = user_fault_test_mode
+        || mmap_protection_test
         || kernel_exception_test
         || kernel_double_fault_test
         || kernel_nmi_test
@@ -249,6 +267,7 @@ fn main() {
         || demand_paging_test
         || anonymous_reclaim_test
         || brk_test
+        || mmap_protection_test
         || e1000_test
         || pci_msi_test
         || ata_pio_test.is_some()
@@ -342,6 +361,7 @@ fn main() {
         demand_paging_test,
         anonymous_reclaim_test,
         brk_test,
+        mmap_protection_test,
         e1000_test,
         pci_msi_test,
         ata_pio_test.is_some(),
@@ -375,6 +395,8 @@ fn main() {
         "src/user_tasks_timer.S"
     } else if brk_test {
         "src/user_tasks_brk.S"
+    } else if mmap_protection_test {
+        "src/user_tasks_mmap_protection.S"
     } else if anonymous_reclaim_test {
         "src/user_tasks_anonymous_reclaim.S"
     } else {
@@ -461,6 +483,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NORTHSTAR_DEMAND_PAGING_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_ANON_RECLAIM_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_BRK_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_MMAP_PROTECTION_TEST");
+    println!("cargo:rerun-if-env-changed=NORTHSTAR_MMAP_PROTECTION_SCENARIO");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_E1000_TEST");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_E1000_TEST_SCENARIO");
     println!("cargo:rerun-if-env-changed=NORTHSTAR_PCI_MSI_TEST");
@@ -502,6 +526,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(northstar_demand_paging_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_anon_reclaim_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_brk_test)");
+    println!("cargo:rustc-check-cfg=cfg(northstar_mmap_protection_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_e1000_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_pci_msi_test)");
     println!("cargo:rustc-check-cfg=cfg(northstar_xhci_test_fault)");
@@ -590,6 +615,15 @@ fn main() {
     }
     if brk_test {
         println!("cargo:rustc-cfg=northstar_brk_test");
+    }
+    if mmap_protection_test {
+        println!("cargo:rustc-cfg=northstar_mmap_protection_test");
+        println!(
+            "cargo:rustc-env=NORTHSTAR_MMAP_PROTECTION_SCENARIO={}",
+            mmap_protection_scenario
+                .as_deref()
+                .expect("validated mmap protection scenario")
+        );
     }
     if e1000_test {
         println!("cargo:rustc-cfg=northstar_e1000_test");
