@@ -606,6 +606,54 @@ fn renames_nonempty_nested_directory_without_moving_its_subtree() {
 }
 
 #[test]
+fn moves_a_file_across_parent_directories_without_reallocating_its_chain() {
+    let mut disk = MemoryDisk::new();
+    let mut cache = SectorCache::new();
+    let mut volume = Volume::mount_cached(&mut disk, &mut cache).expect("mount");
+    let mut scratch = [0u8; 512];
+    volume
+        .create_directory(&mut disk, "SUBDIR", &mut scratch)
+        .expect("create source parent");
+    volume
+        .create_directory(&mut disk, "OTHER", &mut scratch)
+        .expect("create destination parent");
+    let mut file = volume
+        .create_file(&mut disk, "SUBDIR/MOVED.TXT")
+        .expect("create source file");
+    assert_eq!(
+        volume.write_file_at(&mut disk, &mut file, 0, b"cross parent move payload"),
+        Ok(25)
+    );
+    let original_cluster = file.start_cluster();
+
+    volume
+        .rename_file(&mut disk, "SUBDIR/MOVED.TXT", "OTHER/ARRIVED.TXT")
+        .expect("move file across parent directories");
+    assert_eq!(
+        volume.open_file(&mut disk, "SUBDIR/MOVED.TXT"),
+        Err(Error::FileNotFound)
+    );
+    let reopened = volume
+        .open_file(&mut disk, "OTHER/ARRIVED.TXT")
+        .expect("open moved file");
+    assert_eq!(reopened.start_cluster(), original_cluster);
+    let mut output = [0xa5; 32];
+    assert_eq!(
+        volume.read_file_at(&mut disk, reopened, 0, &mut output),
+        Ok(25)
+    );
+    assert_eq!(&output[..25], b"cross parent move payload");
+
+    volume
+        .create_directory(&mut disk, "SUBDIR/DIR", &mut scratch)
+        .expect("create directory source");
+    assert_eq!(
+        volume.rename_file(&mut disk, "SUBDIR/DIR", "OTHER/DIR"),
+        Err(Error::UnsupportedOperation)
+    );
+}
+
+#[test]
 fn truncates_and_appends_two_level_subdirectory_files_across_clusters() {
     let mut disk = MemoryDisk::new();
     let mut cache = SectorCache::new();

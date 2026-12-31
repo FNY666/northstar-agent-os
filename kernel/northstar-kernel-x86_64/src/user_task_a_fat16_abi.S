@@ -1020,6 +1020,45 @@ user_a_check_zero_chunk:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+    movl $38, %eax
+    leaq other_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $36, %eax
+    leaq subdir_renamed_child_path(%rip), %rdi
+    leaq other_arrived_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_renamed_child_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq other_arrived_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movl $11, %eax
+    movl $1, %edi
+    leaq user_buffer(%rip), %rsi
+    movl $subdir_text_len, %edx
+    int $0x80
+    cmpq $subdir_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq subdir_text(%rip), %rsi
+    movl $subdir_text_len, %ecx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movl $1, %edi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
 
     movq $1, %rax
     movq $81, %rdi
@@ -1211,8 +1250,9 @@ user_a_check_truncated_zero:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+    /* The child was moved to OTHER during the first boot. */
     movl $10, %eax
-    leaq subdir_renamed_child_path(%rip), %rdi
+    leaq other_arrived_path(%rip), %rdi
     int $0x80
     cmpq $1, %rax
     jne user_a_unexpected_return
@@ -1238,6 +1278,29 @@ user_a_check_truncated_zero:
     leaq subdir_moved_child_path(%rip), %rdi
     int $0x80
     cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq other_arrived_path(%rip), %rdi
+    int $0x80
+    cmpq $1, %rax
+    jne user_a_unexpected_return
+    movl $11, %eax
+    movl $1, %edi
+    leaq user_buffer(%rip), %rsi
+    movl $subdir_text_len, %edx
+    int $0x80
+    cmpq $subdir_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq subdir_text(%rip), %rsi
+    movl $subdir_text_len, %ecx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movl $1, %edi
+    int $0x80
+    testq %rax, %rax
     jne user_a_unexpected_return
     movq $1, %rax
     movq $82, %rdi
@@ -1436,6 +1499,10 @@ subdir_moved_child_path:
     .asciz "SUBDIR/MOVED/CHILD.TXT"
 subdir_renamed_child_path:
     .asciz "SUBDIR/RENAMED/CHILD.TXT"
+other_path:
+    .asciz "OTHER"
+other_arrived_path:
+    .asciz "OTHER/ARRIVED.TXT"
 subdir_lfn_path:
     .asciz "SUBDIR/Long LFN Filename.txt"
 subdir_lfn_reuse_path:

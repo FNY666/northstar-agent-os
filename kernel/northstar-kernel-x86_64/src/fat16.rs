@@ -885,7 +885,16 @@ impl Volume {
         let old_directory = self.resolve_parent_directory_io(device, cache, &old_parts)?;
         let new_directory = self.resolve_parent_directory_io(device, cache, &new_parts)?;
         if old_directory != new_directory {
-            return Err(Error::UnsupportedOperation);
+            return self.move_file_across_directories_io(
+                device,
+                cache,
+                old_name,
+                new_name,
+                old_directory,
+                new_directory,
+                old_path,
+                new_path,
+            );
         }
         let (_, _, directory_lba, directory_offset, attributes) =
             self.find_directory_entry_io(device, cache, old_directory, &old_name)?;
@@ -914,6 +923,72 @@ impl Volume {
         entry[..11].copy_from_slice(&new_name);
         self.write_checked_io(device, cache, directory_lba, &sector)?;
         Ok((new_name, directory_lba, directory_offset))
+    }
+
+    #[inline(never)]
+    fn move_file_across_directories_io<D: SectorDevice>(
+        &self,
+        device: &mut D,
+        cache: &mut SectorCache,
+        old_name: [u8; 11],
+        new_name: [u8; 11],
+        old_directory: Option<u16>,
+        new_directory: Option<u16>,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<([u8; 11], u32, u16), Error<D::Error>> {
+        if !long_name_component::<D::Error>(old_path)?.is_empty()
+            || !long_name_component::<D::Error>(new_path)?.is_empty()
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+        let (start_cluster, size, old_lba, old_offset, attributes) =
+            self.find_directory_entry_io(device, cache, old_directory, &old_name)?;
+        if attributes & 0x10 != 0 {
+            return Err(Error::UnsupportedOperation);
+        }
+        match self.find_directory_entry_io(device, cache, new_directory, &new_name) {
+            Ok(_) => return Err(Error::FileExists),
+            Err(Error::FileNotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let (new_lba, new_offset) = self.find_directory_slot_io(device, cache, new_directory)?;
+        let mut old_sector = [0u8; SECTOR_SIZE];
+        cache.read(self, device, old_lba, &mut old_sector)?;
+        let old_at = usize::from(old_offset);
+        if old_at > SECTOR_SIZE - 32
+            || !old_at.is_multiple_of(32)
+            || old_sector[old_at..old_at + 11] != old_name
+            || old_sector[old_at + 11] != attributes
+            || read_u16(&old_sector[old_at..], 26) != start_cluster
+            || read_u32(&old_sector[old_at..], 28) != size
+        {
+            return Err(Error::UnsupportedOperation);
+        }
+        let mut new_sector = [0u8; SECTOR_SIZE];
+        cache.read(self, device, new_lba, &mut new_sector)?;
+        let new_at = usize::from(new_offset);
+        if new_at > SECTOR_SIZE - 32
+            || !new_at.is_multiple_of(32)
+            || (new_sector[new_at] != 0 && new_sector[new_at] != 0xe5)
+        {
+            return Err(Error::FileExists);
+        }
+        let original_new = new_sector;
+        let mut moved_entry = [0u8; 32];
+        moved_entry.copy_from_slice(&old_sector[old_at..old_at + 32]);
+        moved_entry[..11].copy_from_slice(&new_name);
+        new_sector[new_at..new_at + 32].copy_from_slice(&moved_entry);
+        self.write_checked_io(device, cache, new_lba, &new_sector)?;
+
+        let mut deleted_sector = old_sector;
+        mark_lfn_prefix(&mut deleted_sector, old_at);
+        deleted_sector[old_at] = 0xe5;
+        if let Err(error) = self.write_checked_io(device, cache, old_lba, &deleted_sector) {
+            let _ = self.write_checked_io(device, cache, new_lba, &original_new);
+            return Err(error);
+        }
+        Ok((new_name, new_lba, new_offset))
     }
 
     #[inline(never)]
