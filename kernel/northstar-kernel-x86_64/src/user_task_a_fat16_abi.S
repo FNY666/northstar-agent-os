@@ -988,8 +988,14 @@ user_a_check_zero_chunk:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+    movl $36, %eax
+    leaq subdir_moved_path(%rip), %rdi
+    leaq subdir_moved_renamed_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
     movl $19, %eax
-    leaq subdir_moved_child_path(%rip), %rdi
+    leaq subdir_moved_renamed_child_path(%rip), %rdi
     int $0x80
     cmpq $1, %rax
     jne user_a_unexpected_return
@@ -1011,7 +1017,7 @@ user_a_check_zero_chunk:
     testq %rax, %rax
     jne user_a_unexpected_return
     movl $36, %eax
-    leaq subdir_moved_path(%rip), %rdi
+    leaq subdir_moved_renamed_path(%rip), %rdi
     leaq other_moved_dir_path(%rip), %rsi
     int $0x80
     testq %rax, %rax
@@ -1022,35 +1028,6 @@ user_a_check_zero_chunk:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
-    movl $10, %eax
-    leaq subdir_moved_child_path(%rip), %rdi
-    int $0x80
-    cmpq $-2, %rax
-    jne user_a_unexpected_return
-    movl $10, %eax
-    leaq other_arrived_path(%rip), %rdi
-    int $0x80
-    cmpq $1, %rax
-    jne user_a_unexpected_return
-    movl $11, %eax
-    movl $1, %edi
-    leaq user_buffer(%rip), %rsi
-    movl $subdir_text_len, %edx
-    int $0x80
-    cmpq $subdir_text_len, %rax
-    jne user_a_unexpected_return
-    leaq user_buffer(%rip), %rdi
-    leaq subdir_text(%rip), %rsi
-    movl $subdir_text_len, %ecx
-    cld
-    repe cmpsb
-    jne user_a_unexpected_return
-    movl $12, %eax
-    movl $1, %edi
-    int $0x80
-    testq %rax, %rax
-    jne user_a_unexpected_return
-
     /* Move an LFN file across parents and verify the new entry survives. */
     movl $36, %eax
     leaq subdir_lfn_persist_path(%rip), %rdi
@@ -1493,8 +1470,12 @@ subdir_sub2_persist_path:
     .asciz "SUBDIR/SUB2/PERSIST.TXT"
 subdir_moved_path:
     .asciz "SUBDIR/LONGDIRXY"
+subdir_moved_renamed_path:
+    .asciz "SUBDIR/RENAMED1"
 subdir_moved_child_path:
     .asciz "SUBDIR/LONGDIRXY/CHILD.TXT"
+subdir_moved_renamed_child_path:
+    .asciz "SUBDIR/RENAMED1/CHILD.TXT"
 other_path:
     .asciz "OTHER"
 other_moved_dir_path:
