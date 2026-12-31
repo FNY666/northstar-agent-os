@@ -611,6 +611,22 @@ fn truncates_and_appends_two_level_subdirectory_files_across_clusters() {
     );
     assert_eq!(&readback[..17], &first[..17]);
     assert!(readback[17..].iter().all(|byte| *byte == 0));
+    let remounted = mounted(&mut disk);
+    let mut remounted_scratch = [0u8; 512];
+    remounted
+        .delete_file(
+            &mut disk,
+            "SUBDIR/SUB2/APPEND.TXT",
+            Some(&mut remounted_scratch),
+        )
+        .expect("delete remounted truncated file");
+    assert_eq!(
+        remounted.open_file(&mut disk, "SUBDIR/SUB2/APPEND.TXT"),
+        Err(Error::FileNotFound)
+    );
+    remounted
+        .create_file(&mut disk, "SUBDIR/SUB2/APPEND.TXT")
+        .expect("reuse clusters after remounted delete");
 }
 
 #[test]
