@@ -24,10 +24,14 @@ user_entry:
     int $0x80
     cmpq $-2, %rax
     jne process_test_fail
+    testq %rdx, %rdx
+    jne process_test_fail
     movq $14, %rax
     movq $99, %rdi
     int $0x80
     cmpq $-3, %rax
+    jne process_test_fail
+    testq %rdx, %rdx
     jne process_test_fail
 
     /* 129 bytes exceeds the exact argument block limit of 128. */
@@ -116,6 +120,8 @@ user_entry:
     movq $4, %rdi
     int $0x80
     cmpq $28, %rax
+    jne process_test_fail
+    cmpq $4, %rdx
     jne process_test_fail
     movq $14, %rax
     movq $5, %rdi

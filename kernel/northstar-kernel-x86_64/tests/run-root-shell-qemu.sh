@@ -552,8 +552,27 @@ try:
     send(b"run CHILD.ELF\r")
     cursor = wait_for(b"CHILD: disk ELF ran under CPL3; returning to shell.", cursor)
     cursor = wait_for(b"child exit code: 23", cursor)
-    wait_for(b"northstar# ", cursor)
-    print("NORTHSTAR_SERIAL_SHELL=1: serial keyboard input, help/list, FAT16 child execution and prompt return passed")
+    cursor = wait_for(b"northstar# ", cursor)
+
+    audit_reaps = 1
+    audit_full = False
+    for _attempt in range(100):
+        before = len(output)
+        send(b"run CHILD.ELF\r")
+        cursor = wait_for(b"northstar# ", cursor, seconds=15)
+        cycle = bytes(output[before:cursor])
+        if b"error: audit capacity full; child could not be reaped" in cycle:
+            if b"child exit code:" in cycle:
+                raise RuntimeError("audit failure was also printed as a child exit code")
+            audit_full = True
+            break
+        if b"child exit code: 23" not in cycle or b"NORTHSTAR_PROCESS_REAPED" not in cycle:
+            raise RuntimeError(f"child wait failed without an explicit audit-capacity error: {cycle[-900:]!r}")
+        audit_reaps += 1
+    if not audit_full or not 1 <= audit_reaps < 100:
+        raise RuntimeError(f"audit capacity behavior not reached/observed: successful reaps={audit_reaps}")
+    print(f"Serial shell audit exhaustion: {audit_reaps} child reaps, then clear fail-closed error; no false exit status")
+    print("NORTHSTAR_SERIAL_SHELL=1: serial input, help/list, child reaping and audit-capacity handling passed")
 except Exception:
     print("Serial shell transcript before failure:", repr(bytes(output[-4000:])), file=sys.stderr)
     raise

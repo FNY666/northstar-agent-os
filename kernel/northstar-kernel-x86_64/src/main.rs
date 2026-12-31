@@ -5632,6 +5632,7 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
         SYS_PROCESS_WAIT => {
             if frame.rdi >> 32 != 0 {
                 frame.rax = ABI_INVALID_ARGUMENT as u64;
+                frame.rdx = 0;
                 return frame as *mut TrapFrame;
             }
             let child_raw = frame.rdi as u32;
@@ -5670,6 +5671,7 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                             });
                     let Some(child_index) = child_index else {
                         frame.rax = ABI_INVALID_STATE as u64;
+                        frame.rdx = 0;
                         return frame as *mut TrapFrame;
                     };
                     let mut child_runtime = unsafe { addr_of!(RUNTIME_TASKS[child_index]).read() };
@@ -5710,18 +5712,22 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                     serial_write_u32(released_frames as u32);
                     serial_write(b" cr3_cleared=1 fd_table_cleared=1\r\n");
                     frame.rax = exit_code as i64 as u64;
+                    frame.rdx = child_raw as u64;
                     frame as *mut TrapFrame
                 }
                 Some(Err(error)) => {
                     frame.rax = syscall_error(error) as u64;
+                    frame.rdx = 0;
                     frame as *mut TrapFrame
                 }
                 None => {
                     frame.rax = ABI_TASK_NOT_FOUND as u64;
+                    frame.rdx = 0;
                     frame as *mut TrapFrame
                 }
                 Some(Ok(_)) => {
                     frame.rax = ABI_INVALID_STATE as u64;
+                    frame.rdx = 0;
                     frame as *mut TrapFrame
                 }
             }

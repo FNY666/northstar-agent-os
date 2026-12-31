@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+QEMU=${QEMU:-qemu-system-x86_64}
 BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-stack-e820-map.XXXXXX")
 trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
 
@@ -41,7 +42,7 @@ while IFS=' ' read -r name expected; do
     expected_status=35
   fi
   set +e
-  timeout 8s qemu-system-x86_64 \
+  timeout 8s "$QEMU" \
     -machine pc,accel=tcg \
     -m 32M \
     -display none \
