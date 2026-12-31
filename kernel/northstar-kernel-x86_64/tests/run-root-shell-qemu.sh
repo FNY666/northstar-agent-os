@@ -1,8 +1,9 @@
 #!/bin/sh
 set -eu
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/northstar-root-shell.XXXXXX")
 QEMU=${QEMU:-qemu-system-x86_64}
+export QEMU
 trap 'rm -rf "$BUILD_DIR"' EXIT HUP INT TERM
 for tool in "$QEMU" timeout python3; do
   command -v "$tool" >/dev/null 2>&1 || {
@@ -499,7 +500,7 @@ if benchmark_path:
 PY
 
 NORTHSTAR_SERIAL_SHELL=1 NORTHSTAR_KERNEL_BUILD_DIR="$BUILD_DIR/serial-shell-build" \
-  QEMU="$QEMU" python3 - "$ROOT/run-qemu.sh" "$QEMU" <<'PY'
+  python3 - "$ROOT/run-qemu.sh" "$QEMU" <<'PY'
 import os
 import pty
 import select
