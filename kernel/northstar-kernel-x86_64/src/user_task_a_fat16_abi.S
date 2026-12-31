@@ -115,6 +115,23 @@ user_a_lfn_open_check:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
+
+    /* Create a real LFN directory from CPL3 and reject duplicate creation. */
+    movl $38, %eax
+    leaq subdir_lfn_directory_path(%rip), %rdi
+    int $0x80
+    cmpq $0, %rax
+    je user_a_lfn_directory_first_boot
+    cmpq $-17, %rax
+    jne user_a_unexpected_return
+    jmp user_a_lfn_directory_done
+user_a_lfn_directory_first_boot:
+    movl $38, %eax
+    leaq subdir_lfn_directory_path(%rip), %rdi
+    int $0x80
+    cmpq $-17, %rax
+    jne user_a_unexpected_return
+user_a_lfn_directory_done:
     /* Invalid user path and malformed/missing names must return bounded errno. */
     movq $10, %rax
     movabsq $0x40002000, %rdi
@@ -1494,6 +1511,8 @@ subdir_lfn_reuse_path:
     .asciz "SUBDIR/Reused LFN File.bin"
 subdir_lfn_persist_path:
     .asciz "SUBDIR/Persisted LFN File.txt"
+subdir_lfn_directory_path:
+    .asciz "LFN Directory"
 lfn_path:
     .asciz "LFN_SAMPLE_FILE.TXT"
 lfn_alias_path:
