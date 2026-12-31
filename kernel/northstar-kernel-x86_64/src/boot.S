@@ -228,6 +228,13 @@ gdt_tss_low:
 gdt_tss_high:
     .quad 0
 gdt_end:
+
+/*
+ * Real-mode DS has a 64 KiB limit. Keep the GDTR pseudo-descriptor in the
+ * early boot text window; the writable GDT itself stays in .data.boot_gdt.
+ */
+.section .text.boot,"ax",@progbits
+.align 8
 gdt_descriptor:
     .word gdt_end - gdt_start - 1
     .long gdt_start

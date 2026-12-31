@@ -20,6 +20,8 @@ user_entry:
     je .Lprepare_de
     cmpq $9, %r12
     je .Lprepare_bp
+    cmpq $10, %r12
+    je .Lprepare_ac
 .Lunexpected_task:
     movq $3, %rax
     movq $99, %rdi
@@ -85,7 +87,21 @@ user_entry:
     int3
 .Lint3_resume:
     jmp .Lunexpected_task
+
+.Lprepare_ac:
+    leaq .Lac_faulting_misaligned_qword_load(%rip), %rsi
+    leaq .Lac_unaligned_value(%rip), %rdx
+    movq $1, %rax
+    movq $31, %rdi
+    int $0x80
+.Lac_faulting_misaligned_qword_load:
+    movq .Lac_unaligned_value(%rip), %rax
+    jmp .Lunexpected_task
 .size user_entry, .-user_entry
 .section .data.fault_probe,"aw",@progbits
 .align 8
 .quad 0
+.align 8
+.byte 0
+.Lac_unaligned_value:
+.quad 0x414c49474e454431

@@ -88,10 +88,21 @@ NORTHSTAR_USER_FAULT task=9 cpl=3 vector=3 error=0x0000000000000000 cr2=0x000000
 NORTHSTAR_FRAME_RECLAIM_OK task=9 frames=9 restored=1 zeroed=1
 NORTHSTAR_USER_FAULT_RESOURCES_CLEARED task=9 frames=9 zero=1 fpu_state=zero
 NORTHSTAR_USER_FAULT_REAPED task=9 vector=3 error=0x0000000000000000 cr2=0x0000000000000000 mailbox=empty resources=cleared rip=
+NORTHSTAR_FAULT_CHILD_SLOT_REUSED old=9 new=10 slot=2
 NORTHSTAR_FAULT_SIBLING_CONTINUED task=3 stage=after_bp cpl=3
+NORTHSTAR_ALIGNMENT_CHECK_TEST_READY task=10 vector=17 cr0_am=1 initial_rflags_ac=1 probe=misaligned_qword
+NORTHSTAR_FAULT_CHILD_ARMED task=10 expected_vector=17 cpl=3
+NORTHSTAR_ALIGNMENT_CHECK_PROBE task=10 address=
+NORTHSTAR_USER_ALIGNMENT_CHECK_FRAME_VERIFIED task=10 vector=17 error=0 saved_rflags_ac=1 cr0_am=1 data_address=
+NORTHSTAR_USER_FAULT_RIP_VERIFIED task=10 vector=17
+NORTHSTAR_USER_FAULT task=10 cpl=3 vector=17 error=0x0000000000000000 cr2=0x0000000000000000 disposition=contained rip=
+NORTHSTAR_FRAME_RECLAIM_OK task=10 frames=9 restored=1 zeroed=1
+NORTHSTAR_USER_FAULT_RESOURCES_CLEARED task=10 frames=9 zero=1 fpu_state=zero
+NORTHSTAR_USER_FAULT_REAPED task=10 vector=17 error=0x0000000000000000 cr2=0x0000000000000000 mailbox=empty resources=cleared rip=
+NORTHSTAR_FAULT_SIBLING_CONTINUED task=3 stage=after_ac cpl=3
 NORTHSTAR_FAULT_SIBLING_CONTINUED task=2 stage=after_sync_exceptions cpl=3
-NORTHSTAR_USER_FAULT_ISOLATION_EVIDENCE vectors=6,14,13,14,0,3 faulted=6 reaped=6 siblings=2 continued_cpl3=1 root=running mailbox_pending_then_cleared=1 slot_reused=5 stack_guard=present_absent_present
-NORTHSTAR_USER_FAULT_ISOLATION_OK idt=real normalized_frames=1 cpl3_containment=1 sibling_survival=1 mailbox_cleanup=1 resource_reap=1 sync_rip_exact=1 stack_guard=present_absent_present'
+NORTHSTAR_USER_FAULT_ISOLATION_EVIDENCE vectors=6,14,13,14,0,3,17 faulted=7 reaped=7 siblings=2 continued_cpl3=1 root=running mailbox_pending_then_cleared=1 slot_reused=6 stack_guard=present_absent_present alignment_check=am_ac_misaligned_load
+NORTHSTAR_USER_FAULT_ISOLATION_OK idt=real normalized_frames=1 cpl3_containment=1 sibling_survival=1 mailbox_cleanup=1 resource_reap=1 sync_rip_exact=1 stack_guard=present_absent_present alignment_check=verified'
 last_line=0
 printf '%s\n' "$required_markers" | while IFS= read -r marker; do
   if ! grep -Fq "$marker" "$SERIAL"; then
@@ -141,10 +152,16 @@ check_exact_rip() {
 }
 check_exact_rip 8 0 faulting_divide_instruction
 check_exact_rip 9 3 post_int3_resume_address
+check_exact_rip 10 17 faulting_misaligned_qword_load
+alignment_probe=$(grep -F 'NORTHSTAR_ALIGNMENT_CHECK_PROBE task=10 address=' "$SERIAL")
+if ! printf '%s\n' "$alignment_probe" | grep -Eq 'address=0x[0-9a-fA-F]+ modulo8=1 saved_rflags_ac=1'; then
+  echo "#AC probe did not report a valid misaligned address with saved AC: $alignment_probe" >&2
+  exit 1
+fi
 for evidence in NORTHSTAR_USER_FAULT_REAPED NORTHSTAR_USER_FAULT_RESOURCES_CLEARED; do
   count=$(grep -F -c "$evidence task=" "$SERIAL" || true)
-  if [ "$count" -ne 6 ]; then
-    echo "expected six $evidence records; got $count" >&2
+  if [ "$count" -ne 7 ]; then
+    echo "expected seven $evidence records; got $count" >&2
     exit 1
   fi
 done
@@ -152,4 +169,4 @@ if grep -Fq 'NORTHSTAR_KERNEL_FAIL' "$SERIAL" || grep -Fq 'NORTHSTAR_KERNEL_PANI
   echo "kernel reported a fault-isolation invariant failure" >&2
   exit 1
 fi
-echo "QEMU CPL3 #UD/#PF/#GP/#DE/#BP and stack-guard containment, exact #DE/#BP RIPs, sibling survival, and six fault-task reaps passed"
+echo "QEMU CPL3 #UD/#PF/#GP/#DE/#BP/#AC and stack-guard containment, exact #DE/#BP/#AC RIPs, sibling survival, and seven fault-task reaps passed"

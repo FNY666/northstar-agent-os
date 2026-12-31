@@ -23,7 +23,7 @@ use northstar_kernel_core::{
 #[cfg(not(any(northstar_timer_preemption_test, northstar_timer_preemption_profile)))]
 use northstar_kernel_core::{Operation, Outcome};
 mod trap_frame;
-use trap_frame::{normalized_error_slot_valid, user_exception_is_contained, TrapFrame};
+use trap_frame::{normalized_error_slot_valid, user_exception_is_contained_at_cpl, TrapFrame};
 #[cfg(not(northstar_e1000_test))]
 mod acpi;
 #[cfg(all(northstar_fat16_boot, not(northstar_e1000_test)))]
@@ -208,6 +208,12 @@ const IDT_DOUBLE_FAULT_VECTOR: u64 = 8;
 const IDT_MACHINE_CHECK_VECTOR: u64 = 18;
 const IDT_GENERAL_PROTECTION_VECTOR: u64 = 13;
 const IDT_PAGE_FAULT_VECTOR: u64 = 14;
+#[cfg(northstar_user_fault_test)]
+const IDT_ALIGNMENT_CHECK_VECTOR: u64 = 17;
+#[cfg(northstar_user_fault_test)]
+const CR0_ALIGNMENT_MASK: u64 = 1 << 18;
+#[cfg(northstar_user_fault_test)]
+const RFLAGS_ALIGNMENT_MASK: u64 = 1 << 18;
 const PIT_INPUT_HZ: u32 = 1_193_182;
 const PIT_TARGET_HZ: u32 = 100;
 #[cfg(not(northstar_e1000_test))]
@@ -8318,11 +8324,12 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
                 serial_write_hex(fault.fault_address);
                 serial_write(b" layout=present_absent_present resources_reaped=1\r\n");
             }
-            if matches!(retired_id.get(), 8 | 9) {
-                let expected_vector = if retired_id.get() == 8 {
-                    IDT_DIVIDE_ERROR_VECTOR
-                } else {
-                    IDT_BREAKPOINT_VECTOR
+            if matches!(retired_id.get(), 8 | 9 | 10) {
+                let expected_vector = match retired_id.get() {
+                    8 => IDT_DIVIDE_ERROR_VECTOR,
+                    9 => IDT_BREAKPOINT_VECTOR,
+                    10 => IDT_ALIGNMENT_CHECK_VECTOR,
+                    _ => unreachable!(),
                 };
                 if fault.vector != expected_vector
                     || fault.error_code != 0
@@ -8400,7 +8407,7 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
             serial_write(b" identity=monotonic\r\n");
         }
         #[cfg(northstar_user_fault_test)]
-        if matches!(retired_id.get(), 4 | 5 | 6 | 7 | 8) {
+        if matches!(retired_id.get(), 4 | 5 | 6 | 7 | 8 | 9) {
             let replacement =
                 match create_process_child(kernel, Some((&runtime.owned_frames, retired_id.get())))
                 {
@@ -8542,6 +8549,37 @@ fn install_e1000_test_idt(irq_line: u8) {
 unsafe fn make_initial_frame(index: usize, user_rip: u64) -> *mut TrapFrame {
     unsafe {
         let runtime = runtime_task(index);
+        #[cfg(northstar_user_fault_test)]
+        let initial_rflags = if runtime.dynamic_child && runtime.task_id.get() == 10 {
+            let original_cr0: u64;
+            asm!(
+                "mov {}, cr0",
+                out(reg) original_cr0,
+                options(nomem, nostack, preserves_flags)
+            );
+            let requested_cr0 = original_cr0 | CR0_ALIGNMENT_MASK;
+            asm!(
+                "mov cr0, {}",
+                in(reg) requested_cr0,
+                options(nomem, nostack, preserves_flags)
+            );
+            let enabled_cr0: u64;
+            asm!(
+                "mov {}, cr0",
+                out(reg) enabled_cr0,
+                options(nomem, nostack, preserves_flags)
+            );
+            if enabled_cr0 & CR0_ALIGNMENT_MASK == 0 {
+                serial_write(b"NORTHSTAR_KERNEL_FAIL alignment_check_cr0_am_readback\r\n");
+                exit_qemu(0x11);
+            }
+            serial_write(b"NORTHSTAR_ALIGNMENT_CHECK_TEST_READY task=10 vector=17 cr0_am=1 initial_rflags_ac=1 probe=misaligned_qword\r\n");
+            0x202 | RFLAGS_ALIGNMENT_MASK
+        } else {
+            0x202
+        };
+        #[cfg(not(northstar_user_fault_test))]
+        let initial_rflags = 0x202;
         let stack_top = kernel_stack_for_task(index) as *mut u8;
         let frame = stack_top.sub(size_of::<TrapFrame>()).cast::<TrapFrame>();
         frame.write(TrapFrame {
@@ -8568,7 +8606,7 @@ unsafe fn make_initial_frame(index: usize, user_rip: u64) -> *mut TrapFrame {
             error_code: 0,
             rip: user_rip,
             cs: USER_CODE_SELECTOR,
-            rflags: 0x202, // reserved bit + IF; IOPL=0 and DF=0
+            rflags: initial_rflags, // reserved bit + IF; only the #AC probe has AC set
             rsp: USER_STACK_TOP - 8,
             ss: USER_DATA_SELECTOR,
         });
@@ -9198,6 +9236,7 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
                 7 => IDT_PAGE_FAULT_VECTOR as u32,
                 8 => IDT_DIVIDE_ERROR_VECTOR as u32,
                 9 => IDT_BREAKPOINT_VECTOR as u32,
+                10 => IDT_ALIGNMENT_CHECK_VECTOR as u32,
                 _ => u32::MAX,
             };
             let pending = {
@@ -9247,7 +9286,7 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
             0
         }
         #[cfg(northstar_user_fault_test)]
-        (2, 31) if matches!(current_id(), 8 | 9) => 0,
+        (2, 31) if matches!(current_id(), 8 | 9 | 10) => 0,
         #[cfg(northstar_user_fault_test)]
         (0, 34) => record_fault_sibling_progress(2, 1, 1, b"after_ud"),
         #[cfg(northstar_user_fault_test)]
@@ -9259,12 +9298,13 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         #[cfg(northstar_user_fault_test)]
         (1, 38) => record_fault_sibling_progress(3, 7, 16, b"after_gp"),
         #[cfg(northstar_user_fault_test)]
-        (1, 41..=43) => {
+        (1, 41..=44) => {
             let task_id = current_id();
             let (required_reaps, required_fault_mask, progress_bit, stage) = match marker {
                 41 => (4, 7, 64, b"after_guard" as &[u8]),
                 42 => (5, 15, 128, b"after_de" as &[u8]),
                 43 => (6, 31, 256, b"after_bp" as &[u8]),
+                44 => (7, 63, 512, b"after_ac" as &[u8]),
                 _ => unreachable!(),
             };
             let reaps = unsafe { addr_of!(OBSERVED_USER_FAULT_REAPS).read() };
@@ -9287,11 +9327,11 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
         #[cfg(northstar_user_fault_test)]
         (0, 40) => {
             let ready = unsafe {
-                addr_of!(OBSERVED_USER_FAULT_REAPS).read() == 6
-                    && addr_of!(OBSERVED_FAULT_CHILD_SPAWNS).read() == 6
-                    && addr_of!(OBSERVED_FAULT_RESOURCES_CLEARED).read() == 6
-                    && addr_of!(OBSERVED_USER_FAULT_VECTOR_MASK).read() == 31
-                    && addr_of!(OBSERVED_FAULT_SIBLING_MASK).read() & 0x1df == 0x1df
+                addr_of!(OBSERVED_USER_FAULT_REAPS).read() == 7
+                    && addr_of!(OBSERVED_FAULT_CHILD_SPAWNS).read() == 7
+                    && addr_of!(OBSERVED_FAULT_RESOURCES_CLEARED).read() == 7
+                    && addr_of!(OBSERVED_USER_FAULT_VECTOR_MASK).read() == 63
+                    && addr_of!(OBSERVED_FAULT_SIBLING_MASK).read() & 0x3df == 0x3df
                     && addr_of!(OBSERVED_STACK_GUARD_LAYOUT_VALIDATED).read()
                     && addr_of!(OBSERVED_STACK_GUARD_FAULT_REAPED).read()
             };
@@ -9314,7 +9354,7 @@ fn emit_marker(task_index: usize, marker: u64) -> i64 {
                 });
                 serial_write(b"\r\n");
                 0
-            } else if record_fault_sibling_progress(2, 31, 32, b"after_sync_exceptions") == 0 {
+            } else if record_fault_sibling_progress(2, 63, 32, b"after_sync_exceptions") == 0 {
                 1
             } else {
                 -1
@@ -9888,15 +9928,28 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
     match frame.rax {
         SYS_REPORT => {
             #[cfg(northstar_user_fault_test)]
-            if frame.rdi == 31 && matches!(task_id, 8 | 9) {
+            if frame.rdi == 31 && matches!(task_id, 8 | 9 | 10) {
                 let expected_rip = unsafe { addr_of!(OBSERVED_FAULT_EXPECTED_RIP).read() };
-                if frame.rsi == 0 || expected_rip != 0 {
+                if frame.rsi == 0
+                    || expected_rip != 0
+                    || (task_id == 10
+                        && (frame.rflags & RFLAGS_ALIGNMENT_MASK == 0
+                            || frame.rdx & 7 != 1
+                            || frame.rdx < USER_BASE
+                            || frame.rdx >= USER_HEAP_START))
+                {
                     serial_write(b"NORTHSTAR_KERNEL_FAIL sync_exception_expected_rip_state task=");
                     serial_write_u32(task_id);
                     serial_write(b"\r\n");
                     exit_qemu(0x11);
                 }
                 unsafe { addr_of_mut!(OBSERVED_FAULT_EXPECTED_RIP).write(frame.rsi) };
+                if task_id == 10 {
+                    unsafe { addr_of_mut!(OBSERVED_ALIGNMENT_CHECK_ADDRESS).write(frame.rdx) };
+                    serial_write(b"NORTHSTAR_ALIGNMENT_CHECK_PROBE task=10 address=");
+                    serial_write_hex(frame.rdx);
+                    serial_write(b" modulo8=1 saved_rflags_ac=1\r\n");
+                }
             }
             frame.rax = emit_marker(index, frame.rdi) as u64;
             frame as *mut TrapFrame
@@ -11416,7 +11469,7 @@ fn os_root_tcp_stream_authorized(index: usize, task_id: u32) -> bool {
 
 fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
     let task_id = current_id();
-    if !user_exception_is_contained(frame.vector) {
+    if !user_exception_is_contained_at_cpl(frame.vector, 3) {
         serial_write(b"NORTHSTAR_KERNEL_EXCEPTION invalid_user_fault_dispatch vector=");
         serial_write_u32(frame.vector as u32);
         serial_write(b"\r\n");
@@ -11486,6 +11539,62 @@ fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
         } else {
             b" semantics=post_int3_resume_address\r\n"
         });
+    }
+    #[cfg(northstar_user_fault_test)]
+    if task_id == 10 {
+        let expected_rip = unsafe { addr_of!(OBSERVED_FAULT_EXPECTED_RIP).read() };
+        let expected_address = unsafe { addr_of!(OBSERVED_ALIGNMENT_CHECK_ADDRESS).read() };
+        let cr0: u64;
+        unsafe {
+            asm!(
+                "mov {}, cr0",
+                out(reg) cr0,
+                options(nomem, nostack, preserves_flags)
+            )
+        };
+        if frame.vector != IDT_ALIGNMENT_CHECK_VECTOR
+            || frame.error_code != 0
+            || address != 0
+            || frame.rflags & RFLAGS_ALIGNMENT_MASK == 0
+            || cr0 & CR0_ALIGNMENT_MASK == 0
+            || expected_rip == 0
+            || frame.rip != expected_rip
+            || expected_address == 0
+            || expected_address & 7 != 1
+        {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL alignment_check_frame_mismatch task=10 vector=");
+            serial_write_u32(frame.vector as u32);
+            serial_write(b" error=");
+            serial_write_hex(frame.error_code);
+            serial_write(b" saved_rflags=");
+            serial_write_hex(frame.rflags);
+            serial_write(b" cr0=");
+            serial_write_hex(cr0);
+            serial_write(b" data_address=");
+            serial_write_hex(expected_address);
+            serial_write(b" rip=");
+            serial_write_hex(frame.rip);
+            serial_write(b" expected_rip=");
+            serial_write_hex(expected_rip);
+            serial_write(b" cr2=");
+            serial_write_hex(address);
+            serial_write(b"\r\n");
+            exit_qemu(0x11);
+        }
+        unsafe {
+            addr_of_mut!(OBSERVED_FAULT_EXPECTED_RIP).write(0);
+            addr_of_mut!(OBSERVED_ALIGNMENT_CHECK_ADDRESS).write(0);
+        }
+        serial_write(b"NORTHSTAR_USER_ALIGNMENT_CHECK_FRAME_VERIFIED task=10 vector=17 error=0 saved_rflags_ac=1 cr0_am=1 data_address=");
+        serial_write_hex(expected_address);
+        serial_write(b" rip=");
+        serial_write_hex(frame.rip);
+        serial_write(b" cr2=not_applicable\r\n");
+        serial_write(b"NORTHSTAR_USER_FAULT_RIP_VERIFIED task=10 vector=17 saved_rip=");
+        serial_write_hex(frame.rip);
+        serial_write(b" expected_rip=");
+        serial_write_hex(expected_rip);
+        serial_write(b" semantics=faulting_misaligned_qword_load\r\n");
     }
     #[cfg(northstar_elf_page_permissions_test)]
     if task_id == 2 {
@@ -11586,6 +11695,7 @@ fn handle_user_fault(frame: &mut TrapFrame) -> *mut TrapFrame {
             6 => 1,
             13 => 2,
             14 => 4,
+            17 => 32,
             _ => 0,
         };
         addr_of_mut!(OBSERVED_USER_FAULT_VECTOR_MASK)
@@ -11900,11 +12010,9 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
             handle_keyboard_interrupt();
             frame_ptr
         }
-        IDT_DIVIDE_ERROR_VECTOR
-        | IDT_BREAKPOINT_VECTOR
-        | IDT_PAGE_FAULT_VECTOR
-        | IDT_GENERAL_PROTECTION_VECTOR
-        | IDT_INVALID_OPCODE_VECTOR => handle_user_fault(frame),
+        vector if user_exception_is_contained_at_cpl(vector, (cs & 3) as u8) => {
+            handle_user_fault(frame)
+        }
         vector => {
             serial_write(b"NORTHSTAR_USER_EXCEPTION_UNSUPPORTED cpl=3 task=");
             serial_write_u32(current_id());
@@ -12000,7 +12108,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
     let task_a = kernel.task_record(tasks[0].task_id);
     let task_b = kernel.task_record(tasks[1].task_id);
     let root = kernel.task_record(ROOT_TASK_ID);
-    let all_children_reaped = [4, 5, 6, 7, 8, 9]
+    let all_children_reaped = [4, 5, 6, 7, 8, 9, 10]
         .into_iter()
         .all(|task_id| kernel.lookup_task_id(task_id).is_none());
     let fault_audit_count = (0..kernel.audit_count())
@@ -12009,7 +12117,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
             record.operation == Operation::FaultSelf
                 && record
                     .actor_task
-                    .is_some_and(|task| matches!(task.get(), 4..=9))
+                    .is_some_and(|task| matches!(task.get(), 4..=10))
                 && record.outcome == Outcome::Success
         })
         .count();
@@ -12020,7 +12128,7 @@ extern "C" fn kernel_schedule_finished() -> ! {
                 && record.actor_task == Some(ROOT_TASK_ID)
                 && record
                     .target_task
-                    .is_some_and(|task| matches!(task.get(), 4..=9))
+                    .is_some_and(|task| matches!(task.get(), 4..=10))
                 && record.outcome == Outcome::Success
         })
         .count();
@@ -12028,13 +12136,13 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && task_b.is_some_and(|task| task.state == TaskState::Exited)
         && root.is_some_and(|task| task.state == TaskState::Running)
         && all_children_reaped
-        && fault_audit_count == 6
-        && reap_audit_count == 6
-        && unsafe { addr_of!(OBSERVED_USER_FAULT_VECTOR_MASK).read() == 31 }
-        && unsafe { addr_of!(OBSERVED_USER_FAULT_REAPS).read() == 6 }
-        && unsafe { addr_of!(OBSERVED_FAULT_RESOURCES_CLEARED).read() == 6 }
-        && unsafe { addr_of!(OBSERVED_FAULT_CHILD_SPAWNS).read() == 6 }
-        && unsafe { addr_of!(OBSERVED_FAULT_SIBLING_MASK).read() == 0x1ff }
+        && fault_audit_count == 7
+        && reap_audit_count == 7
+        && unsafe { addr_of!(OBSERVED_USER_FAULT_VECTOR_MASK).read() == 63 }
+        && unsafe { addr_of!(OBSERVED_USER_FAULT_REAPS).read() == 7 }
+        && unsafe { addr_of!(OBSERVED_FAULT_RESOURCES_CLEARED).read() == 7 }
+        && unsafe { addr_of!(OBSERVED_FAULT_CHILD_SPAWNS).read() == 7 }
+        && unsafe { addr_of!(OBSERVED_FAULT_SIBLING_MASK).read() == 0x3ff }
         && unsafe { addr_of!(OBSERVED_FAULT_CHILD_MAILBOX_PENDING).read() }
         && unsafe { addr_of!(OBSERVED_FAULT_MAILBOX_CLEARED).read() }
         && unsafe { addr_of!(OBSERVED_STACK_GUARD_LAYOUT_VALIDATED).read() }
@@ -12042,8 +12150,8 @@ extern "C" fn kernel_schedule_finished() -> ! {
         && unsafe { addr_of!(OBSERVED_RING3_MASK).read() == 3 }
         && unsafe { addr_of!(OBSERVED_SWITCHES).read() >= 8 };
     if all_observed {
-        serial_write(b"NORTHSTAR_USER_FAULT_ISOLATION_EVIDENCE vectors=6,14,13,14,0,3 faulted=6 reaped=6 siblings=2 continued_cpl3=1 root=running mailbox_pending_then_cleared=1 slot_reused=5 stack_guard=present_absent_present\r\n");
-        serial_write(b"NORTHSTAR_USER_FAULT_ISOLATION_OK idt=real normalized_frames=1 cpl3_containment=1 sibling_survival=1 mailbox_cleanup=1 resource_reap=1 sync_rip_exact=1 stack_guard=present_absent_present\r\n");
+        serial_write(b"NORTHSTAR_USER_FAULT_ISOLATION_EVIDENCE vectors=6,14,13,14,0,3,17 faulted=7 reaped=7 siblings=2 continued_cpl3=1 root=running mailbox_pending_then_cleared=1 slot_reused=6 stack_guard=present_absent_present alignment_check=am_ac_misaligned_load\r\n");
+        serial_write(b"NORTHSTAR_USER_FAULT_ISOLATION_OK idt=real normalized_frames=1 cpl3_containment=1 sibling_survival=1 mailbox_cleanup=1 resource_reap=1 sync_rip_exact=1 stack_guard=present_absent_present alignment_check=verified\r\n");
         exit_qemu(0x10);
     }
     serial_write(b"NORTHSTAR_KERNEL_FAIL user_fault_final_invariant_check\r\n");
@@ -13888,6 +13996,8 @@ static mut OBSERVED_USER_FAULT_REAPS: u32 = 0;
 static mut OBSERVED_FAULT_SIBLING_MASK: u16 = 0;
 #[cfg(northstar_user_fault_test)]
 static mut OBSERVED_FAULT_EXPECTED_RIP: u64 = 0;
+#[cfg(northstar_user_fault_test)]
+static mut OBSERVED_ALIGNMENT_CHECK_ADDRESS: u64 = 0;
 #[cfg(northstar_user_fault_test)]
 static mut OBSERVED_FAULT_CHILD_SPAWNS: u32 = 0;
 #[cfg(northstar_user_fault_test)]

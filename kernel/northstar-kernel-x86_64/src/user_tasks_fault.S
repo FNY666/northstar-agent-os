@@ -81,6 +81,20 @@ user_b_image_start:
     int $0x80
     jmp .Lwait_after_bp
 .Lbp_reaped:
+    movq $2, %rax
+    int $0x80
+.Lwait_after_ac:
+    movq $1, %rax
+    movq $44, %rdi
+    int $0x80
+    cmpq $1, %rax
+    je .Lac_reaped
+    testq %rax, %rax
+    jne .Lunexpected
+    movq $2, %rax
+    int $0x80
+    jmp .Lwait_after_ac
+.Lac_reaped:
     movq $3, %rax
     xorq %rdi, %rdi
     int $0x80

@@ -98,13 +98,18 @@ sector_read_ok:
     jnz read_payload_sector
 
     /* CRC-32 over the complete sector-padded payload catches corruption and
-       zero-filled sectors returned by BIOS for a truncated raw floppy image. */
+       zero-filled sectors returned by BIOS for a truncated raw floppy image.
+       Walk it through real-mode 64 KiB segment windows instead of using a
+       32-bit offset past the DS segment limit. */
     movl $0xffffffff, %eax
-    movl $0x0000e000, %esi
-    movzwl stage2_original_payload_sectors, %ecx
-    shll $9, %ecx
+    movzwl stage2_original_payload_sectors, %edi
+    shll $9, %edi
+    movl stage2_payload_crc32, %ebp
+    movw $0x0e00, %dx
+    movw %dx, %ds
+    xorw %si, %si
 crc_byte:
-    movb (%esi), %dl
+    movb (%si), %dl
     xorb %dl, %al
     movb $8, %bl
 crc_bit:
@@ -114,11 +119,20 @@ crc_bit:
 crc_no_xor:
     decb %bl
     jnz crc_bit
-    incl %esi
-    decl %ecx
+    incw %si
+    decl %edi
+    jz crc_done
+    testw %si, %si
     jnz crc_byte
+    movw %ds, %dx
+    addw $0x1000, %dx
+    movw %dx, %ds
+    jmp crc_byte
+crc_done:
     notl %eax
-    cmpl stage2_payload_crc32, %eax
+    xorw %dx, %dx
+    movw %dx, %ds
+    cmpl %ebp, %eax
     jne payload_crc_error
 
     /* Preserve the existing low-memory handoff ABI consumed by boot.S. */

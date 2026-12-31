@@ -35,13 +35,22 @@ pub(crate) const fn exception_has_cpu_error_code(vector: u64) -> bool {
 ///
 /// Error-code vectors retain the CPU-pushed value; no-error-code exception
 /// stubs must supply the synthetic zero consumed by the shared restore path.
+/// The architectural error code for `#AC` is always zero.
 pub(crate) const fn normalized_error_slot_valid(vector: u64, error_code: u64) -> bool {
-    exception_has_cpu_error_code(vector) || error_code == 0
+    match vector {
+        17 => error_code == 0,
+        _ => exception_has_cpu_error_code(vector) || error_code == 0,
+    }
 }
 
 /// Synchronous user exceptions that are contained by faulting only their task.
 pub(crate) const fn user_exception_is_contained(vector: u64) -> bool {
-    matches!(vector, 0 | 3 | 6 | 13 | 14)
+    matches!(vector, 0 | 3 | 6 | 13 | 14 | 17)
+}
+
+/// Only CPL3 exceptions may use the per-task containment path.
+pub(crate) const fn user_exception_is_contained_at_cpl(vector: u64, cpl: u8) -> bool {
+    cpl == 3 && user_exception_is_contained(vector)
 }
 
 #[cfg(test)]
@@ -107,12 +116,24 @@ mod tests {
 
     #[test]
     fn user_exception_containment_is_an_explicit_whitelist() {
-        for vector in [0, 3, 6, 13, 14] {
+        for vector in [0, 3, 6, 13, 14, 17] {
             assert!(user_exception_is_contained(vector));
         }
-        for vector in [1, 2, 4, 5, 7, 8, 10, 17, 18, 21, 29, 30, 255] {
+        for vector in [1, 2, 4, 5, 7, 8, 10, 18, 21, 29, 30, 255] {
             assert!(!user_exception_is_contained(vector));
         }
+    }
+
+    #[test]
+    fn alignment_check_uses_error_code_slot_and_is_cpl3_only() {
+        assert!(exception_has_cpu_error_code(17));
+        assert!(normalized_error_slot_valid(17, 0));
+        assert!(!normalized_error_slot_valid(17, 1));
+        assert!(user_exception_is_contained_at_cpl(17, 3));
+        for cpl in [0, 1, 2] {
+            assert!(!user_exception_is_contained_at_cpl(17, cpl));
+        }
+        assert!(!user_exception_is_contained_at_cpl(18, 3));
     }
 
     #[test]
