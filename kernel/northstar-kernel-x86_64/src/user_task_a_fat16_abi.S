@@ -965,7 +965,7 @@ user_a_check_zero_chunk:
     testq %rax, %rax
     jne user_a_unexpected_return
 
-    /* Rename a non-empty directory in place; its child must follow the same cluster. */
+    /* Move a non-empty LFN directory across parents; its child must follow. */
     movl $38, %eax
     leaq subdir_moved_path(%rip), %rdi
     int $0x80
@@ -988,53 +988,25 @@ user_a_check_zero_chunk:
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
-    movl $36, %eax
-    leaq subdir_moved_path(%rip), %rdi
-    leaq subdir_renamed_dir_path(%rip), %rsi
-    int $0x80
-    testq %rax, %rax
-    jne user_a_unexpected_return
-    movl $10, %eax
-    leaq subdir_moved_child_path(%rip), %rdi
-    int $0x80
-    cmpq $-2, %rax
-    jne user_a_unexpected_return
-    movl $10, %eax
-    leaq subdir_renamed_child_path(%rip), %rdi
-    int $0x80
-    cmpq $1, %rax
-    jne user_a_unexpected_return
-    movl $11, %eax
-    movl $1, %edi
-    leaq user_buffer(%rip), %rsi
-    movl $subdir_text_len, %edx
-    int $0x80
-    cmpq $subdir_text_len, %rax
-    jne user_a_unexpected_return
-    leaq user_buffer(%rip), %rdi
-    leaq subdir_text(%rip), %rsi
-    movl $subdir_text_len, %ecx
-    cld
-    repe cmpsb
-    jne user_a_unexpected_return
-    movl $12, %eax
-    movl $1, %edi
-    int $0x80
-    testq %rax, %rax
-    jne user_a_unexpected_return
     movl $38, %eax
     leaq other_path(%rip), %rdi
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
     movl $36, %eax
-    leaq subdir_renamed_child_path(%rip), %rdi
+    leaq subdir_moved_path(%rip), %rdi
+    leaq other_moved_dir_path(%rip), %rsi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $36, %eax
+    leaq other_moved_child_path(%rip), %rdi
     leaq other_arrived_path(%rip), %rsi
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
     movl $10, %eax
-    leaq subdir_renamed_child_path(%rip), %rdi
+    leaq subdir_moved_child_path(%rip), %rdi
     int $0x80
     cmpq $-2, %rax
     jne user_a_unexpected_return
@@ -1503,15 +1475,15 @@ subdir_sub2_renamed_path:
 subdir_sub2_persist_path:
     .asciz "SUBDIR/SUB2/PERSIST.TXT"
 subdir_moved_path:
-    .asciz "SUBDIR/MOVED"
-subdir_renamed_dir_path:
-    .asciz "SUBDIR/RENAMED"
+    .asciz "SUBDIR/LONGDIRXY"
 subdir_moved_child_path:
-    .asciz "SUBDIR/MOVED/CHILD.TXT"
-subdir_renamed_child_path:
-    .asciz "SUBDIR/RENAMED/CHILD.TXT"
+    .asciz "SUBDIR/LONGDIRXY/CHILD.TXT"
 other_path:
     .asciz "OTHER"
+other_moved_dir_path:
+    .asciz "OTHER/ARRIVEDDIR"
+other_moved_child_path:
+    .asciz "OTHER/ARRIVEDDIR/CHILD.TXT"
 other_arrived_path:
     .asciz "OTHER/ARRIVED.TXT"
 other_lfn_arrived_path:
