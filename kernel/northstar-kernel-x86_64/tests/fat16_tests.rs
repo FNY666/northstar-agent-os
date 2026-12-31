@@ -295,9 +295,46 @@ fn supports_lfn_create_list_open_delete_and_nested_cold_mount() {
     assert!(nested[..nested_count]
         .iter()
         .any(|name| name.as_bytes() == b"Deep Long File.bin"));
+    volume
+        .delete_file(
+            &mut disk,
+            "Long Parent Directory/Second Layer/Deep Long File.bin",
+            Some(&mut scratch),
+        )
+        .expect("delete nested long file");
+    assert_eq!(
+        volume.open_file(
+            &mut disk,
+            "Long Parent Directory/Second Layer/Deep Long File.bin",
+        ),
+        Err(Error::FileNotFound)
+    );
+    volume
+        .create_file(
+            &mut disk,
+            "Long Parent Directory/Second Layer/Reused Long Filename.bin",
+        )
+        .expect("reuse deleted nested LFN slots");
+    let mut reused = [LongName::empty(); 8];
+    let reused_count = volume
+        .list_directory_long_names(&mut disk, "Long Parent Directory/Second Layer", &mut reused)
+        .unwrap();
+    assert!(reused[..reused_count]
+        .iter()
+        .any(|name| name.as_bytes() == b"Reused Long Filename.bin"));
     let remounted = mounted(&mut disk);
+    assert_eq!(
+        remounted.open_file(
+            &mut disk,
+            "Long Parent Directory/Second Layer/Deep Long File.bin",
+        ),
+        Err(Error::FileNotFound)
+    );
     assert!(remounted
-        .open_file(&mut disk, "Long Parent Directory/Second Layer/Deep Long File.bin")
+        .open_file(
+            &mut disk,
+            "Long Parent Directory/Second Layer/Reused Long Filename.bin",
+        )
         .is_ok());
 }
 

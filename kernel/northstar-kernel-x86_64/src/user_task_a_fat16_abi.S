@@ -943,6 +943,92 @@ user_a_check_nested_zero:
     int $0x80
     cmpq $-2, %rax
     jne user_a_unexpected_return
+    movl $19, %eax
+    leaq subdir_lfn_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    js user_a_unexpected_return
+    movq %rax, %r13
+    movl $18, %eax
+    movq %r13, %rdi
+    leaq subdir_lfn_text(%rip), %rsi
+    movl $subdir_lfn_text_len, %edx
+    int $0x80
+    cmpq $subdir_lfn_text_len, %rax
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_lfn_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    js user_a_unexpected_return
+    movq %rax, %r13
+    movl $11, %eax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movl $subdir_lfn_text_len, %edx
+    int $0x80
+    cmpq $subdir_lfn_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq subdir_lfn_text(%rip), %rsi
+    movl $subdir_lfn_text_len, %ecx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $37, %eax
+    leaq subdir_lfn_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_lfn_path(%rip), %rdi
+    int $0x80
+    cmpq $-2, %rax
+    jne user_a_unexpected_return
+    movl $19, %eax
+    leaq subdir_lfn_reuse_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    js user_a_unexpected_return
+    movq %rax, %r13
+    movl $12, %eax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $37, %eax
+    leaq subdir_lfn_reuse_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $19, %eax
+    leaq subdir_lfn_persist_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    js user_a_unexpected_return
+    movq %rax, %r13
+    movl $18, %eax
+    movq %r13, %rdi
+    leaq subdir_lfn_persist_text(%rip), %rsi
+    movl $subdir_lfn_persist_text_len, %edx
+    int $0x80
+    cmpq $subdir_lfn_persist_text_len, %rax
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movq %r13, %rdi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
     movq $1, %rax
     movq $81, %rdi
     int $0x80
@@ -1007,6 +1093,30 @@ user_a_cold_boot_readback:
     jne user_a_unexpected_return
     movl $12, %eax
     movl $1, %edi
+    int $0x80
+    testq %rax, %rax
+    jne user_a_unexpected_return
+    movl $10, %eax
+    leaq subdir_lfn_persist_path(%rip), %rdi
+    int $0x80
+    testq %rax, %rax
+    js user_a_unexpected_return
+    movq %rax, %r13
+    movl $11, %eax
+    movq %r13, %rdi
+    leaq user_buffer(%rip), %rsi
+    movl $subdir_lfn_persist_text_len, %edx
+    int $0x80
+    cmpq $subdir_lfn_persist_text_len, %rax
+    jne user_a_unexpected_return
+    leaq user_buffer(%rip), %rdi
+    leaq subdir_lfn_persist_text(%rip), %rsi
+    movl $subdir_lfn_persist_text_len, %ecx
+    cld
+    repe cmpsb
+    jne user_a_unexpected_return
+    movl $12, %eax
+    movq %r13, %rdi
     int $0x80
     testq %rax, %rax
     jne user_a_unexpected_return
@@ -1199,6 +1309,12 @@ subdir_sub2_renamed_path:
     .asciz "SUBDIR/SUB2/RENAMED.TXT"
 subdir_sub2_persist_path:
     .asciz "SUBDIR/SUB2/PERSIST.TXT"
+subdir_lfn_path:
+    .asciz "SUBDIR/Long LFN Filename.txt"
+subdir_lfn_reuse_path:
+    .asciz "SUBDIR/Reused LFN File.bin"
+subdir_lfn_persist_path:
+    .asciz "SUBDIR/Persisted LFN File.txt"
 lfn_path:
     .asciz "LFN_SAMPLE_FILE.TXT"
 lfn_alias_path:
@@ -1217,6 +1333,12 @@ subdir_sub2_text:
 subdir_sub2_persist_text:
     .ascii "Northstar two-level persistence.\n"
 .set subdir_sub2_persist_text_len, .-subdir_sub2_persist_text
+subdir_lfn_text:
+    .ascii "Northstar subdirectory LFN payload.\n"
+.set subdir_lfn_text_len, .-subdir_lfn_text
+subdir_lfn_persist_text:
+    .ascii "Northstar subdirectory LFN persistence.\n"
+.set subdir_lfn_persist_text_len, .-subdir_lfn_persist_text
 probe_text:
     .ascii "Northstar FAT16 read-only ABI probe v1.\n"
 write_text:
