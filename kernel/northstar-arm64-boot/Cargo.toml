@@ -1,0 +1,15 @@
+[package]
+name = "northstar-arm64-boot"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+northstar-arch = { path = "../northstar-arch" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
