@@ -1,20 +1,11 @@
 #![no_std]
 #![no_main]
+#![deny(unsafe_code)]
 
-use northstar_arch::{aarch64::Virt, boot_banner, Arch};
+use core::sync::atomic::{AtomicU32, Ordering};
+use northstar_arch::{aarch64::{Virt, TIMER_IRQ, UART_IRQ}, boot_banner, Arch};
 
-core::arch::global_asm!(
-    ".section .text._start,\"ax\"",
-    ".global _start",
-    "_start:",
-    "mov x1, #0x4800",
-    "lsl x1, x1, #16",
-    "mov sp, x1",
-    "bl {rust_main}",
-    "1: wfi",
-    "b 1b",
-    rust_main = sym rust_main,
-);
+static TIMER_TICKS: AtomicU32 = AtomicU32::new(0);
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
@@ -22,8 +13,56 @@ fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     Virt.halt()
 }
 
+#[allow(unsafe_code)]
+#[no_mangle]
 extern "C" fn rust_main() -> ! {
     let arch = Virt;
     boot_banner(&arch, b"ARM64");
-    arch.halt()
+    arch.serial_write(b"Northstar ARM64 GICv2 timer+uart ready\r\n");
+    arch.init_interrupts();
+    arch.enable_irq();
+    loop {
+        arch.wait_for_interrupt();
+    }
+}
+
+#[allow(unsafe_code)]
+#[no_mangle]
+extern "C" fn rust_irq() {
+    let arch = Virt;
+    let interrupt = arch.irq_ack();
+    if interrupt == TIMER_IRQ {
+        let tick = TIMER_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+        arch.serial_write(b"ARM64 TIMER tick=");
+        write_decimal(&arch, tick);
+        arch.serial_write(b"\r\n");
+        arch.arm_timer();
+    } else if interrupt == UART_IRQ && arch.uart_rx_pending() {
+        let byte = arch.uart_read_byte();
+        arch.serial_write(b"ARM64 UART RX byte=");
+        write_hex_byte(&arch, byte);
+        arch.serial_write(b"\r\n");
+    }
+    arch.irq_eoi(interrupt);
+}
+
+fn write_decimal(arch: &Virt, mut value: u32) {
+    let mut digits = [0u8; 10];
+    let mut length = 0;
+    if value == 0 { digits[0] = b'0'; length = 1; }
+    while value != 0 {
+        digits[length] = b'0' + (value % 10) as u8;
+        length += 1;
+        value /= 10;
+    }
+    while length != 0 {
+        length -= 1;
+        arch.serial_write(&digits[length..length + 1]);
+    }
+}
+
+fn write_hex_byte(arch: &Virt, value: u8) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    arch.serial_write(&HEX[(value >> 4) as usize..(value >> 4) as usize + 1]);
+    arch.serial_write(&HEX[(value & 0xf) as usize..(value & 0xf) as usize + 1]);
 }
