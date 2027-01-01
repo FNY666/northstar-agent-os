@@ -483,6 +483,44 @@ impl AgentContract {
         io_bytes: u64,
         now_step: u64,
     ) -> Result<CapabilityRecord, KernelError> {
+        self.consume_capability_inner(slot, task, handle, None, required, io_bytes, now_step)
+    }
+
+    /// Authorize and consume a token for one specific kernel object.
+    ///
+    /// The object identifier is checked before any budget or one-shot mutation,
+    /// so a cross-object attempt is fail-closed with zero side effects.
+    pub fn consume_capability_for_resource(
+        &mut self,
+        slot: usize,
+        task: TaskId,
+        handle: CapabilityHandle,
+        resource: u64,
+        required: CapabilityRights,
+        io_bytes: u64,
+        now_step: u64,
+    ) -> Result<CapabilityRecord, KernelError> {
+        self.consume_capability_inner(
+            slot,
+            task,
+            handle,
+            Some(resource),
+            required,
+            io_bytes,
+            now_step,
+        )
+    }
+
+    fn consume_capability_inner(
+        &mut self,
+        slot: usize,
+        task: TaskId,
+        handle: CapabilityHandle,
+        resource: Option<u64>,
+        required: CapabilityRights,
+        io_bytes: u64,
+        now_step: u64,
+    ) -> Result<CapabilityRecord, KernelError> {
         let record = self
             .capabilities
             .iter()
@@ -493,6 +531,7 @@ impl AgentContract {
         if record.revoked
             || record.owner != task
             || record.namespace != self.task_namespaces[slot]
+            || resource.is_some_and(|requested| requested != record.resource)
             || !record.rights.contains(required)
             || record.remaining_uses == 0
             || record
@@ -544,6 +583,103 @@ impl AgentContract {
     }
 }
 
+/// Run the architecture-neutral minimum capability contract.
+///
+/// This pure safe-Rust oracle is consumed by native tests and the AArch64
+/// boot proof. It has no irreversible effect operation: only issue,
+/// attenuating delegation, object-bound authorization, and fail-closed
+/// rejection are exercised.
+pub fn minimal_capability_closed_loop() -> bool {
+    let mut state = AgentContract::boot(PrincipalId(1));
+    for slot in 1..=4 {
+        state.initialize_task(slot, ROOT_NAMESPACE_ID);
+    }
+
+    let forged = CapabilityHandle::from_dispatch_raw(0xdead_beef);
+    if state
+        .consume_capability_for_resource(
+            1, TaskId(2), forged, 0x100, CapabilityRights::READ, 1, 0,
+        )
+        .is_ok()
+    {
+        return false;
+    }
+
+    let parent = match state.issue_capability_with_lineage(
+        TaskId(2),
+        PrincipalId(1),
+        None,
+        ROOT_NAMESPACE_ID,
+        0x100,
+        CapabilityRights::from_bits(CapabilityRights::READ.bits() | CapabilityRights::INVOKE.bits()),
+        4,
+    ) {
+        Ok(handle) => handle,
+        Err(_) => return false,
+    };
+    let child = match state.delegate_capability(
+        TaskId(2), PrincipalId(1), parent, TaskId(3), CapabilityRights::READ, 2, 0,
+    ) {
+        Ok(handle) => handle,
+        Err(_) => return false,
+    };
+    if state
+        .delegate_capability(
+            TaskId(3),
+            PrincipalId(1),
+            child,
+            TaskId(4),
+            CapabilityRights::from_bits(CapabilityRights::READ.bits() | CapabilityRights::INVOKE.bits()),
+            1,
+            0,
+        )
+        .is_ok()
+    {
+        return false;
+    }
+    let grandchild = match state.delegate_capability(
+        TaskId(3), PrincipalId(1), child, TaskId(4), CapabilityRights::READ, 1, 0,
+    ) {
+        Ok(handle) => handle,
+        Err(_) => return false,
+    };
+
+    let before = state.budget_for(1);
+    if state
+        .consume_capability_for_resource(
+            1, TaskId(3), child, 0x200, CapabilityRights::READ, 1, 0,
+        )
+        .is_ok()
+        || state.budget_for(1) != before
+    {
+        return false;
+    }
+    if state
+        .consume_capability_for_resource(
+            1, TaskId(2), child, 0x100, CapabilityRights::READ, 1, 0,
+        )
+        .is_ok()
+    {
+        return false;
+    }
+    if state
+        .consume_capability_for_resource(
+            1, TaskId(3), child, 0x100, CapabilityRights::READ, 1, 0,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    if state.revoke_capability(parent).is_err() {
+        return false;
+    }
+    state
+        .consume_capability_for_resource(
+            1, TaskId(4), grandchild, 0x100, CapabilityRights::READ, 1, 0,
+        )
+        .is_err()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,6 +697,11 @@ mod tests {
         assert_eq!(handle, CapabilityHandle::from_raw(handle.get()).unwrap());
         assert_ne!(namespace.get(), 0);
         assert_ne!(handle.get(), 0);
+    }
+
+    #[test]
+    fn minimum_capability_closed_loop_is_fail_closed() {
+        assert!(minimal_capability_closed_loop());
     }
 
     #[test]

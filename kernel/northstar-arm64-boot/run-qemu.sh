@@ -21,6 +21,8 @@ status=${status:-0}
 printf 'QEMU_EXIT=%s\n' "$status"
 cat "$SERIAL"
 grep -F 'Northstar ARM64 boot OK' "$SERIAL" >/dev/null
+grep -F 'NORTHSTAR_ARM64_CAPABILITY_MINIMAL_OK' "$SERIAL" >/dev/null
+grep -F 'NORTHSTAR_ARM64_EVIDENCE_GATE_OK' "$SERIAL" >/dev/null
 grep -F 'ARM64 TIMER tick=' "$SERIAL" >/dev/null
 grep -F 'ARM64 UART RX byte=69' "$SERIAL" >/dev/null
 case "$status" in

@@ -13,7 +13,10 @@
 //! kill host processes.
 
 pub mod agent_contract;
+pub mod evidence;
 pub mod hex_contract;
+pub use agent_contract::minimal_capability_closed_loop;
+pub use evidence::minimal_evidence_gate_closed_loop;
 
 #[cfg(test)]
 extern crate std;

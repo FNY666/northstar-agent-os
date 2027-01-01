@@ -4,6 +4,9 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use northstar_arch::{aarch64::{Virt, TIMER_IRQ, UART_IRQ}, boot_banner, Arch};
+use northstar_kernel_core::{
+    minimal_capability_closed_loop, minimal_evidence_gate_closed_loop,
+};
 
 static TIMER_TICKS: AtomicU32 = AtomicU32::new(0);
 
@@ -18,6 +21,13 @@ fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
 extern "C" fn rust_main() -> ! {
     let arch = Virt;
     boot_banner(&arch, b"ARM64");
+    if minimal_capability_closed_loop() && minimal_evidence_gate_closed_loop() {
+        arch.serial_write(b"NORTHSTAR_ARM64_CAPABILITY_MINIMAL_OK default_no_authority=1 forged=1 object_bound=1 delegation_subset=1 escalation_denied=1 parent_revoke=1 zero_effect_denials=1 irreversible_closed=1\r\n");
+        arch.serial_write(b"NORTHSTAR_ARM64_EVIDENCE_GATE_OK skip=1 replay=1 parameter_tamper=1 chain_tamper=1 state_hash_unchanged=1\r\n");
+    } else {
+        arch.serial_write(b"NORTHSTAR_ARM64_CAPABILITY_MINIMAL_FAIL\r\n");
+        arch.halt();
+    }
     arch.serial_write(b"Northstar ARM64 GICv2 timer+uart ready\r\n");
     arch.init_interrupts();
     arch.enable_irq();
