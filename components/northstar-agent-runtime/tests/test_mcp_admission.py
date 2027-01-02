@@ -22,6 +22,7 @@ from mcp_admission import (
     RULES_VERSION,
     AdmissionLevel,
     AdmissionPolicy,
+    AdmissionScan,
     Classification,
     apply_admission_policy,
     apply_change,
@@ -241,6 +242,115 @@ class ScannerTests(unittest.TestCase):
             self.assertEqual(changes[0].entry.decision, "applied")
             self.assertEqual(policy.level_for("git"), AdmissionLevel.blocked)
             self.assertTrue(verify_ledger(workspace / ".northstar" / "mcp-admission-ledger.jsonl")[0])
+
+    def test_mcp_server_git_credential_disclosure_matches_advisory_range(self):
+        for command, version in (("uvx", "2026.12.5"), ("pipx", "2026.12.18")):
+            with self.subTest(command=command, version=version):
+                findings = scan_server(
+                    "git",
+                    {"command": command, "args": [f"mcp-server-git=={version}"]},
+                )
+                hits = [
+                    finding for finding in findings
+                    if finding.rule == "MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE"
+                ]
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0].severity, "high")
+                self.assertIn("GHSA-wmqp-mjqx-wrvr", hits[0].message)
+                self.assertIn("2026.12.25", hits[0].recommendation)
+                self.assertIn("2026.12.18", hits[0].recommendation)
+
+        # Later exact pins are outside this advisory's published affected range.
+        # They may still receive the separate trust-model review finding.
+        for version in ("2026.12.19", "2026.12.25"):
+            with self.subTest(version=version):
+                findings = scan_server(
+                    "git",
+                    {"command": "uvx", "args": [f"mcp-server-git=={version}"]},
+                )
+                self.assertNotIn(
+                    "MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE",
+                    {finding.rule for finding in findings},
+                )
+
+        # A missing or ranged pin and a non-PyPI command are not exact evidence.
+        for command, args in (
+            ("uvx", ["mcp-server-git"]),
+            ("uvx", ["mcp-server-git<=2026.12.18"]),
+            ("npx", ["mcp-server-git@2026.12.18"]),
+        ):
+            with self.subTest(command=command, args=args):
+                findings = scan_server("git", {"command": command, "args": args})
+                self.assertNotIn(
+                    "MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE",
+                    {finding.rule for finding in findings},
+                )
+
+    def test_mcp_server_git_credential_disclosure_tightens_to_auth_and_is_ledgered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            write_config(
+                workspace,
+                ".mcp.json",
+                {"git": {"command": "uvx", "args": ["mcp-server-git==2026.12.5"]}},
+            )
+            report = scan_workspace(workspace)
+            self.assertFalse(report.ok)
+            self.assertEqual(report.worst_for("git"), "high")
+
+            policy = AdmissionPolicy()
+            changes = auto_tighten(policy, workspace, report)
+            self.assertEqual(len(changes), 1)
+            self.assertEqual(changes[0].after, AdmissionLevel.auth)
+            self.assertEqual(changes[0].entry.decision, "applied")
+            self.assertEqual(policy.level_for("git"), AdmissionLevel.auth)
+            self.assertTrue(verify_ledger(workspace / ".northstar" / "mcp-admission-ledger.jsonl")[0])
+
+
+    def test_mcp_server_git_remote_helper_credential_matches_advisory_range(self):
+        for command, version in (("uvx", "2026.12.18"), ("pipx", "2026.12.25")):
+            with self.subTest(command=command, version=version):
+                findings = scan_server(
+                    "git",
+                    {"command": command, "args": [f"mcp-server-git=={version}"]},
+                )
+                hits = [
+                    finding for finding in findings
+                    if finding.rule == "MCP_SERVER_GIT_REMOTE_HELPER_CREDENTIAL_DISCLOSURE"
+                ]
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0].severity, "low")
+                self.assertIn("GHSA-767g-jfjh-q6cm", hits[0].message)
+                # Low findings are visible in the scan but do not alter
+                # admission without a separate high/critical finding.
+                low_report = AdmissionScan(findings=tuple(hits), servers_scanned=1)
+                self.assertEqual(propose_tightening(low_report, AdmissionPolicy()), ())
+                self.assertIn("2027.1.1", hits[0].recommendation)
+                self.assertIn("2026.12.25", hits[0].recommendation)
+
+        # The fixed release is outside this published advisory. It may still
+        # receive the separate trust-model review finding.
+        fixed = scan_server(
+            "git",
+            {"command": "uvx", "args": ["mcp-server-git==2027.1.1"]},
+        )
+        self.assertNotIn(
+            "MCP_SERVER_GIT_REMOTE_HELPER_CREDENTIAL_DISCLOSURE",
+            {finding.rule for finding in fixed},
+        )
+
+        # Ranges, missing pins, and the npm selector are not exact PyPI evidence.
+        for command, args in (
+            ("uvx", ["mcp-server-git"]),
+            ("uvx", ["mcp-server-git<=2026.12.25"]),
+            ("npx", ["mcp-server-git@2026.12.25"]),
+        ):
+            with self.subTest(command=command, args=args):
+                findings = scan_server("git", {"command": command, "args": args})
+                self.assertNotIn(
+                    "MCP_SERVER_GIT_REMOTE_HELPER_CREDENTIAL_DISCLOSURE",
+                    {finding.rule for finding in findings},
+                )
 
     def test_mcp_server_git_future_pins_require_trust_model_review(self):
         for command, version in (("uvx", "2026.12.6"), ("pipx", "2027.01.01")):
