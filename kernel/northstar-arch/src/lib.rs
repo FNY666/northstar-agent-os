@@ -13,6 +13,36 @@ pub trait Arch {
     fn page_table_root(&self) -> u64;
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AtaRegister {
+    Data,
+    Error,
+    SectorCount,
+    LbaLow,
+    LbaMid,
+    LbaHigh,
+    DriveHead,
+    StatusCommand,
+    AltStatusControl,
+}
+
+impl AtaRegister {
+    pub const fn from_port(port: u16) -> Option<Self> {
+        match port {
+            0x1f0 => Some(Self::Data),
+            0x1f1 => Some(Self::Error),
+            0x1f2 => Some(Self::SectorCount),
+            0x1f3 => Some(Self::LbaLow),
+            0x1f4 => Some(Self::LbaMid),
+            0x1f5 => Some(Self::LbaHigh),
+            0x1f6 => Some(Self::DriveHead),
+            0x1f7 => Some(Self::StatusCommand),
+            0x3f6 => Some(Self::AltStatusControl),
+            _ => None,
+        }
+    }
+}
+
 /// Common boot message path used by both architecture implementations.
 pub fn boot_banner<A: Arch>(arch: &A, name: &[u8]) {
     arch.serial_write(b"Northstar ");
@@ -168,9 +198,79 @@ pub mod aarch64 {
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64 {
-    use super::Arch;
+    use super::{Arch, AtaRegister};
 
     pub const COM1: u16 = 0x3f8;
+
+    const fn ata_port(register: AtaRegister) -> u16 {
+        match register {
+            AtaRegister::Data => 0x1f0,
+            AtaRegister::Error => 0x1f1,
+            AtaRegister::SectorCount => 0x1f2,
+            AtaRegister::LbaLow => 0x1f3,
+            AtaRegister::LbaMid => 0x1f4,
+            AtaRegister::LbaHigh => 0x1f5,
+            AtaRegister::DriveHead => 0x1f6,
+            AtaRegister::StatusCommand => 0x1f7,
+            AtaRegister::AltStatusControl => 0x3f6,
+        }
+    }
+
+    pub fn ata_read_u8(register: AtaRegister) -> u8 {
+        let value: u8;
+        // SAFETY: AtaRegister is a closed set of validated ATA registers.
+        // Callers cannot provide an arbitrary port or memory address.
+        unsafe {
+            core::arch::asm!(
+                "in al, dx",
+                in("dx") ata_port(register),
+                out("al") value,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        value
+    }
+
+    pub fn ata_write_u8(register: AtaRegister, value: u8) {
+        // SAFETY: AtaRegister maps only to the closed ATA register set; value
+        // is passed by register and cannot become an address.
+        unsafe {
+            core::arch::asm!(
+                "out dx, al",
+                in("dx") ata_port(register),
+                in("al") value,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+    }
+
+    pub fn ata_read_data_u16() -> u16 {
+        let value: u16;
+        // SAFETY: The destination is the fixed ATA data register selected by
+        // this HAL; no arbitrary port or physical memory access is exposed.
+        unsafe {
+            core::arch::asm!(
+                "in ax, dx",
+                in("dx") ata_port(AtaRegister::Data),
+                out("ax") value,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        value
+    }
+
+    pub fn ata_write_data_u16(value: u16) {
+        // SAFETY: The destination is the fixed ATA data register selected by
+        // this HAL; callers cannot provide a raw port or physical address.
+        unsafe {
+            core::arch::asm!(
+                "out dx, ax",
+                in("dx") ata_port(AtaRegister::Data),
+                in("ax") value,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+    }
 
     #[derive(Clone, Copy, Debug, Default)]
     pub struct Pc;
@@ -219,5 +319,16 @@ mod tests {
     #[test]
     fn shared_boot_banner_compiles_through_arch_boundary() {
         boot_banner(&Recorder, b"test");
+    }
+
+    #[test]
+    fn ata_port_boundary_rejects_unlisted_and_out_of_range_ports() {
+        assert_eq!(
+            super::AtaRegister::from_port(0x1f0),
+            Some(super::AtaRegister::Data)
+        );
+        assert_eq!(super::AtaRegister::from_port(0), None);
+        assert_eq!(super::AtaRegister::from_port(0x1f8), None);
+        assert_eq!(super::AtaRegister::from_port(u16::MAX), None);
     }
 }

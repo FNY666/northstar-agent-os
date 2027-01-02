@@ -3,16 +3,12 @@ use core::arch::asm;
 use core::hint::spin_loop;
 #[cfg(target_arch = "x86_64")]
 use core::sync::atomic::{AtomicBool, Ordering};
-
-const DATA_PORT: u16 = 0x1f0;
-const ERROR_PORT: u16 = 0x1f1;
-const SECTOR_COUNT_PORT: u16 = 0x1f2;
-const LBA_LOW_PORT: u16 = 0x1f3;
-const LBA_MID_PORT: u16 = 0x1f4;
-const LBA_HIGH_PORT: u16 = 0x1f5;
-const DRIVE_HEAD_PORT: u16 = 0x1f6;
-const STATUS_COMMAND_PORT: u16 = 0x1f7;
-const ALT_STATUS_CONTROL_PORT: u16 = 0x3f6;
+#[cfg(target_arch = "x86_64")]
+use northstar_arch::AtaRegister;
+#[cfg(target_arch = "x86_64")]
+use northstar_arch::x86_64::{
+    ata_read_data_u16, ata_read_u8, ata_write_data_u16, ata_write_u8,
+};
 
 const STATUS_BSY: u8 = 1 << 7;
 const STATUS_DRDY: u8 = 1 << 6;
@@ -129,6 +125,8 @@ struct InterruptSpinGuard {
 impl InterruptSpinGuard {
     fn acquire() -> Self {
         let flags: usize;
+        // SAFETY: This guard owns the CPU interrupt mask while the ATA lock
+        // is acquired, so the saved flags and CLI/restore sequence are paired.
         unsafe {
             asm!("pushfq", "pop {}", out(reg) flags, options(nomem, preserves_flags));
             asm!("cli", options(nomem, nostack));
@@ -150,71 +148,17 @@ impl Drop for InterruptSpinGuard {
     fn drop(&mut self) {
         ATA_COMMAND_LOCK.store(false, Ordering::Release);
         if self.restore_interrupts {
+            // SAFETY: restore_interrupts is derived from the paired pushfq;
+            // only the guard that disabled interrupts can restore them.
             unsafe { asm!("sti", options(nomem, nostack)) };
         }
-    }
-}
-
-#[inline]
-#[cfg(target_arch = "x86_64")]
-fn port_read_u8(port: u16) -> u8 {
-    let value: u8;
-    unsafe {
-        asm!(
-            "in al, dx",
-            in("dx") port,
-            out("al") value,
-            options(nostack, preserves_flags)
-        );
-    }
-    value
-}
-
-#[inline]
-#[cfg(target_arch = "x86_64")]
-fn port_write_u8(port: u16, value: u8) {
-    unsafe {
-        asm!(
-            "out dx, al",
-            in("dx") port,
-            in("al") value,
-            options(nostack, preserves_flags)
-        );
-    }
-}
-
-#[inline]
-#[cfg(target_arch = "x86_64")]
-fn port_read_u16(port: u16) -> u16 {
-    let value: u16;
-    unsafe {
-        asm!(
-            "in ax, dx",
-            in("dx") port,
-            out("ax") value,
-            options(nostack, preserves_flags)
-        );
-    }
-    value
-}
-
-#[inline]
-#[cfg(target_arch = "x86_64")]
-fn port_write_u16(port: u16, value: u16) {
-    unsafe {
-        asm!(
-            "out dx, ax",
-            in("dx") port,
-            in("ax") value,
-            options(nostack, preserves_flags)
-        );
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 fn io_delay_400ns() {
     for _ in 0..4 {
-        let _ = port_read_u8(ALT_STATUS_CONTROL_PORT);
+        let _ = ata_read_u8(AtaRegister::AltStatusControl);
     }
 }
 
@@ -301,9 +245,9 @@ fn wait_status(phase: WaitPhase, condition: StatusCondition) -> Result<u8, AtaEr
             if ATA_PERMANENT_BUSY_INJECTION.load(Ordering::Relaxed) {
                 return STATUS_BSY;
             }
-            port_read_u8(ALT_STATUS_CONTROL_PORT)
+            ata_read_u8(AtaRegister::AltStatusControl)
         },
-        || port_read_u8(ERROR_PORT),
+        || ata_read_u8(AtaRegister::Error),
         phase,
         condition,
     )
@@ -353,7 +297,7 @@ fn decode_identify(words: &[u16; 256]) -> Result<(u32, bool), AtaError> {
 
 #[cfg(target_arch = "x86_64")]
 fn select_primary_master() -> Result<(), AtaError> {
-    port_write_u8(DRIVE_HEAD_PORT, 0xa0);
+    ata_write_u8(AtaRegister::DriveHead, 0xa0);
     io_delay_400ns();
     wait_status(WaitPhase::IdentifyReady, StatusCondition::Ready)?;
     Ok(())
@@ -362,12 +306,12 @@ fn select_primary_master() -> Result<(), AtaError> {
 #[cfg(target_arch = "x86_64")]
 fn identify_locked() -> Result<(u32, bool), AtaError> {
     select_primary_master()?;
-    port_write_u8(STATUS_COMMAND_PORT, COMMAND_IDENTIFY);
+    ata_write_u8(AtaRegister::StatusCommand, COMMAND_IDENTIFY);
     io_delay_400ns();
     wait_status(WaitPhase::IdentifyData, StatusCondition::DataRequest)?;
     let mut words = [0u16; 256];
     for word in &mut words {
-        *word = port_read_u16(DATA_PORT);
+        *word = ata_read_data_u16();
     }
     wait_status(
         WaitPhase::IdentifyComplete,
@@ -378,26 +322,26 @@ fn identify_locked() -> Result<(u32, bool), AtaError> {
 
 #[cfg(target_arch = "x86_64")]
 fn prepare_lba28(lba: u32, count: usize, phase: WaitPhase) -> Result<(), AtaError> {
-    port_write_u8(DRIVE_HEAD_PORT, 0xe0 | ((lba >> 24) as u8 & 0x0f));
+    ata_write_u8(AtaRegister::DriveHead, 0xe0 | ((lba >> 24) as u8 & 0x0f));
     io_delay_400ns();
     wait_status(phase, StatusCondition::Ready)?;
-    port_write_u8(SECTOR_COUNT_PORT, count as u8);
-    port_write_u8(LBA_LOW_PORT, lba as u8);
-    port_write_u8(LBA_MID_PORT, (lba >> 8) as u8);
-    port_write_u8(LBA_HIGH_PORT, (lba >> 16) as u8);
+    ata_write_u8(AtaRegister::SectorCount, count as u8);
+    ata_write_u8(AtaRegister::LbaLow, lba as u8);
+    ata_write_u8(AtaRegister::LbaMid, (lba >> 8) as u8);
+    ata_write_u8(AtaRegister::LbaHigh, (lba >> 16) as u8);
     Ok(())
 }
 
 #[cfg(target_arch = "x86_64")]
 fn read_sectors_locked(lba: u32, buffer: &mut [u8], count: usize) -> Result<(), AtaError> {
     prepare_lba28(lba, count, WaitPhase::CommandReady)?;
-    port_write_u8(STATUS_COMMAND_PORT, COMMAND_READ_SECTORS);
+    ata_write_u8(AtaRegister::StatusCommand, COMMAND_READ_SECTORS);
     io_delay_400ns();
     for sector_index in 0..count {
         wait_status(WaitPhase::ReadData, StatusCondition::DataRequest)?;
         let offset = sector_index * 512;
         for index in 0..WORDS_PER_SECTOR {
-            let bytes = port_read_u16(DATA_PORT).to_le_bytes();
+            let bytes = ata_read_data_u16().to_le_bytes();
             buffer[offset + index * 2] = bytes[0];
             buffer[offset + index * 2 + 1] = bytes[1];
         }
@@ -409,7 +353,7 @@ fn read_sectors_locked(lba: u32, buffer: &mut [u8], count: usize) -> Result<(), 
 
 #[cfg(target_arch = "x86_64")]
 fn flush_cache_locked() -> Result<(), AtaError> {
-    port_write_u8(STATUS_COMMAND_PORT, COMMAND_FLUSH_CACHE);
+    ata_write_u8(AtaRegister::StatusCommand, COMMAND_FLUSH_CACHE);
     io_delay_400ns();
     wait_status(WaitPhase::FlushComplete, StatusCondition::CommandComplete)?;
     Ok(())
@@ -418,7 +362,7 @@ fn flush_cache_locked() -> Result<(), AtaError> {
 #[cfg(target_arch = "x86_64")]
 fn write_sectors_locked(lba: u32, buffer: &[u8], count: usize) -> Result<(), AtaError> {
     prepare_lba28(lba, count, WaitPhase::CommandReady)?;
-    port_write_u8(STATUS_COMMAND_PORT, COMMAND_WRITE_SECTORS);
+    ata_write_u8(AtaRegister::StatusCommand, COMMAND_WRITE_SECTORS);
     io_delay_400ns();
     for sector_index in 0..count {
         wait_status(WaitPhase::WriteData, StatusCondition::DataRequest)?;
@@ -426,7 +370,7 @@ fn write_sectors_locked(lba: u32, buffer: &[u8], count: usize) -> Result<(), Ata
         for index in 0..WORDS_PER_SECTOR {
             let word =
                 u16::from_le_bytes([buffer[offset + index * 2], buffer[offset + index * 2 + 1]]);
-            port_write_u16(DATA_PORT, word);
+            ata_write_data_u16(word);
         }
         io_delay_400ns();
     }
@@ -438,11 +382,15 @@ fn write_sectors_locked(lba: u32, buffer: &[u8], count: usize) -> Result<(), Ata
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn probe_primary_master() -> Result<DeviceInfo, AtaError> {
     let _guard = InterruptSpinGuard::acquire();
+    // SAFETY: InterruptSpinGuard serializes all access to these kernel-owned
+    // device state cells; the raw cells are never exposed to callers.
     unsafe {
         core::ptr::addr_of_mut!(PRIMARY_MASTER_SECTORS).write(0);
         core::ptr::addr_of_mut!(PRIMARY_MASTER_FLUSH_SUPPORTED).write(false);
     }
     let (sector_count, flush_supported) = identify_locked()?;
+    // SAFETY: The same guard remains held, so these writes cannot race ATA
+    // readers or another command path.
     unsafe {
         core::ptr::addr_of_mut!(PRIMARY_MASTER_SECTORS).write(sector_count);
         core::ptr::addr_of_mut!(PRIMARY_MASTER_FLUSH_SUPPORTED).write(flush_supported);
@@ -459,6 +407,8 @@ pub(crate) fn read_sector(lba: u32, buffer: &mut [u8; 512]) -> Result<(), AtaErr
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn read_sectors(lba: u32, buffer: &mut [u8]) -> Result<(), AtaError> {
     let _guard = InterruptSpinGuard::acquire();
+    // SAFETY: The guard serializes access to the kernel-owned initialization
+    // cell and no reference to the mutable static escapes this read.
     let sector_count = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() };
     if sector_count == 0 {
         return Err(AtaError::NotInitialized);
@@ -491,6 +441,8 @@ pub(crate) fn write_sector_deferred(lba: u32, buffer: &[u8; 512]) -> Result<(), 
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn write_sectors_deferred(lba: u32, buffer: &[u8]) -> Result<(), AtaError> {
     let _guard = InterruptSpinGuard::acquire();
+    // SAFETY: The guard serializes access to the kernel-owned initialization
+    // cell and no reference to the mutable static escapes this read.
     let sector_count = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() };
     if sector_count == 0 {
         return Err(AtaError::NotInitialized);
@@ -499,6 +451,8 @@ pub(crate) fn write_sectors_deferred(lba: u32, buffer: &[u8]) -> Result<(), AtaE
     if !buffer.len().is_multiple_of(512) {
         return Err(AtaError::InvalidTransfer);
     }
+    // SAFETY: The same guard protects the flush capability cell for the full
+    // command sequence.
     let flush_supported = unsafe { core::ptr::addr_of!(PRIMARY_MASTER_FLUSH_SUPPORTED).read() };
     if !flush_supported {
         return Err(AtaError::FlushNotSupported);
@@ -509,9 +463,12 @@ pub(crate) fn write_sectors_deferred(lba: u32, buffer: &[u8]) -> Result<(), AtaE
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn flush_cache() -> Result<(), AtaError> {
     let _guard = InterruptSpinGuard::acquire();
+    // SAFETY: The guard serializes the kernel-owned initialization cell read.
     if unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() } == 0 {
         return Err(AtaError::NotInitialized);
     }
+    // SAFETY: The guard remains held while reading the kernel-owned flush
+    // capability cell.
     if !unsafe { core::ptr::addr_of!(PRIMARY_MASTER_FLUSH_SUPPORTED).read() } {
         return Err(AtaError::FlushNotSupported);
     }
@@ -522,13 +479,14 @@ pub(crate) fn flush_cache() -> Result<(), AtaError> {
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn issue_invalid_command_for_test() -> Result<(), AtaError> {
     let _guard = InterruptSpinGuard::acquire();
+    // SAFETY: The guard serializes this test-only read of kernel-owned state.
     if unsafe { core::ptr::addr_of!(PRIMARY_MASTER_SECTORS).read() } == 0 {
         return Err(AtaError::NotInitialized);
     }
-    port_write_u8(DRIVE_HEAD_PORT, 0xa0);
+    ata_write_u8(AtaRegister::DriveHead, 0xa0);
     io_delay_400ns();
     wait_status(WaitPhase::CommandReady, StatusCondition::Ready)?;
-    port_write_u8(STATUS_COMMAND_PORT, 0xff);
+    ata_write_u8(AtaRegister::StatusCommand, 0xff);
     io_delay_400ns();
     wait_status(WaitPhase::ReadComplete, StatusCondition::CommandComplete)?;
     Ok(())
