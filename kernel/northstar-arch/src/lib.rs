@@ -508,6 +508,56 @@ pub mod x86_64 {
         true
     }
 
+    const PAGE_MASK: u64 = PAGE_SIZE - 1;
+    const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
+    const PRESENT: u64 = 1 << 0;
+    const WRITABLE: u64 = 1 << 1;
+    const USER: u64 = 1 << 2;
+    pub const NO_EXECUTE: u64 = 1 << 63;
+    const PF_R: u32 = 4;
+    const PF_W: u32 = 2;
+    const PF_X: u32 = 1;
+
+    pub fn map_user_page(
+        page_table_frame: u64,
+        virtual_address: u64,
+        physical_page: u64,
+        segment_flags: u32,
+        nx_enabled: bool,
+    ) -> bool {
+        if !address_space_frame_valid(page_table_frame)
+            || !address_space_frame_valid(physical_page)
+            || virtual_address < USER_PAGE_BASE
+            || virtual_address >= USER_PAGE_BASE + USER_PAGE_WINDOW_SIZE
+            || virtual_address & PAGE_MASK != 0
+        {
+            return false;
+        }
+        let index = ((virtual_address - USER_PAGE_BASE) / PAGE_SIZE) as usize;
+        if index >= 512
+            || segment_flags & !(PF_R | PF_W | PF_X) != 0
+            || segment_flags & PF_R == 0
+            || segment_flags & (PF_W | PF_X) == (PF_W | PF_X)
+            || segment_flags & PF_X == 0 && !nx_enabled
+            || physical_page & !ADDRESS_MASK != 0
+        {
+            return false;
+        }
+        let mut entry = physical_page | PRESENT | USER;
+        if segment_flags & PF_W != 0 {
+            entry |= WRITABLE;
+        }
+        if segment_flags & PF_X == 0 {
+            entry |= NO_EXECUTE;
+        }
+        // SAFETY: page_table_frame is validated as one aligned frame in the
+        // fixed pool, and index is bounded to one 4-KiB page-table frame.
+        // physical_page and all PTE bits are derived from validated integers;
+        // no raw pointer or arbitrary physical address crosses this interface.
+        unsafe { (page_table_frame as *mut u64).add(index).write(entry) };
+        true
+    }
+
     pub fn enable_nx_if_supported() -> bool {
         let maximum = core::arch::x86_64::__cpuid(0x8000_0000).eax;
         let supported = maximum >= 0x8000_0001
@@ -882,6 +932,39 @@ mod tests {
             0x0010_1000,
             0x4000_0000,
             0x0010_3000,
+        ));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn user_page_write_boundary_rejects_invalid_handles_and_permissions() {
+        assert!(!super::x86_64::map_user_page(
+            0x0010_0001,
+            0x4000_0000,
+            0x0010_1000,
+            4,
+            true,
+        ));
+        assert!(!super::x86_64::map_user_page(
+            0x0010_0000,
+            0x4020_0000,
+            0x0010_1000,
+            4,
+            true,
+        ));
+        assert!(!super::x86_64::map_user_page(
+            0x0010_0000,
+            0x4000_0000,
+            0x0010_1000,
+            6,
+            true,
+        ));
+        assert!(!super::x86_64::map_user_page(
+            0x0010_0000,
+            0x4000_0000,
+            0x4000_0000,
+            4,
+            true,
         ));
     }
 }

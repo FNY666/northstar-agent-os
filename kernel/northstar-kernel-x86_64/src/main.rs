@@ -14,6 +14,7 @@ use northstar_arch::x86_64::{
     enable_nx_if_supported as arch_enable_nx_if_supported,
     install_tss_and_idt as arch_install_tss_and_idt, io_read_u8, io_write_u8,
     invalidate_user_page as arch_invalidate_user_page, set_tss_rsp0 as arch_set_tss_rsp0,
+    map_user_page as arch_map_user_page,
     vga_clear_or_scroll, vga_cursor_position, vga_set_cursor_position, vga_write_cell,
 };
 #[cfg(northstar_fat16_boot)]
@@ -62,8 +63,6 @@ use elf_loader::{
 mod demand_page;
 use demand_page::{candidate_page, MAX_DEMAND_PAGES};
 mod brk;
-mod page_table;
-use page_table::user_leaf_entry;
 #[allow(dead_code)]
 mod ata_pio;
 mod host_wait;
@@ -75,7 +74,7 @@ mod file_abi;
 #[cfg(northstar_fat16_boot)]
 use file_abi::{FileTable, TableError, MAX_OPEN_FILES, MAX_READ_BYTES, MAX_WRITE_BYTES};
 #[cfg(northstar_elf_page_permissions_test)]
-use page_table::NO_EXECUTE;
+use northstar_arch::x86_64::NO_EXECUTE;
 
 const PAGE_SIZE: usize = ELF_PAGE_SIZE;
 const USER_BASE: u64 = 0x4000_0000;
@@ -936,30 +935,6 @@ fn set_tss_rsp0(stack_top: u64) {
 
 fn enable_nx_if_supported() -> bool {
     arch_enable_nx_if_supported()
-}
-
-unsafe fn map_user_page(
-    pt: *mut u64,
-    virtual_address: u64,
-    physical_page: *const u8,
-    segment_flags: u32,
-    nx_enabled: bool,
-) -> bool {
-    if !(USER_BASE..USER_BASE + USER_WINDOW_SIZE).contains(&virtual_address)
-        || virtual_address & (PAGE_SIZE as u64 - 1) != 0
-        || physical_page as u64 & (PAGE_SIZE as u64 - 1) != 0
-    {
-        return false;
-    }
-    let index = ((virtual_address - USER_BASE) / PAGE_SIZE as u64) as usize;
-    if index >= 512 {
-        return false;
-    }
-    let Some(entry) = user_leaf_entry(physical_page as u64, segment_flags, nx_enabled) else {
-        return false;
-    };
-    unsafe { pt.add(index).write(entry) };
-    true
 }
 
 fn resolve_demand_zero_page(
@@ -2581,10 +2556,10 @@ fn spawn_fat16_child(
                 physical as *mut u8,
                 PAGE_SIZE,
             );
-            if !map_user_page(
-                pt,
+            if !arch_map_user_page(
+                pt as u64,
                 mapping.virtual_address,
-                physical as *const u8,
+                physical,
                 mapping.flags,
                 nx_enabled,
             ) {
@@ -2596,21 +2571,19 @@ fn spawn_fat16_child(
     let stack_frame = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count];
     let private_frame = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1];
     let kernel_stack = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count + 2];
-    if !unsafe {
-        map_user_page(
-            pt,
+    if !(arch_map_user_page(
+            pt as u64,
             USER_STACK_PAGE,
-            stack_frame as *const u8,
+            stack_frame,
             PF_R | PF_W,
             nx_enabled,
-        ) && map_user_page(
-            pt,
+        ) && arch_map_user_page(
+            pt as u64,
             USER_PRIVATE_PAGE,
-            private_frame as *const u8,
+            private_frame,
             PF_R | PF_W,
             nx_enabled,
-        )
-    } {
+        )) {
         let _ = release_owned_frames(&mut owned_frames);
         return Err(ABI_EXEC_FORMAT);
     }
@@ -2862,10 +2835,10 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
                 physical as *mut u8,
                 PAGE_SIZE,
             );
-            if !map_user_page(
-                a_pt,
+            if !arch_map_user_page(
+                a_pt as u64,
                 mapping.virtual_address,
-                physical as *const u8,
+                physical,
                 mapping.flags,
                 nx_enabled,
             ) {
@@ -2890,30 +2863,26 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
         }
     }
     let a_stack_frame = a_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count];
-    if !unsafe {
-        map_user_page(
-            a_pt,
+    if !arch_map_user_page(
+            a_pt as u64,
             USER_STACK_PAGE,
-            a_stack_frame as *const u8,
+            a_stack_frame,
             PF_R | PF_W,
             nx_enabled,
-        )
-    } {
+        ) {
         release_owned_frames(&mut a_frames);
         return false;
     }
     #[cfg(northstar_fat16_process_test)]
     let a_private_frame = a_frames.addresses[PAGE_TABLE_FRAME_COUNT + loaded.page_count + 1];
     #[cfg(northstar_fat16_process_test)]
-    if !unsafe {
-        map_user_page(
-            a_pt,
+    if !arch_map_user_page(
+            a_pt as u64,
             USER_PRIVATE_PAGE,
-            a_private_frame as *const u8,
+            a_private_frame,
             PF_R | PF_W,
             nx_enabled,
-        )
-    } {
+        ) {
         release_owned_frames(&mut a_frames);
         return false;
     }
@@ -2972,31 +2941,25 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
         release_owned_frames(&mut a_frames);
         return false;
     }
-    if !unsafe {
-        map_user_page(
-            b_pt,
+    if !arch_map_user_page(
+            b_pt as u64,
             USER_CODE,
-            b_frames.addresses[PAGE_TABLE_FRAME_COUNT] as *const u8,
+            b_frames.addresses[PAGE_TABLE_FRAME_COUNT],
             PF_R | PF_X,
             nx_enabled,
-        )
-    } || !unsafe {
-        map_user_page(
-            b_pt,
+        ) || !arch_map_user_page(
+            b_pt as u64,
             USER_STACK_PAGE,
-            b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 1] as *const u8,
+            b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 1],
             PF_R | PF_W,
             nx_enabled,
-        )
-    } || !unsafe {
-        map_user_page(
-            b_pt,
+        ) || !arch_map_user_page(
+            b_pt as u64,
             USER_PRIVATE_PAGE,
-            b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 2] as *const u8,
+            b_frames.addresses[PAGE_TABLE_FRAME_COUNT + 2],
             PF_R | PF_W,
             nx_enabled,
-        )
-    } {
+        ) {
         release_owned_frames(&mut b_frames);
         release_owned_frames(&mut a_frames);
         return false;
@@ -3198,10 +3161,10 @@ fn create_process_child(
                 physical as *mut u8,
                 PAGE_SIZE,
             );
-            if !map_user_page(
-                pt,
+            if !arch_map_user_page(
+                pt as u64,
                 mapping.virtual_address,
-                physical as *const u8,
+                physical,
                 mapping.flags,
                 nx_enabled,
             ) {
@@ -3246,21 +3209,19 @@ fn create_process_child(
             return None;
         }
     }
-    if !unsafe {
-        map_user_page(
-            pt,
+    if !(arch_map_user_page(
+            pt as u64,
             USER_STACK_PAGE,
-            user_stack as *const u8,
+            user_stack,
             PF_R | PF_W,
             nx_enabled,
-        ) && map_user_page(
-            pt,
+        ) && arch_map_user_page(
+            pt as u64,
             USER_PRIVATE_PAGE,
-            private_page as *const u8,
+            private_page,
             PF_R | PF_W,
             nx_enabled,
-        )
-    } {
+        )) {
         let _ = release_owned_frames(&mut owned_frames);
         return None;
     }
