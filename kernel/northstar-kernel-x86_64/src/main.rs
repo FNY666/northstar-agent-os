@@ -10,7 +10,8 @@ use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, write_bytes};
 use core::slice::from_raw_parts;
 use northstar_arch::{X86IoPort};
 use northstar_arch::x86_64::{
-    io_read_u8, io_write_u8, vga_clear_or_scroll, vga_cursor_position,
+    install_tss_and_idt as arch_install_tss_and_idt, io_read_u8, io_write_u8,
+    set_tss_rsp0 as arch_set_tss_rsp0, vga_clear_or_scroll, vga_cursor_position,
     vga_set_cursor_position, vga_write_cell,
 };
 use northstar_kernel_core::agent_contract::{CapabilityHandle, CapabilityRights, NamespaceId};
@@ -98,10 +99,8 @@ const FRAME_TEST_POOL_FRAMES: usize = 24;
 const HIGH_FRAME_TEST_LOW_END: u64 = 0x0400_0000;
 #[cfg(not(northstar_fat16_boot))]
 const BOOT_ELF_SIZE_ADDR: u64 = 0x0600;
-const KERNEL_CODE_SELECTOR: u16 = 0x18;
 const USER_DATA_SELECTOR: u64 = 0x23;
 const USER_CODE_SELECTOR: u64 = 0x2b;
-const TSS_SELECTOR: u16 = 0x30;
 const IDT_TIMER_VECTOR: u64 = 32;
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 const IDT_KEYBOARD_VECTOR: u64 = 33;
@@ -236,27 +235,6 @@ struct FpuState([u8; 512]);
  * bitmap offset is set to 104 while the descriptor limit is 103, so CPL3 I/O
  * instructions are denied. User RFLAGS keep IOPL=0 and enable IF for IRQ0.
  */
-#[repr(C, align(16))]
-struct TssBytes([u8; 104]);
-
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-struct IdtEntry {
-    offset_low: u16,
-    selector: u16,
-    ist: u8,
-    attributes: u8,
-    offset_middle: u16,
-    offset_high: u32,
-    reserved: u32,
-}
-
-#[repr(C, packed)]
-struct IdtRegister {
-    limit: u16,
-    base: u64,
-}
-
 #[derive(Clone, Copy)]
 struct OwnedFrames {
     addresses: [u64; MAX_TASK_OWNED_FRAMES],
@@ -320,19 +298,7 @@ const EMPTY_RUNTIME_TASK: RuntimeTask = RuntimeTask {
     ))]
     free_count_before_allocation: 0,
 };
-const EMPTY_IDT_ENTRY: IdtEntry = IdtEntry {
-    offset_low: 0,
-    selector: 0,
-    ist: 0,
-    attributes: 0,
-    offset_middle: 0,
-    offset_high: 0,
-    reserved: 0,
-};
-
 static mut KERNEL: MaybeUninit<Kernel> = MaybeUninit::uninit();
-static mut IDT: [IdtEntry; 256] = [EMPTY_IDT_ENTRY; 256];
-static mut TSS_BYTES: TssBytes = TssBytes([0; 104]);
 static mut RUNTIME_TASKS: [RuntimeTask; MAX_RUNTIME_TASKS] =
     [EMPTY_RUNTIME_TASK; MAX_RUNTIME_TASKS];
 static mut FRAME_ALLOCATOR: FrameAllocator = FrameAllocator::empty();
@@ -482,9 +448,6 @@ static mut IDLE_FPU_STATE: FpuState = FpuState([0; 512]);
 static PROCESS_CHILD_ELF: &[u8] = include_bytes!(env!("NORTHSTAR_PROCESS_CHILD_ELF"));
 
 unsafe extern "C" {
-    static isr_stub_table: [u64; 256];
-    static mut gdt_tss_low: u64;
-    static mut gdt_tss_high: u64;
     static __kernel_end: u8;
     static mut __pd: [u64; 512];
     static user_b_image_start: u8;
@@ -965,10 +928,7 @@ pub(crate) fn monotonic_timer_ticks() -> u32 {
 }
 
 fn set_tss_rsp0(stack_top: u64) {
-    unsafe {
-        let tss = addr_of_mut!(TSS_BYTES.0).cast::<u8>();
-        tss.add(4).cast::<u64>().write_unaligned(stack_top);
-    }
+    let _ = arch_set_tss_rsp0(stack_top);
 }
 
 fn enable_nx_if_supported() -> bool {
@@ -3767,49 +3727,7 @@ fn reap_inactive_process_children(kernel: &mut Kernel, current_slot: usize) {
 }
 
 fn install_tss_and_idt() {
-    unsafe {
-        let tss_bytes = addr_of_mut!(TSS_BYTES.0).cast::<u8>();
-        write_bytes(tss_bytes, 0, 104);
-        set_tss_rsp0(kernel_stack_for_task(0));
-        tss_bytes.add(102).cast::<u16>().write_unaligned(104u16);
-        let base = tss_bytes as u64;
-        let limit = (size_of::<TssBytes>() - 1) as u64;
-        let low = (limit & 0xffff)
-            | ((base & 0xffff) << 16)
-            | (((base >> 16) & 0xff) << 32)
-            | (0x89u64 << 40)
-            | (((limit >> 16) & 0xf) << 48)
-            | (((base >> 24) & 0xff) << 56);
-        let high = base >> 32;
-        addr_of_mut!(gdt_tss_low).write_unaligned(low);
-        addr_of_mut!(gdt_tss_high).write_unaligned(high);
-        asm!("ltr {0:x}", in(reg) TSS_SELECTOR, options(nomem, nostack, preserves_flags));
-
-        let idt_ptr = addr_of_mut!(IDT).cast::<IdtEntry>();
-        let stubs = addr_of!(isr_stub_table).cast::<u64>();
-        for vector in 0..256usize {
-            let handler = stubs.add(vector).read();
-            let attributes = if vector as u64 == IDT_SYSCALL_VECTOR {
-                0xee
-            } else {
-                0x8e
-            };
-            idt_ptr.add(vector).write(IdtEntry {
-                offset_low: handler as u16,
-                selector: KERNEL_CODE_SELECTOR,
-                ist: 0,
-                attributes,
-                offset_middle: (handler >> 16) as u16,
-                offset_high: (handler >> 32) as u32,
-                reserved: 0,
-            });
-        }
-        let idtr = IdtRegister {
-            limit: (size_of::<IdtEntry>() * 256 - 1) as u16,
-            base: idt_ptr as u64,
-        };
-        asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack, preserves_flags));
-    }
+    let _ = arch_install_tss_and_idt(kernel_stack_for_task(0));
 }
 
 unsafe fn make_initial_frame(index: usize, user_rip: u64) -> *mut TrapFrame {

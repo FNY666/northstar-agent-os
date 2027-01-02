@@ -252,7 +252,8 @@ pub mod aarch64 {
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64 {
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::mem::size_of;
+    use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
     use super::{Arch, AtaRegister, X86IoPort};
 
@@ -262,6 +263,112 @@ pub mod x86_64 {
     const VGA_COLUMNS: usize = 80;
     static VGA_ROW: AtomicUsize = AtomicUsize::new(0);
     static VGA_COLUMN: AtomicUsize = AtomicUsize::new(0);
+
+    const KERNEL_CODE_SELECTOR: u16 = 0x18;
+    const TSS_SELECTOR: u16 = 0x30;
+    const IDT_SYSCALL_VECTOR: usize = 128;
+
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct IdtEntry {
+        offset_low: u16,
+        selector: u16,
+        ist: u8,
+        attributes: u8,
+        offset_middle: u16,
+        offset_high: u32,
+        reserved: u32,
+    }
+
+    #[repr(C, packed)]
+    struct IdtRegister {
+        limit: u16,
+        base: u64,
+    }
+
+    static mut IDT: [IdtEntry; 256] = [IdtEntry {
+        offset_low: 0,
+        selector: 0,
+        ist: 0,
+        attributes: 0,
+        offset_middle: 0,
+        offset_high: 0,
+        reserved: 0,
+    }; 256];
+    static TSS_BYTES: [AtomicU8; 104] = [const { AtomicU8::new(0) }; 104];
+
+    extern "C" {
+        static isr_stub_table: [u64; 256];
+        static gdt_tss_low: u64;
+        static gdt_tss_high: u64;
+    }
+
+    pub const fn tss_stack_top_valid(stack_top: u64) -> bool {
+        stack_top != 0 && stack_top & 0xf == 0
+    }
+
+    pub fn set_tss_rsp0(stack_top: u64) -> bool {
+        if !tss_stack_top_valid(stack_top) {
+            return false;
+        }
+        for (offset, byte) in stack_top.to_ne_bytes().into_iter().enumerate() {
+            TSS_BYTES[4 + offset].store(byte, Ordering::Relaxed);
+        }
+        true
+    }
+
+    pub fn install_tss_and_idt(kernel_stack_top: u64) -> bool {
+        if !tss_stack_top_valid(kernel_stack_top) {
+            return false;
+        }
+        // SAFETY: This routine owns the fixed 104-byte TSS and 256-entry IDT
+        // storage above. The only external data is the linker-provided ISR
+        // table and fixed GDT descriptor slots; no caller-supplied address is
+        // dereferenced. The stack top is validated and descriptor offsets are
+        // generated exclusively from those fixed objects.
+        unsafe {
+            for byte in &TSS_BYTES {
+                byte.store(0, Ordering::Relaxed);
+            }
+            set_tss_rsp0(kernel_stack_top);
+            TSS_BYTES[102].store(104u8, Ordering::Relaxed);
+            TSS_BYTES[103].store(0, Ordering::Relaxed);
+            let base = TSS_BYTES.as_ptr() as u64;
+            let limit = (size_of::<[u8; 104]>() - 1) as u64;
+            let low = (limit & 0xffff)
+                | ((base & 0xffff) << 16)
+                | (((base >> 16) & 0xff) << 32)
+                | (0x89u64 << 40)
+                | (((limit >> 16) & 0xf) << 48)
+                | (((base >> 24) & 0xff) << 56);
+            core::ptr::addr_of!(gdt_tss_low).cast_mut().write_unaligned(low);
+            core::ptr::addr_of!(gdt_tss_high)
+                .cast_mut()
+                .write_unaligned(base >> 32);
+            core::arch::asm!("ltr {0:x}", in(reg) TSS_SELECTOR, options(nomem, nostack, preserves_flags));
+
+            let idt_ptr = core::ptr::addr_of_mut!(IDT).cast::<IdtEntry>();
+            let stubs = core::ptr::addr_of!(isr_stub_table).cast::<u64>();
+            for vector in 0..256usize {
+                let handler = stubs.add(vector).read();
+                idt_ptr.add(vector).write(IdtEntry {
+                    offset_low: handler as u16,
+                    selector: KERNEL_CODE_SELECTOR,
+                    ist: 0,
+                    attributes: if vector == IDT_SYSCALL_VECTOR { 0xee } else { 0x8e },
+                    offset_middle: (handler >> 16) as u16,
+                    offset_high: (handler >> 32) as u32,
+                    reserved: 0,
+                });
+            }
+            let idtr = IdtRegister {
+                limit: (size_of::<IdtEntry>() * 256 - 1) as u16,
+                base: idt_ptr as u64,
+            };
+            core::arch::asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack, preserves_flags));
+        }
+        true
+    }
 
     pub fn vga_cursor_position() -> (usize, usize) {
         (
@@ -520,5 +627,13 @@ mod tests {
         assert!(!super::x86_64::vga_set_cursor_position(25, 0));
         assert!(!super::x86_64::vga_set_cursor_position(0, 80));
         assert_eq!(super::x86_64::vga_cursor_position(), (3, 7));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn tss_stack_top_boundary_rejects_zero_and_unaligned_values() {
+        assert!(super::x86_64::tss_stack_top_valid(0x8000));
+        assert!(!super::x86_64::tss_stack_top_valid(0));
+        assert!(!super::x86_64::tss_stack_top_valid(0x8001));
     }
 }
