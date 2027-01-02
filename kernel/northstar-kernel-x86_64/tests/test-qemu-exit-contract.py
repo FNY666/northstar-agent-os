@@ -42,8 +42,8 @@ class QemuExitContractTests(unittest.TestCase):
 
     def test_guest_port_matches_the_debug_exit_device(self):
         source = (ROOT / "src/main.rs").read_text()
-        self.assertTrue('in("dx") 0xf4u16' in source)
-        self.assertTrue('in("al") code' in source)
+        self.assertIn("io_write_u8(X86IoPort::DebugExit, code)", source)
+        self.assertIn("use northstar_arch::{X86IoPort};", source)
 
 
 if __name__ == "__main__":

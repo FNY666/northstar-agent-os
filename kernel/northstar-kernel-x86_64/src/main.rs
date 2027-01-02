@@ -8,6 +8,8 @@ use core::panic::PanicInfo;
 use core::ptr::read_volatile;
 use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, write_bytes};
 use core::slice::from_raw_parts;
+use northstar_arch::{X86IoPort};
+use northstar_arch::x86_64::{io_read_u8, io_write_u8};
 use northstar_kernel_core::agent_contract::{CapabilityHandle, CapabilityRights, NamespaceId};
 #[cfg(all(
     not(northstar_timer_preemption_test),
@@ -492,29 +494,13 @@ unsafe extern "C" {
     fn kernel_idle_enter(stack_top: u64) -> !;
 }
 
-fn port_out(port: u16, value: u8) {
-    unsafe {
-        asm!(
-            "out dx, al",
-            in("dx") port,
-            in("al") value,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
+fn port_out(port: X86IoPort, value: u8) {
+    io_write_u8(port, value);
 }
 
 #[cfg(northstar_fat16_boot)]
-fn port_in(port: u16) -> u8 {
-    let value: u8;
-    unsafe {
-        asm!(
-            "in al, dx",
-            in("dx") port,
-            out("al") value,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    value
+fn port_in(port: X86IoPort) -> u8 {
+    io_read_u8(port)
 }
 
 fn fpu_features_available() -> bool {
@@ -525,7 +511,7 @@ fn fpu_features_available() -> bool {
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 fn ps2_wait_input_clear() -> bool {
     for _ in 0..100_000 {
-        if port_in(0x64) & 0x02 == 0 {
+        if port_in(X86IoPort::Ps2StatusCommand) & 0x02 == 0 {
             return true;
         }
         core::hint::spin_loop();
@@ -536,8 +522,8 @@ fn ps2_wait_input_clear() -> bool {
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 fn ps2_wait_output() -> Option<u8> {
     for _ in 0..100_000 {
-        if port_in(0x64) & 0x01 != 0 {
-            return Some(port_in(0x60));
+        if port_in(X86IoPort::Ps2StatusCommand) & 0x01 != 0 {
+            return Some(port_in(X86IoPort::Ps2Data));
         }
         core::hint::spin_loop();
     }
@@ -548,15 +534,15 @@ fn ps2_wait_output() -> Option<u8> {
 fn initialize_ps2_keyboard() -> bool {
     // Discard stale controller output before changing the first-port config.
     for _ in 0..32 {
-        if port_in(0x64) & 0x01 == 0 {
+        if port_in(X86IoPort::Ps2StatusCommand) & 0x01 == 0 {
             break;
         }
-        let _ = port_in(0x60);
+        let _ = port_in(X86IoPort::Ps2Data);
     }
     if !ps2_wait_input_clear() {
         return false;
     }
-    port_out(0x64, 0x20); // Read controller configuration byte.
+    port_out(X86IoPort::Ps2StatusCommand, 0x20); // Read controller configuration byte.
     let Some(mut config) = ps2_wait_output() else {
         return false;
     };
@@ -565,40 +551,40 @@ fn initialize_ps2_keyboard() -> bool {
     if !ps2_wait_input_clear() {
         return false;
     }
-    port_out(0x64, 0x60);
+    port_out(X86IoPort::Ps2StatusCommand, 0x60);
     if !ps2_wait_input_clear() {
         return false;
     }
-    port_out(0x60, config);
+    port_out(X86IoPort::Ps2Data, config);
     if !ps2_wait_input_clear() {
         return false;
     }
-    port_out(0x64, 0xae); // Enable the first PS/2 port.
+    port_out(X86IoPort::Ps2StatusCommand, 0xae); // Enable the first PS/2 port.
     if !ps2_wait_input_clear() {
         return false;
     }
-    port_out(0x60, 0xf4); // Enable keyboard scanning.
+    port_out(X86IoPort::Ps2Data, 0xf4); // Enable keyboard scanning.
     ps2_wait_output() == Some(0xfa)
 }
 
 fn initialize_pic_pit(timer_enabled: bool, keyboard_enabled: bool) {
     // Mask both legacy PICs before remapping IRQs away from CPU exceptions.
-    port_out(0x21, 0xff);
-    port_out(0xa1, 0xff);
-    port_out(0x20, 0x11);
-    port_out(0xa0, 0x11);
-    port_out(0x21, 0x20);
-    port_out(0xa1, 0x28);
-    port_out(0x21, 0x04);
-    port_out(0xa1, 0x02);
-    port_out(0x21, 0x01);
-    port_out(0xa1, 0x01);
+    port_out(X86IoPort::PicMasterData, 0xff);
+    port_out(X86IoPort::PicSlaveData, 0xff);
+    port_out(X86IoPort::PicMasterCommand, 0x11);
+    port_out(X86IoPort::PicSlaveCommand, 0x11);
+    port_out(X86IoPort::PicMasterData, 0x20);
+    port_out(X86IoPort::PicSlaveData, 0x28);
+    port_out(X86IoPort::PicMasterData, 0x04);
+    port_out(X86IoPort::PicSlaveData, 0x02);
+    port_out(X86IoPort::PicMasterData, 0x01);
+    port_out(X86IoPort::PicSlaveData, 0x01);
 
     // Program PIT channel 0 in square-wave mode at a bounded 100 Hz rate.
     let divisor = (PIT_INPUT_HZ / PIT_TARGET_HZ) as u16;
-    port_out(0x43, 0x36);
-    port_out(0x40, divisor as u8);
-    port_out(0x40, (divisor >> 8) as u8);
+    port_out(X86IoPort::PitCommand, 0x36);
+    port_out(X86IoPort::PitChannel0, divisor as u8);
+    port_out(X86IoPort::PitChannel0, (divisor >> 8) as u8);
 
     // Keep test IRQ policy intact while enabling only explicitly requested devices.
     let mut master_mask = 0xffu8;
@@ -612,8 +598,8 @@ fn initialize_pic_pit(timer_enabled: bool, keyboard_enabled: bool) {
     if keyboard_ready {
         master_mask &= !0x02;
     }
-    port_out(0x21, master_mask);
-    port_out(0xa1, 0xff);
+    port_out(X86IoPort::PicMasterData, master_mask);
+    port_out(X86IoPort::PicSlaveData, 0xff);
     if timer_enabled {
         serial_write(b"NORTHSTAR_TIMER_READY hz=100 vector=32\r\n");
     } else {
@@ -627,38 +613,24 @@ fn initialize_pic_pit(timer_enabled: bool, keyboard_enabled: bool) {
 }
 
 fn serial_init() {
-    port_out(0x3f9, 0x00);
-    port_out(0x3fb, 0x80);
-    port_out(0x3f8, 0x01);
-    port_out(0x3f9, 0x00);
-    port_out(0x3fb, 0x03);
-    port_out(0x3fa, 0xc7);
-    port_out(0x3fc, 0x0b);
+    port_out(X86IoPort::SerialInterruptEnable, 0x00);
+    port_out(X86IoPort::SerialLineControl, 0x80);
+    port_out(X86IoPort::SerialData, 0x01);
+    port_out(X86IoPort::SerialInterruptEnable, 0x00);
+    port_out(X86IoPort::SerialLineControl, 0x03);
+    port_out(X86IoPort::SerialInterruptIdentFifo, 0xc7);
+    port_out(X86IoPort::SerialModemControl, 0x0b);
 }
 
 fn serial_write_byte(byte: u8) {
-    unsafe {
-        let mut spins = 0u32;
-        while spins < 1_000_000 {
-            let status: u8;
-            asm!(
-                "in al, dx",
-                in("dx") 0x3fdu16,
-                out("al") status,
-                options(nomem, nostack, preserves_flags)
-            );
-            if status & 0x20 != 0 {
-                break;
-            }
-            spins += 1;
+    let mut spins = 0u32;
+    while spins < 1_000_000 {
+        if io_read_u8(X86IoPort::SerialLineStatus) & 0x20 != 0 {
+            break;
         }
-        asm!(
-            "out dx, al",
-            in("dx") 0x3f8u16,
-            in("al") byte,
-            options(nomem, nostack, preserves_flags)
-        );
+        spins += 1;
     }
+    io_write_u8(X86IoPort::SerialData, byte);
 }
 
 fn serial_write(text: &[u8]) {
@@ -672,10 +644,10 @@ fn vga_update_cursor() {
     let row = unsafe { addr_of!(VGA_ROW).read() };
     let column = unsafe { addr_of!(VGA_COLUMN).read() };
     let position = (row * 80 + column) as u16;
-    port_out(0x3d4, 0x0f);
-    port_out(0x3d5, position as u8);
-    port_out(0x3d4, 0x0e);
-    port_out(0x3d5, (position >> 8) as u8);
+    port_out(X86IoPort::VgaCursorIndex, 0x0f);
+    port_out(X86IoPort::VgaCursorData, position as u8);
+    port_out(X86IoPort::VgaCursorIndex, 0x0e);
+    port_out(X86IoPort::VgaCursorData, (position >> 8) as u8);
 }
 
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
@@ -769,8 +741,8 @@ fn console_write(text: &[u8]) {
 ))]
 fn serial_read_byte() -> u8 {
     loop {
-        if port_in(0x3fd) & 0x01 != 0 {
-            return port_in(0x3f8);
+        if port_in(X86IoPort::SerialLineStatus) & 0x01 != 0 {
+            return port_in(X86IoPort::SerialData);
         }
         core::hint::spin_loop();
     }
@@ -943,14 +915,7 @@ fn serial_write_u32(mut value: u32) {
 }
 
 fn exit_qemu(code: u8) -> ! {
-    unsafe {
-        asm!(
-            "out dx, al",
-            in("dx") 0xf4u16,
-            in("al") code,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
+    io_write_u8(X86IoPort::DebugExit, code);
     loop {
         unsafe { asm!("cli; hlt", options(nomem, nostack)) };
     }
@@ -4810,9 +4775,9 @@ fn schedule_after_current(frame: *mut TrapFrame) -> *mut TrapFrame {
 
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 fn handle_keyboard_interrupt() {
-    let status = port_in(0x64);
+    let status = port_in(X86IoPort::Ps2StatusCommand);
     if status & 0x01 != 0 && status & 0xc0 == 0 && status & 0x20 == 0 {
-        let scan_code = port_in(0x60);
+        let scan_code = port_in(X86IoPort::Ps2Data);
         let decoder = unsafe { &mut *addr_of_mut!(KEYBOARD_DECODER) };
         if let Some(byte) = decoder.feed(scan_code) {
             // IF is clear in the IRQ gate, so this single-CPU producer cannot
@@ -4820,13 +4785,13 @@ fn handle_keyboard_interrupt() {
             unsafe { (&mut *addr_of_mut!(KEYBOARD_QUEUE)).push(byte) };
         }
     }
-    port_out(0x20, 0x20); // IRQ1 is serviced by the master 8259 PIC.
+    port_out(X86IoPort::PicMasterCommand, 0x20); // IRQ1 is serviced by the master 8259 PIC.
 }
 
 fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     // Acknowledge IRQ0 before any context switch so the master PIC can deliver
     // later ticks while this user task is running.
-    port_out(0x20, 0x20);
+    port_out(X86IoPort::PicMasterCommand, 0x20);
     let ticks = unsafe {
         let value = addr_of!(OBSERVED_TIMER_TICKS).read().saturating_add(1);
         addr_of_mut!(OBSERVED_TIMER_TICKS).write(value);

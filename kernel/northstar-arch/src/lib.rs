@@ -43,6 +43,52 @@ impl AtaRegister {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum X86IoPort {
+    Ps2Data,
+    Ps2StatusCommand,
+    PicMasterCommand,
+    PicMasterData,
+    PicSlaveCommand,
+    PicSlaveData,
+    PitChannel0,
+    PitCommand,
+    SerialData,
+    SerialInterruptEnable,
+    SerialInterruptIdentFifo,
+    SerialLineControl,
+    SerialModemControl,
+    SerialLineStatus,
+    VgaCursorIndex,
+    VgaCursorData,
+    DebugExit,
+}
+
+impl X86IoPort {
+    pub const fn from_port(port: u16) -> Option<Self> {
+        match port {
+            0x60 => Some(Self::Ps2Data),
+            0x64 => Some(Self::Ps2StatusCommand),
+            0x20 => Some(Self::PicMasterCommand),
+            0x21 => Some(Self::PicMasterData),
+            0xa0 => Some(Self::PicSlaveCommand),
+            0xa1 => Some(Self::PicSlaveData),
+            0x40 => Some(Self::PitChannel0),
+            0x43 => Some(Self::PitCommand),
+            0x3f8 => Some(Self::SerialData),
+            0x3f9 => Some(Self::SerialInterruptEnable),
+            0x3fa => Some(Self::SerialInterruptIdentFifo),
+            0x3fb => Some(Self::SerialLineControl),
+            0x3fc => Some(Self::SerialModemControl),
+            0x3fd => Some(Self::SerialLineStatus),
+            0x3d4 => Some(Self::VgaCursorIndex),
+            0x3d5 => Some(Self::VgaCursorData),
+            0xf4 => Some(Self::DebugExit),
+            _ => None,
+        }
+    }
+}
+
 /// Common boot message path used by both architecture implementations.
 pub fn boot_banner<A: Arch>(arch: &A, name: &[u8]) {
     arch.serial_write(b"Northstar ");
@@ -198,9 +244,59 @@ pub mod aarch64 {
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64 {
-    use super::{Arch, AtaRegister};
+    use super::{Arch, AtaRegister, X86IoPort};
 
     pub const COM1: u16 = 0x3f8;
+
+    const fn io_port(register: X86IoPort) -> u16 {
+        match register {
+            X86IoPort::Ps2Data => 0x60,
+            X86IoPort::Ps2StatusCommand => 0x64,
+            X86IoPort::PicMasterCommand => 0x20,
+            X86IoPort::PicMasterData => 0x21,
+            X86IoPort::PicSlaveCommand => 0xa0,
+            X86IoPort::PicSlaveData => 0xa1,
+            X86IoPort::PitChannel0 => 0x40,
+            X86IoPort::PitCommand => 0x43,
+            X86IoPort::SerialData => 0x3f8,
+            X86IoPort::SerialInterruptEnable => 0x3f9,
+            X86IoPort::SerialInterruptIdentFifo => 0x3fa,
+            X86IoPort::SerialLineControl => 0x3fb,
+            X86IoPort::SerialModemControl => 0x3fc,
+            X86IoPort::SerialLineStatus => 0x3fd,
+            X86IoPort::VgaCursorIndex => 0x3d4,
+            X86IoPort::VgaCursorData => 0x3d5,
+            X86IoPort::DebugExit => 0xf4,
+        }
+    }
+
+    pub fn io_read_u8(register: X86IoPort) -> u8 {
+        let value: u8;
+        // SAFETY: X86IoPort is a closed set of fixed legacy device ports.
+        // Callers cannot provide an arbitrary port or memory address.
+        unsafe {
+            core::arch::asm!(
+                "in al, dx",
+                in("dx") io_port(register),
+                out("al") value,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        value
+    }
+
+    pub fn io_write_u8(register: X86IoPort, value: u8) {
+        // SAFETY: X86IoPort maps only to the fixed legacy device set; value is
+        // passed by register and cannot become an address.
+        unsafe {
+            core::arch::asm!(
+                "out dx, al",
+                in("dx") io_port(register),
+                in("al") value,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+    }
 
     const fn ata_port(register: AtaRegister) -> u16 {
         match register {
@@ -330,5 +426,16 @@ mod tests {
         assert_eq!(super::AtaRegister::from_port(0), None);
         assert_eq!(super::AtaRegister::from_port(0x1f8), None);
         assert_eq!(super::AtaRegister::from_port(u16::MAX), None);
+    }
+
+    #[test]
+    fn x86_io_port_boundary_rejects_unlisted_and_out_of_range_ports() {
+        assert_eq!(
+            super::X86IoPort::from_port(0x3f8),
+            Some(super::X86IoPort::SerialData)
+        );
+        assert_eq!(super::X86IoPort::from_port(0x62), None);
+        assert_eq!(super::X86IoPort::from_port(0x3fe), None);
+        assert_eq!(super::X86IoPort::from_port(u16::MAX), None);
     }
 }
