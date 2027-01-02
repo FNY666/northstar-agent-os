@@ -16,6 +16,12 @@ use northstar_arch::x86_64::{
     invalidate_user_page as arch_invalidate_user_page, set_tss_rsp0 as arch_set_tss_rsp0,
     map_user_page as arch_map_user_page,
     zero_frame as arch_zero_frame,
+    current_task_id as arch_current_task_id,
+    current_task_index as arch_current_task_index,
+    idle_context_active as arch_idle_context_active,
+    set_current_task_id as arch_set_current_task_id,
+    set_current_task_index as arch_set_current_task_index,
+    set_idle_context_active as arch_set_idle_context_active,
     vga_clear_or_scroll, vga_cursor_position, vga_set_cursor_position, vga_write_cell,
 };
 #[cfg(any(
@@ -352,9 +358,6 @@ static mut KEYBOARD_INPUT_REPORTED: bool = false;
 static mut NX_ENABLED: bool = false;
 #[unsafe(no_mangle)]
 static mut USER_FPU_STATES: [FpuState; MAX_RUNTIME_TASKS] = [FpuState([0; 512]); MAX_RUNTIME_TASKS];
-#[unsafe(no_mangle)]
-static mut CURRENT_TASK_INDEX: usize = 0;
-static mut CURRENT_TASK_ID: u32 = ROOT_TASK_ID.get();
 static mut OBSERVED_RING3_MASK: u8 = 0;
 #[cfg(northstar_agent_contract_audit_integrity_tamper_test)]
 static mut OBSERVED_AUDIT_TAMPER_MASK: u8 = 0;
@@ -442,9 +445,6 @@ static mut OBSERVED_CHILD_SECOND_EXIT: bool = false;
 static mut OBSERVED_CHILD_SECOND_REAPED: bool = false;
 #[cfg(northstar_fat16_process_test)]
 static mut PROCESS_TEST_FREE_FRAMES_BASELINE: usize = 0;
-#[unsafe(no_mangle)]
-static mut IDLE_CONTEXT_ACTIVE: bool = false;
-
 static mut ELF_LOAD_SCRATCH: ElfPageSet = ElfPageSet([[0; PAGE_SIZE]; MAX_ELF_PAGES]);
 static mut IDLE_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
 #[unsafe(no_mangle)]
@@ -892,7 +892,7 @@ fn dispatch_from_trap(
     current_task_id: u32,
     call: Syscall,
 ) -> Result<KernelReply, KernelError> {
-    /* This ID is loaded only from CURRENT_TASK_ID, set by the kernel scheduler. */
+    /* This ID is supplied by the scheduler-owned HAL task context. */
     let context = unsafe { SyscallContext::from_arch_current_task(current_task_id) };
     kernel.dispatch(context, call)
 }
@@ -927,11 +927,11 @@ fn kernel_stack_for_task(index: usize) -> u64 {
 }
 
 fn current_index() -> usize {
-    unsafe { addr_of!(CURRENT_TASK_INDEX).read() }
+    arch_current_task_index()
 }
 
 fn current_id() -> u32 {
-    unsafe { addr_of!(CURRENT_TASK_ID).read() }
+    arch_current_task_id()
 }
 
 pub(crate) fn monotonic_timer_ticks() -> u32 {
@@ -4453,9 +4453,9 @@ fn start_ready_task(kernel: &mut Kernel, index: usize) -> Option<*mut TrapFrame>
         return None;
     }
     unsafe {
-        let previous = addr_of!(CURRENT_TASK_INDEX).read();
+        let previous = arch_current_task_index();
         if previous != index {
-            let from = addr_of!(CURRENT_TASK_ID).read();
+            let from = arch_current_task_id();
             serial_write(b"NORTHSTAR_SCHED_SWITCH from=");
             serial_write_u32(from);
             serial_write(b" to=");
@@ -4463,9 +4463,11 @@ fn start_ready_task(kernel: &mut Kernel, index: usize) -> Option<*mut TrapFrame>
             serial_write(b"\r\n");
             addr_of_mut!(OBSERVED_SWITCHES).write(addr_of!(OBSERVED_SWITCHES).read() + 1);
         }
-        addr_of_mut!(CURRENT_TASK_INDEX).write(index);
-        addr_of_mut!(CURRENT_TASK_ID).write(runtime.task_id.get());
-        addr_of_mut!(IDLE_CONTEXT_ACTIVE).write(false);
+        if !arch_set_current_task_index(index) || !arch_set_current_task_id(runtime.task_id.get()) {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL task_context_state_rejected\r\n");
+            exit_qemu(0x11);
+        }
+        arch_set_idle_context_active(false);
         set_tss_rsp0(runtime.kernel_stack_top);
         asm!("mov cr3, {}", in(reg) runtime.cr3, options(nostack, preserves_flags));
     }
@@ -4486,7 +4488,7 @@ fn enter_idle_context(all_user_tasks_blocked: bool) -> ! {
             addr_of_mut!(OBSERVED_IDLE_ALL_USER_BLOCKED).write(all_user_tasks_blocked);
             addr_of_mut!(OBSERVED_IDLE_ENTERED).write(true);
         }
-        addr_of_mut!(IDLE_CONTEXT_ACTIVE).write(true);
+        arch_set_idle_context_active(true);
         let stack_top = addr_of_mut!(IDLE_KERNEL_STACK.0)
             .cast::<u8>()
             .add(PAGE_SIZE) as u64;
@@ -4562,7 +4564,7 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     if host_wait::suppress_timer_reschedule() {
         return frame_ptr;
     }
-    if !unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() } && current_id() == ROOT_TASK_ID.get() {
+    if !arch_idle_context_active() && current_id() == ROOT_TASK_ID.get() {
         // ATA/FAT16 host waits may admit IRQ0 while the kernel command lock
         // keeps the interrupted frame at CPL0. Do not run the scheduler from
         // that frame; the PIT tick is only the monotonic deadline source.
@@ -4579,7 +4581,7 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         return frame_ptr;
     }
     let woken = unsafe { kernel_mut().timer_tick() };
-    if unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() } {
+    if arch_idle_context_active() {
         if !unsafe { addr_of!(OBSERVED_IDLE_TICK).read() } {
             unsafe { addr_of_mut!(OBSERVED_IDLE_TICK).write(true) };
             serial_write(b"NORTHSTAR_IDLE_PIT_TICK tick=");
@@ -4666,8 +4668,10 @@ fn handle_timer_interrupt(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
         value
     };
     unsafe {
-        addr_of_mut!(CURRENT_TASK_INDEX).write(next);
-        addr_of_mut!(CURRENT_TASK_ID).write(selected.task_id.get());
+        if !arch_set_current_task_index(next) || !arch_set_current_task_id(selected.task_id.get()) {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL task_context_state_rejected\r\n");
+            exit_qemu(0x11);
+        }
         addr_of_mut!(OBSERVED_SWITCHES).write(addr_of!(OBSERVED_SWITCHES).read() + 1);
         set_tss_rsp0(selected.kernel_stack_top);
         asm!("mov cr3, {}", in(reg) selected.cr3, options(nostack, preserves_flags));
@@ -5753,7 +5757,7 @@ extern "C" fn trap_dispatch(frame_ptr: *mut TrapFrame) -> *mut TrapFrame {
     }
     if cs & 3 == 0
         && vector == IDT_TIMER_VECTOR
-        && (unsafe { addr_of!(IDLE_CONTEXT_ACTIVE).read() }
+        && (arch_idle_context_active()
             || cfg!(northstar_ata_pio_test)
             || cfg!(northstar_fat16_boot))
     {
@@ -7550,8 +7554,12 @@ extern "C" fn kernel_main() -> ! {
     }
     unsafe {
         addr_of_mut!(KERNEL).write(MaybeUninit::new(kernel));
-        addr_of_mut!(CURRENT_TASK_INDEX).write(first_task_index);
-        addr_of_mut!(CURRENT_TASK_ID).write(first_task_id.get());
+        if !arch_set_current_task_index(first_task_index)
+            || !arch_set_current_task_id(first_task_id.get())
+        {
+            serial_write(b"NORTHSTAR_KERNEL_FAIL task_context_state_rejected\r\n");
+            exit_qemu(0x11);
+        }
         let first_entry = addr_of!(RUNTIME_TASKS).read()[first_task_index].user_entry;
         let frame = make_initial_frame(first_task_index, first_entry);
         let runtime = addr_of_mut!(RUNTIME_TASKS)

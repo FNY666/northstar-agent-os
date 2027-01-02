@@ -253,7 +253,7 @@ pub mod aarch64 {
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64 {
     use core::mem::size_of;
-    use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
     use super::{Arch, AtaRegister, X86IoPort};
 
@@ -263,6 +263,13 @@ pub mod x86_64 {
     const VGA_COLUMNS: usize = 80;
     static VGA_ROW: AtomicUsize = AtomicUsize::new(0);
     static VGA_COLUMN: AtomicUsize = AtomicUsize::new(0);
+    const MAX_TASK_SLOTS: usize = 3;
+    #[unsafe(no_mangle)]
+    pub static CURRENT_TASK_INDEX: AtomicUsize = AtomicUsize::new(0);
+    #[unsafe(no_mangle)]
+    pub static CURRENT_TASK_ID: AtomicU32 = AtomicU32::new(1);
+    #[unsafe(no_mangle)]
+    pub static IDLE_CONTEXT_ACTIVE: AtomicBool = AtomicBool::new(false);
 
     const KERNEL_CODE_SELECTOR: u16 = 0x18;
     const TSS_SELECTOR: u16 = 0x30;
@@ -311,6 +318,42 @@ pub mod x86_64 {
 
     pub const fn tss_stack_top_valid(stack_top: u64) -> bool {
         stack_top != 0 && stack_top & 0xf == 0
+    }
+
+    pub const fn task_slot_index_valid(index: usize) -> bool {
+        index < MAX_TASK_SLOTS
+    }
+
+    pub fn current_task_index() -> usize {
+        CURRENT_TASK_INDEX.load(Ordering::Relaxed)
+    }
+
+    pub fn set_current_task_index(index: usize) -> bool {
+        if !task_slot_index_valid(index) {
+            return false;
+        }
+        CURRENT_TASK_INDEX.store(index, Ordering::Relaxed);
+        true
+    }
+
+    pub fn current_task_id() -> u32 {
+        CURRENT_TASK_ID.load(Ordering::Relaxed)
+    }
+
+    pub fn set_current_task_id(task_id: u32) -> bool {
+        if task_id == 0 {
+            return false;
+        }
+        CURRENT_TASK_ID.store(task_id, Ordering::Relaxed);
+        true
+    }
+
+    pub fn idle_context_active() -> bool {
+        IDLE_CONTEXT_ACTIVE.load(Ordering::Relaxed)
+    }
+
+    pub fn set_idle_context_active(active: bool) {
+        IDLE_CONTEXT_ACTIVE.store(active, Ordering::Relaxed);
     }
 
     pub fn set_tss_rsp0(stack_top: u64) -> bool {
@@ -905,6 +948,24 @@ mod tests {
         assert!(super::x86_64::tss_stack_top_valid(0x8000));
         assert!(!super::x86_64::tss_stack_top_valid(0));
         assert!(!super::x86_64::tss_stack_top_valid(0x8001));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn task_context_state_rejects_invalid_handles_fail_closed() {
+        assert!(super::x86_64::task_slot_index_valid(0));
+        assert!(super::x86_64::task_slot_index_valid(2));
+        assert!(!super::x86_64::task_slot_index_valid(3));
+        assert!(super::x86_64::set_current_task_index(1));
+        assert_eq!(super::x86_64::current_task_index(), 1);
+        assert!(!super::x86_64::set_current_task_index(3));
+        assert_eq!(super::x86_64::current_task_index(), 1);
+        assert!(!super::x86_64::set_current_task_id(0));
+        assert!(super::x86_64::set_current_task_id(7));
+        assert_eq!(super::x86_64::current_task_id(), 7);
+        super::x86_64::set_idle_context_active(true);
+        assert!(super::x86_64::idle_context_active());
+        super::x86_64::set_idle_context_active(false);
     }
 
     #[cfg(target_arch = "x86_64")]
