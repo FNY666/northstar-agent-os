@@ -89,6 +89,14 @@ impl X86IoPort {
     }
 }
 
+pub const fn vga_cell_offset(row: usize, column: usize) -> Option<usize> {
+    if row < 25 && column < 80 {
+        Some(row * 80 + column)
+    } else {
+        None
+    }
+}
+
 /// Common boot message path used by both architecture implementations.
 pub fn boot_banner<A: Arch>(arch: &A, name: &[u8]) {
     arch.serial_write(b"Northstar ");
@@ -247,6 +255,43 @@ pub mod x86_64 {
     use super::{Arch, AtaRegister, X86IoPort};
 
     pub const COM1: u16 = 0x3f8;
+    const VGA_TEXT_BASE: usize = 0xb8000;
+    const VGA_ROWS: usize = 25;
+    const VGA_COLUMNS: usize = 80;
+
+    pub fn vga_clear_or_scroll(row: usize) -> bool {
+        if row > VGA_ROWS {
+            return false;
+        }
+        // SAFETY: The address is the fixed VGA text aperture and all offsets
+        // are bounded to the 25x80 text window; no caller-supplied address is
+        // converted to a pointer.
+        unsafe {
+            let video = VGA_TEXT_BASE as *mut u16;
+            if row == VGA_ROWS {
+                core::ptr::copy(video.add(VGA_COLUMNS), video, (VGA_ROWS - 1) * VGA_COLUMNS);
+                for column in 0..VGA_COLUMNS {
+                    video.add((VGA_ROWS - 1) * VGA_COLUMNS + column)
+                        .write_volatile(0x0720);
+                }
+            } else {
+                for column in 0..VGA_COLUMNS {
+                    video.add(row * VGA_COLUMNS + column).write_volatile(0x0720);
+                }
+            }
+        }
+        true
+    }
+
+    pub fn vga_write_cell(row: usize, column: usize, value: u16) -> bool {
+        let Some(offset) = super::vga_cell_offset(row, column) else { return false; };
+        // SAFETY: The fixed VGA text aperture and both indices are bounded by
+        // the closed 25x80 window; no arbitrary physical address is exposed.
+        unsafe {
+            (VGA_TEXT_BASE as *mut u16).add(offset).write_volatile(value);
+        }
+        true
+    }
 
     const fn io_port(register: X86IoPort) -> u16 {
         match register {
@@ -437,5 +482,13 @@ mod tests {
         assert_eq!(super::X86IoPort::from_port(0x62), None);
         assert_eq!(super::X86IoPort::from_port(0x3fe), None);
         assert_eq!(super::X86IoPort::from_port(u16::MAX), None);
+    }
+
+    #[test]
+    fn vga_cell_boundary_rejects_out_of_range_coordinates() {
+        assert_eq!(super::vga_cell_offset(0, 0), Some(0));
+        assert_eq!(super::vga_cell_offset(24, 79), Some(24 * 80 + 79));
+        assert_eq!(super::vga_cell_offset(25, 0), None);
+        assert_eq!(super::vga_cell_offset(0, 80), None);
     }
 }

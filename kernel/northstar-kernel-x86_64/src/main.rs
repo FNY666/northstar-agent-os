@@ -9,7 +9,9 @@ use core::ptr::read_volatile;
 use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, write_bytes};
 use core::slice::from_raw_parts;
 use northstar_arch::{X86IoPort};
-use northstar_arch::x86_64::{io_read_u8, io_write_u8};
+use northstar_arch::x86_64::{
+    io_read_u8, io_write_u8, vga_clear_or_scroll, vga_write_cell,
+};
 use northstar_kernel_core::agent_contract::{CapabilityHandle, CapabilityRights, NamespaceId};
 #[cfg(all(
     not(northstar_timer_preemption_test),
@@ -652,10 +654,7 @@ fn vga_update_cursor() {
 
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 fn vga_clear_row(row: usize) {
-    let video = 0xb8000 as *mut u16;
-    for column in 0..80 {
-        unsafe { core::ptr::write_volatile(video.add(row * 80 + column), 0x0720) };
-    }
+    let _ = vga_clear_or_scroll(row);
 }
 
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
@@ -663,9 +662,7 @@ fn vga_scroll_if_needed(row: &mut usize, column: &mut usize) {
     if *row < 25 {
         return;
     }
-    let video = 0xb8000 as *mut u16;
-    unsafe { core::ptr::copy(video.add(80), video, 24 * 80) };
-    vga_clear_row(24);
+    let _ = vga_clear_or_scroll(25);
     *row = 24;
     *column = 0;
 }
@@ -686,7 +683,6 @@ fn vga_initialize() {
 fn vga_write_byte(byte: u8) {
     let mut row = unsafe { addr_of!(VGA_ROW).read() };
     let mut column = unsafe { addr_of!(VGA_COLUMN).read() };
-    let video = 0xb8000 as *mut u16;
     match byte {
         b'\r' => column = 0,
         b'\n' => {
@@ -703,9 +699,7 @@ fn vga_write_byte(byte: u8) {
         }
         0x07 => {}
         visible => {
-            unsafe {
-                core::ptr::write_volatile(video.add(row * 80 + column), 0x0700 | visible as u16)
-            };
+            let _ = vga_write_cell(row, column, 0x0700 | visible as u16);
             column += 1;
             if column == 80 {
                 row += 1;
