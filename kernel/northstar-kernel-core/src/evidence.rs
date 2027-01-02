@@ -9,12 +9,25 @@ pub enum ActionClass {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(transparent)]
-pub struct ConfirmationToken(u64);
+pub struct ConfirmationToken {
+    nonce: u64,
+    proof: u64,
+}
+
+impl ConfirmationToken {
+    pub const fn nonce(self) -> u64 {
+        self.nonce
+    }
+}
+
+pub trait EvidenceSink {
+    fn persist(&mut self, record: EvidenceRecord) -> Result<(), EvidenceError>;
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EvidenceError {
     Capacity,
+    PersistenceRejected,
     AlreadyPending,
     ConfirmationRequired,
     InvalidConfirmation,
@@ -28,6 +41,7 @@ pub struct EvidenceRecord {
     pub action: ActionClass,
     pub action_digest: u64,
     pub pre_state_digest: u64,
+    pub confirmation_nonce: u64,
     pub confirmation_digest: u64,
     pub previous_digest: u64,
     pub digest: u64,
@@ -38,6 +52,7 @@ struct PendingConfirmation {
     token: ConfirmationToken,
     action_digest: u64,
     pre_state_digest: u64,
+    nonce: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,14 +88,36 @@ impl EvidenceChain {
         action_digest: u64,
         pre_state_digest: u64,
     ) -> Result<ConfirmationToken, EvidenceError> {
+        self.reserve_irreversible_with_nonce(action_digest, pre_state_digest, self.next_sequence)
+    }
+
+    pub fn reserve_irreversible_with_nonce(
+        &mut self,
+        action_digest: u64,
+        pre_state_digest: u64,
+        nonce: u64,
+    ) -> Result<ConfirmationToken, EvidenceError> {
         if self.pending.is_some() {
             return Err(EvidenceError::AlreadyPending);
         }
-        let token = ConfirmationToken(mix(action_digest ^ 0xc0de_cafe, pre_state_digest));
+        if nonce == 0 {
+            return Err(EvidenceError::InvalidConfirmation);
+        }
+        if self
+            .records
+            .iter()
+            .flatten()
+            .any(|record| record.confirmation_nonce == nonce)
+        {
+            return Err(EvidenceError::ConfirmationReplay);
+        }
+        let proof = mix(mix(action_digest ^ 0xc0de_cafe, pre_state_digest), nonce);
+        let token = ConfirmationToken { nonce, proof };
         self.pending = Some(PendingConfirmation {
             token,
             action_digest,
             pre_state_digest,
+            nonce,
         });
         Ok(token)
     }
@@ -94,6 +131,7 @@ impl EvidenceChain {
             ActionClass::Reversible,
             action_digest,
             pre_state_digest,
+            0,
             0,
         )
     }
@@ -122,7 +160,53 @@ impl EvidenceChain {
             ActionClass::Irreversible,
             action_digest,
             pre_state_digest,
-            token.0,
+            token.nonce,
+            token.proof,
+        )?;
+        self.pending = None;
+        Ok(record)
+    }
+
+    pub fn append_reversible_persisted<S: EvidenceSink>(
+        &mut self,
+        action_digest: u64,
+        pre_state_digest: u64,
+        sink: &mut S,
+    ) -> Result<EvidenceRecord, EvidenceError> {
+        self.append_persisted(
+            ActionClass::Reversible,
+            action_digest,
+            pre_state_digest,
+            0,
+            0,
+            sink,
+        )
+    }
+
+    pub fn commit_irreversible_persisted<S: EvidenceSink>(
+        &mut self,
+        action_digest: u64,
+        pre_state_digest: u64,
+        token: ConfirmationToken,
+        sink: &mut S,
+    ) -> Result<EvidenceRecord, EvidenceError> {
+        let Some(pending) = self.pending else {
+            return Err(EvidenceError::ConfirmationRequired);
+        };
+        if pending.token != token
+            || pending.nonce != token.nonce
+            || pending.action_digest != action_digest
+            || pending.pre_state_digest != pre_state_digest
+        {
+            return Err(EvidenceError::InvalidConfirmation);
+        }
+        let record = self.append_persisted(
+            ActionClass::Irreversible,
+            action_digest,
+            pre_state_digest,
+            token.nonce,
+            token.proof,
+            sink,
         )?;
         self.pending = None;
         Ok(record)
@@ -141,6 +225,7 @@ impl EvidenceChain {
                         record.action,
                         record.action_digest,
                         record.pre_state_digest,
+                        record.confirmation_nonce,
                         record.confirmation_digest,
                         previous,
                     )
@@ -157,6 +242,7 @@ impl EvidenceChain {
         action: ActionClass,
         action_digest: u64,
         pre_state_digest: u64,
+        confirmation_nonce: u64,
         confirmation_digest: u64,
     ) -> Result<EvidenceRecord, EvidenceError> {
         if !self.verify() {
@@ -170,6 +256,7 @@ impl EvidenceChain {
             action,
             action_digest,
             pre_state_digest,
+            confirmation_nonce,
             confirmation_digest,
             previous_digest: self.last_digest,
             digest: record_digest(
@@ -177,10 +264,52 @@ impl EvidenceChain {
                 action,
                 action_digest,
                 pre_state_digest,
+                confirmation_nonce,
                 confirmation_digest,
                 self.last_digest,
             ),
         };
+        self.records[self.count] = Some(record);
+        self.count += 1;
+        self.next_sequence += 1;
+        self.last_digest = record.digest;
+        Ok(record)
+    }
+
+    fn append_persisted<S: EvidenceSink>(
+        &mut self,
+        action: ActionClass,
+        action_digest: u64,
+        pre_state_digest: u64,
+        confirmation_nonce: u64,
+        confirmation_digest: u64,
+        sink: &mut S,
+    ) -> Result<EvidenceRecord, EvidenceError> {
+        if !self.verify() {
+            return Err(EvidenceError::ChainCorrupted);
+        }
+        if self.count == MAX_EVIDENCE_RECORDS {
+            return Err(EvidenceError::Capacity);
+        }
+        let record = EvidenceRecord {
+            sequence: self.next_sequence,
+            action,
+            action_digest,
+            pre_state_digest,
+            confirmation_nonce,
+            confirmation_digest,
+            previous_digest: self.last_digest,
+            digest: record_digest(
+                self.next_sequence,
+                action,
+                action_digest,
+                pre_state_digest,
+                confirmation_nonce,
+                confirmation_digest,
+                self.last_digest,
+            ),
+        };
+        sink.persist(record)?;
         self.records[self.count] = Some(record);
         self.count += 1;
         self.next_sequence += 1;
@@ -200,7 +329,17 @@ impl Default for EvidenceChain {
 /// evidence reservation and one-shot confirmation state machine.
 pub fn minimal_evidence_gate_closed_loop() -> bool {
     let mut chain = EvidenceChain::new();
-    if chain.commit_irreversible(10, 20, ConfirmationToken(7)).is_ok() {
+    if chain
+        .commit_irreversible(
+            10,
+            20,
+            ConfirmationToken {
+                nonce: 7,
+                proof: 0,
+            },
+        )
+        .is_ok()
+    {
         return false;
     }
     let token = match chain.reserve_irreversible(10, 20) {
@@ -234,6 +373,7 @@ fn record_digest(
     action: ActionClass,
     action_digest: u64,
     pre_state_digest: u64,
+    confirmation_nonce: u64,
     confirmation_digest: u64,
     previous_digest: u64,
 ) -> u64 {
@@ -245,6 +385,7 @@ fn record_digest(
     state = mix(state, class);
     state = mix(state, action_digest);
     state = mix(state, pre_state_digest);
+    state = mix(state, confirmation_nonce);
     state = mix(state, confirmation_digest);
     mix(state, previous_digest)
 }
@@ -252,6 +393,24 @@ fn record_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct RecordingSink {
+        records: [Option<EvidenceRecord>; MAX_EVIDENCE_RECORDS],
+        count: usize,
+        reject: bool,
+    }
+
+    impl EvidenceSink for RecordingSink {
+        fn persist(&mut self, record: EvidenceRecord) -> Result<(), EvidenceError> {
+            if self.reject {
+                return Err(EvidenceError::PersistenceRejected);
+            }
+            self.records[self.count] = Some(record);
+            self.count += 1;
+            Ok(())
+        }
+    }
 
     #[test]
     fn minimum_evidence_gate_is_fail_closed() {
@@ -272,7 +431,14 @@ mod tests {
     fn confirmation_is_required_single_use_and_toctou_bound() {
         let mut chain = EvidenceChain::new();
         assert_eq!(
-            chain.commit_irreversible(11, 22, ConfirmationToken(1)),
+            chain.commit_irreversible(
+                11,
+                22,
+                ConfirmationToken {
+                    nonce: 1,
+                    proof: 0,
+                },
+            ),
             Err(EvidenceError::ConfirmationRequired)
         );
         let token = chain.reserve_irreversible(11, 22).unwrap();
@@ -305,5 +471,48 @@ mod tests {
         );
         assert_eq!(chain.digest(), before);
         assert!(!chain.verify());
+    }
+
+    #[test]
+    fn persisted_append_is_atomic_when_sink_rejects() {
+        let mut chain = EvidenceChain::new();
+        let mut sink = RecordingSink {
+            reject: true,
+            ..RecordingSink::default()
+        };
+        let before = chain.digest();
+        assert_eq!(
+            chain.append_reversible_persisted(7, 8, &mut sink),
+            Err(EvidenceError::PersistenceRejected)
+        );
+        assert_eq!(chain.digest(), before);
+        assert_eq!(chain.len(), 0);
+        assert_eq!(sink.count, 0);
+    }
+
+    #[test]
+    fn persisted_irreversible_commit_binds_nonce_and_replays_fail_closed() {
+        let mut chain = EvidenceChain::new();
+        let mut sink = RecordingSink::default();
+        let token = chain
+            .reserve_irreversible_with_nonce(9, 10, 0x55)
+            .unwrap();
+        assert_eq!(token.nonce(), 0x55);
+        let record = chain
+            .commit_irreversible_persisted(9, 10, token, &mut sink)
+            .unwrap();
+        let after = chain.digest();
+        assert_eq!(sink.records[0], Some(record));
+        assert_eq!(
+            chain.commit_irreversible_persisted(9, 10, token, &mut sink),
+            Err(EvidenceError::ConfirmationRequired)
+        );
+        assert_eq!(chain.digest(), after);
+        assert_eq!(sink.count, 1);
+        assert!(chain.verify());
+        assert_eq!(
+            chain.reserve_irreversible_with_nonce(9, 10, 0x55),
+            Err(EvidenceError::ConfirmationReplay)
+        );
     }
 }

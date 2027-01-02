@@ -81,7 +81,11 @@ pub struct CapabilityRecord {
     pub remaining_uses: u32,
     /// Invalid once the owner's logical budget step reaches this value.
     pub expires_at_step: Option<u64>,
+    /// Root capabilities start at generation zero; delegated children advance
+    /// one generation from their parent.
+    pub generation: u64,
     pub revoked: bool,
+    pub revoked_generation: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -159,6 +163,22 @@ impl AgentContract {
     }
     pub fn budget_for(&self, slot: usize) -> BudgetRecord {
         self.budgets[slot]
+    }
+
+    pub fn state_digest(&self) -> u64 {
+        let mut digest = 0xcbf2_9ce4_8422_2325;
+        for record in self.capabilities.iter().flatten() {
+            digest = contract_mix(digest, record.handle.get() as u64);
+            digest = contract_mix(digest, record.generation);
+            digest = contract_mix(digest, record.revoked as u64);
+            digest = contract_mix(digest, record.revoked_generation.unwrap_or(u64::MAX));
+            digest = contract_mix(digest, record.remaining_uses as u64);
+        }
+        for budget in &self.budgets {
+            digest = contract_mix(digest, budget.steps_used);
+            digest = contract_mix(digest, budget.io_used);
+        }
+        digest
     }
 
     pub fn create_namespace(
@@ -304,6 +324,15 @@ impl AgentContract {
             .next_capability
             .checked_add(1)
             .ok_or(KernelError::IdentifierExhausted)?;
+        let generation = parent
+            .and_then(|parent_handle| {
+                self.capabilities
+                    .iter()
+                    .flatten()
+                    .find(|record| record.handle == parent_handle)
+                    .map(|record| record.generation.saturating_add(1))
+            })
+            .unwrap_or(0);
         self.capabilities[slot] = Some(CapabilityRecord {
             handle,
             owner,
@@ -314,7 +343,9 @@ impl AgentContract {
             rights,
             remaining_uses,
             expires_at_step,
+            generation,
             revoked: false,
+            revoked_generation: None,
         });
         Ok(handle)
     }
@@ -437,6 +468,13 @@ impl AgentContract {
     }
 
     pub fn revoke_capability(&mut self, handle: CapabilityHandle) -> Result<(), KernelError> {
+        let revocation_generation = self
+            .capabilities
+            .iter()
+            .flatten()
+            .find(|record| record.handle == handle)
+            .ok_or(KernelError::CapabilityNotFound)?
+            .generation;
         let record = self
             .capabilities
             .iter_mut()
@@ -447,6 +485,7 @@ impl AgentContract {
             return Err(KernelError::PermissionDenied);
         }
         record.revoked = true;
+        record.revoked_generation = Some(revocation_generation);
         loop {
             let mut changed = false;
             for index in 0..self.capabilities.len() {
@@ -460,10 +499,11 @@ impl AgentContract {
                         })
                 });
                 if should_revoke {
-                    self.capabilities[index]
+                    let record = self.capabilities[index]
                         .as_mut()
-                        .expect("capability record checked above")
-                        .revoked = true;
+                        .expect("capability record checked above");
+                    record.revoked = true;
+                    record.revoked_generation = Some(revocation_generation);
                     changed = true;
                 }
             }
@@ -529,6 +569,7 @@ impl AgentContract {
             .find(|record| record.handle == handle)
             .ok_or(KernelError::CapabilityNotFound)?;
         if record.revoked
+            || record.revoked_generation.is_some()
             || record.owner != task
             || record.namespace != self.task_namespaces[slot]
             || resource.is_some_and(|requested| requested != record.resource)
@@ -643,6 +684,13 @@ pub fn minimal_capability_closed_loop() -> bool {
         Ok(handle) => handle,
         Err(_) => return false,
     };
+    if state.capability_record(child).is_none_or(|record| record.generation != 1)
+        || state
+            .capability_record(grandchild)
+            .is_none_or(|record| record.generation != 2)
+    {
+        return false;
+    }
 
     let before = state.budget_for(1);
     if state
@@ -673,11 +721,26 @@ pub fn minimal_capability_closed_loop() -> bool {
     if state.revoke_capability(parent).is_err() {
         return false;
     }
-    state
+    let after_revoke = state.state_digest();
+    if state
         .consume_capability_for_resource(
             1, TaskId(4), grandchild, 0x100, CapabilityRights::READ, 1, 0,
         )
-        .is_err()
+        .is_ok()
+        || state.state_digest() != after_revoke
+    {
+        return false;
+    }
+    state
+        .capability_record(grandchild)
+        .is_some_and(|record| record.revoked_generation == Some(0))
+}
+
+fn contract_mix(state: u64, value: u64) -> u64 {
+    state
+        .wrapping_add(value ^ 0x9e37_79b9_7f4a_7c15)
+        .rotate_left(17)
+        .wrapping_mul(0x1000_0000_01b3)
 }
 
 #[cfg(test)]
