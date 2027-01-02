@@ -10,6 +10,7 @@ use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, write_bytes};
 use core::slice::from_raw_parts;
 use northstar_arch::{X86IoPort};
 use northstar_arch::x86_64::{
+    build_user_address_space as arch_build_user_address_space,
     enable_nx_if_supported as arch_enable_nx_if_supported,
     install_tss_and_idt as arch_install_tss_and_idt, io_read_u8, io_write_u8,
     invalidate_user_page as arch_invalidate_user_page, set_tss_rsp0 as arch_set_tss_rsp0,
@@ -452,7 +453,6 @@ static PROCESS_CHILD_ELF: &[u8] = include_bytes!(env!("NORTHSTAR_PROCESS_CHILD_E
 
 unsafe extern "C" {
     static __kernel_end: u8;
-    static mut __pd: [u64; 512];
     static user_b_image_start: u8;
     static user_b_image_end: u8;
     fn enter_user_frame(frame: *mut TrapFrame) -> !;
@@ -936,22 +936,6 @@ fn set_tss_rsp0(stack_top: u64) {
 
 fn enable_nx_if_supported() -> bool {
     arch_enable_nx_if_supported()
-}
-
-unsafe fn build_address_space(pml4: *mut u64, pdpt: *mut u64, pd: *mut u64, pt: *mut u64) -> u64 {
-    unsafe {
-        write_bytes(pml4, 0, 512);
-        write_bytes(pdpt, 0, 512);
-        write_bytes(pd, 0, 512);
-        write_bytes(pt, 0, 512);
-
-        let pml4_address = pml4 as u64;
-        pml4.add(0).write(pdpt as u64 | 0x7); // parent U/S; kernel leafs remain supervisor-only
-        pdpt.add(0).write(addr_of!(__pd) as u64 | 0x3); // shared first-GiB kernel identity map
-        pdpt.add(1).write(pd as u64 | 0x7); // private user window at 0x40000000
-        pd.add(0).write(pt as u64 | 0x7); // one bounded 2-MiB user page-table window
-        pml4_address
-    }
 }
 
 unsafe fn map_user_page(
@@ -2580,12 +2564,15 @@ fn spawn_fat16_child(
     let pt = owned_frames.addresses[3] as *mut u64;
     let nx_enabled = enable_nx_if_supported();
     unsafe {
-        build_address_space(
-            cr3 as *mut u64,
-            owned_frames.addresses[1] as *mut u64,
-            owned_frames.addresses[2] as *mut u64,
-            pt,
-        );
+        if !arch_build_user_address_space(
+            cr3,
+            owned_frames.addresses[1],
+            owned_frames.addresses[2],
+            owned_frames.addresses[3],
+        ) {
+            let _ = release_owned_frames(&mut owned_frames);
+            return Err(ABI_EXEC_FORMAT);
+        }
         let elf_page_base = addr_of!(ELF_LOAD_SCRATCH.0).cast::<u8>();
         for mapping in &loaded.mappings[..loaded.page_count] {
             let physical = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + mapping.frame_index];
@@ -2858,12 +2845,15 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     let a_cr3 = a_frames.addresses[0];
     let a_pt = a_frames.addresses[3] as *mut u64;
     unsafe {
-        build_address_space(
-            a_cr3 as *mut u64,
-            a_frames.addresses[1] as *mut u64,
-            a_frames.addresses[2] as *mut u64,
-            a_pt,
-        );
+        if !arch_build_user_address_space(
+            a_cr3,
+            a_frames.addresses[1],
+            a_frames.addresses[2],
+            a_frames.addresses[3],
+        ) {
+            release_owned_frames(&mut a_frames);
+            return false;
+        }
         let scratch = addr_of!(ELF_LOAD_SCRATCH.0).cast::<u8>();
         for mapping in &loaded.mappings[..loaded.page_count] {
             let physical = a_frames.addresses[PAGE_TABLE_FRAME_COUNT + mapping.frame_index];
@@ -2966,13 +2956,15 @@ fn initialize_runtime_tasks(task_a: TaskId, task_b: TaskId, loaded: &LoadedImage
     }
     let b_cr3 = b_frames.addresses[0];
     let b_pt = b_frames.addresses[3] as *mut u64;
-    unsafe {
-        build_address_space(
-            b_cr3 as *mut u64,
-            b_frames.addresses[1] as *mut u64,
-            b_frames.addresses[2] as *mut u64,
-            b_pt,
-        );
+    if !arch_build_user_address_space(
+        b_cr3,
+        b_frames.addresses[1],
+        b_frames.addresses[2],
+        b_frames.addresses[3],
+    ) {
+        release_owned_frames(&mut b_frames);
+        release_owned_frames(&mut a_frames);
+        return false;
     }
     if let Err(error) = copy_user_b_image(b_frames.addresses[PAGE_TABLE_FRAME_COUNT] as *mut u8) {
         serial_write(error);
@@ -3189,12 +3181,15 @@ fn create_process_child(
     let cr3 = owned_frames.addresses[0];
     let pt = owned_frames.addresses[3] as *mut u64;
     unsafe {
-        build_address_space(
-            cr3 as *mut u64,
-            owned_frames.addresses[1] as *mut u64,
-            owned_frames.addresses[2] as *mut u64,
-            pt,
-        );
+        if !arch_build_user_address_space(
+            cr3,
+            owned_frames.addresses[1],
+            owned_frames.addresses[2],
+            owned_frames.addresses[3],
+        ) {
+            let _ = release_owned_frames(&mut owned_frames);
+            return None;
+        }
         let elf_page_base = addr_of!(ELF_LOAD_SCRATCH.0).cast::<u8>();
         for mapping in &loaded.mappings[..loaded.page_count] {
             let physical = owned_frames.addresses[PAGE_TABLE_FRAME_COUNT + mapping.frame_index];

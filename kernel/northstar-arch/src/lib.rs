@@ -306,6 +306,7 @@ pub mod x86_64 {
         static isr_stub_table: [u64; 256];
         static gdt_tss_low: u64;
         static gdt_tss_high: u64;
+        static mut __pd: [u64; 512];
     }
 
     pub const fn tss_stack_top_valid(stack_top: u64) -> bool {
@@ -458,6 +459,53 @@ pub mod x86_64 {
             let leaf = (pt as *const u64).add(indices[3]).read();
             leaf & PRESENT_USER == PRESENT_USER && (!writable || leaf & WRITABLE != 0)
         }
+    }
+
+    const fn address_space_frame_valid(address: u64) -> bool {
+        address & (PAGE_SIZE - 1) == 0
+            && address >= FRAME_POOL_START
+            && address < FRAME_POOL_END
+    }
+
+    pub const fn address_space_frame_inputs_valid(
+        pml4: u64,
+        pdpt: u64,
+        pd: u64,
+        pt: u64,
+    ) -> bool {
+        address_space_frame_valid(pml4)
+            && address_space_frame_valid(pdpt)
+            && address_space_frame_valid(pd)
+            && address_space_frame_valid(pt)
+            && pml4 != pdpt
+            && pml4 != pd
+            && pml4 != pt
+            && pdpt != pd
+            && pdpt != pt
+            && pd != pt
+    }
+
+    pub fn build_user_address_space(pml4: u64, pdpt: u64, pd: u64, pt: u64) -> bool {
+        if !address_space_frame_inputs_valid(pml4, pdpt, pd, pt) {
+            return false;
+        }
+        // SAFETY: All four destination frames are page-aligned, distinct, and
+        // bounded to the fixed frame pool before use. The only external source
+        // is the linker-owned kernel identity-map table; no caller pointer or
+        // arbitrary physical address is accepted.
+        unsafe {
+            core::ptr::write_bytes(pml4 as *mut u64, 0, 512);
+            core::ptr::write_bytes(pdpt as *mut u64, 0, 512);
+            core::ptr::write_bytes(pd as *mut u64, 0, 512);
+            core::ptr::write_bytes(pt as *mut u64, 0, 512);
+            (pml4 as *mut u64).add(0).write(pdpt | 0x7);
+            (pdpt as *mut u64).add(0).write(
+                core::ptr::addr_of!(__pd) as u64 | 0x3,
+            );
+            (pdpt as *mut u64).add(1).write(pd | 0x7);
+            (pd as *mut u64).add(0).write(pt | 0x7);
+        }
+        true
     }
 
     pub fn enable_nx_if_supported() -> bool {
@@ -806,5 +854,34 @@ mod tests {
         assert!(!super::x86_64::user_page_table_inputs_valid(0, 0x4000_0000));
         assert!(!super::x86_64::user_page_table_inputs_valid(0x4000_0000, 0x4000_0000));
         assert!(!super::x86_64::user_page_table_inputs_valid(0x0010_0000, 0x4200_0000));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn address_space_frame_boundary_rejects_overlap_unaligned_and_out_of_pool() {
+        assert!(super::x86_64::address_space_frame_inputs_valid(
+            0x0010_0000,
+            0x0010_1000,
+            0x0010_2000,
+            0x0010_3000,
+        ));
+        assert!(!super::x86_64::address_space_frame_inputs_valid(
+            0x0010_0001,
+            0x0010_1000,
+            0x0010_2000,
+            0x0010_3000,
+        ));
+        assert!(!super::x86_64::address_space_frame_inputs_valid(
+            0x0010_0000,
+            0x0010_0000,
+            0x0010_2000,
+            0x0010_3000,
+        ));
+        assert!(!super::x86_64::address_space_frame_inputs_valid(
+            0x0010_0000,
+            0x0010_1000,
+            0x4000_0000,
+            0x0010_3000,
+        ));
     }
 }
