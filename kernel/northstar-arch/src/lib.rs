@@ -558,6 +558,27 @@ pub mod x86_64 {
         true
     }
 
+    pub fn zero_frame(frame: u64) -> bool {
+        if !address_space_frame_valid(frame) {
+            return false;
+        }
+        // SAFETY: frame is page-aligned and bounded to the fixed frame pool;
+        // the operation covers exactly one 4-KiB frame and accepts no pointer.
+        unsafe { core::ptr::write_bytes(frame as *mut u8, 0, PAGE_SIZE as usize) };
+        true
+    }
+
+    pub fn frame_is_zero(frame: u64) -> bool {
+        if !address_space_frame_valid(frame) {
+            return false;
+        }
+        // SAFETY: frame is page-aligned and bounded to the fixed frame pool;
+        // the read covers exactly one 4-KiB frame and accepts no pointer.
+        unsafe { core::slice::from_raw_parts(frame as *const u8, PAGE_SIZE as usize) }
+            .iter()
+            .all(|byte| *byte == 0)
+    }
+
     pub fn enable_nx_if_supported() -> bool {
         let maximum = core::arch::x86_64::__cpuid(0x8000_0000).eax;
         let supported = maximum >= 0x8000_0001
@@ -966,5 +987,15 @@ mod tests {
             4,
             true,
         ));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn frame_ownership_primitives_reject_invalid_handles_without_writing() {
+        assert!(!super::x86_64::zero_frame(0));
+        assert!(!super::x86_64::zero_frame(0x000f_f000));
+        assert!(!super::x86_64::zero_frame(0x4000_0000));
+        assert!(!super::x86_64::frame_is_zero(0));
+        assert!(!super::x86_64::frame_is_zero(0x4000_0000));
     }
 }

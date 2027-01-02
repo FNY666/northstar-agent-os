@@ -15,8 +15,17 @@ use northstar_arch::x86_64::{
     install_tss_and_idt as arch_install_tss_and_idt, io_read_u8, io_write_u8,
     invalidate_user_page as arch_invalidate_user_page, set_tss_rsp0 as arch_set_tss_rsp0,
     map_user_page as arch_map_user_page,
+    zero_frame as arch_zero_frame,
     vga_clear_or_scroll, vga_cursor_position, vga_set_cursor_position, vga_write_cell,
 };
+#[cfg(any(
+    northstar_process_lifecycle_test,
+    northstar_user_fault_test,
+    northstar_frame_allocator_test,
+    northstar_demand_paging_test,
+    northstar_brk_test
+))]
+use northstar_arch::x86_64::frame_is_zero as arch_frame_is_zero;
 #[cfg(northstar_fat16_boot)]
 use northstar_arch::x86_64::user_page_table_accessible as arch_user_page_table_accessible;
 use northstar_kernel_core::agent_contract::{CapabilityHandle, CapabilityRights, NamespaceId};
@@ -52,7 +61,7 @@ mod keyboard;
 use keyboard::{EditAction, KeyQueue, LineEditor, ScanCodeDecoder};
 mod frame_allocator;
 use frame_allocator::{
-    decode_e820_entry, zero_frame, E820Header, FrameAllocator, MapError, PhysicalRange,
+    decode_e820_entry, E820Header, FrameAllocator, MapError, PhysicalRange,
     E820_ENTRY_SIZE, FRAME_POOL_END, FRAME_POOL_START, MAX_E820_ENTRIES,
 };
 mod elf_loader;
@@ -1074,7 +1083,7 @@ fn release_heap_mappings(runtime: &mut RuntimeTask, release_start: u64, release_
     }
     for index in 0..count {
         unsafe {
-            clear_physical_frame(physical_frames[index]);
+            arch_zero_frame(physical_frames[index]);
             let page_index = ((pages[index] - USER_BASE) / PAGE_SIZE as u64) as usize;
             page_table.add(page_index).write(0);
         }
@@ -1106,24 +1115,6 @@ fn release_heap_mappings(runtime: &mut RuntimeTask, release_start: u64, release_
         }
     }
     true
-}
-
-unsafe fn clear_physical_frame(physical_address: u64) {
-    let page = unsafe { &mut *(physical_address as *mut [u8; PAGE_SIZE]) };
-    zero_frame(page);
-}
-
-#[cfg(any(
-    northstar_process_lifecycle_test,
-    northstar_user_fault_test,
-    northstar_frame_allocator_test,
-    northstar_demand_paging_test,
-    northstar_brk_test
-))]
-unsafe fn physical_frame_is_zero(physical_address: u64) -> bool {
-    unsafe { from_raw_parts(physical_address as *const u8, PAGE_SIZE) }
-        .iter()
-        .all(|byte| *byte == 0)
 }
 
 fn frame_allocator_mut() -> &'static mut FrameAllocator {
@@ -1267,7 +1258,7 @@ fn drain_legacy_low_frames() {
             serial_write(b"NORTHSTAR_KERNEL_FAIL high_frame_invalid_address\r\n");
             exit_qemu(0x11);
         };
-        unsafe { clear_physical_frame(address) };
+        arch_zero_frame(address);
         if address > HIGH_FRAME_TEST_LOW_END {
             if frame_allocator_mut().release(index).is_err() || drained == 0 {
                 serial_write(b"NORTHSTAR_KERNEL_FAIL high_frame_low_drain\r\n");
@@ -1297,7 +1288,7 @@ fn allocate_owned_frame(owned: &mut OwnedFrames) -> Option<u64> {
         let _ = frame_allocator_mut().release(index);
         return None;
     };
-    unsafe { clear_physical_frame(physical_address) };
+    arch_zero_frame(physical_address);
     owned.addresses[owned.count] = physical_address;
     owned.count += 1;
     Some(physical_address)
@@ -1316,7 +1307,7 @@ fn allocate_owned_contiguous_frames(owned: &mut OwnedFrames, count: usize) -> bo
             serial_write(b"NORTHSTAR_KERNEL_FAIL contiguous_frame_address\r\n");
             exit_qemu(0x11);
         };
-        unsafe { clear_physical_frame(physical_address) };
+        arch_zero_frame(physical_address);
         owned.addresses[owned.count] = physical_address;
         owned.count += 1;
     }
@@ -1333,7 +1324,7 @@ fn release_owned_frames(owned: &mut OwnedFrames) -> bool {
             valid = false;
             continue;
         }
-        unsafe { clear_physical_frame(physical_address) };
+        arch_zero_frame(physical_address);
         let Some(index) = FrameAllocator::frame_index(physical_address) else {
             valid = false;
             continue;
@@ -1374,7 +1365,7 @@ fn allocate_owned_frames(owned: &mut OwnedFrames, requested: usize) -> Result<()
 fn owned_frames_are_zero(owned: &OwnedFrames) -> bool {
     owned.addresses[..owned.count]
         .iter()
-        .all(|address| unsafe { physical_frame_is_zero(*address) })
+        .all(|address| arch_frame_is_zero(*address))
 }
 
 fn owned_frames_are_disjoint(left: &OwnedFrames, right: &OwnedFrames) -> bool {
