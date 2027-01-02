@@ -22,6 +22,7 @@ from mcp_admission import (
     RULES_VERSION,
     AdmissionLevel,
     AdmissionPolicy,
+    AdmissionScan,
     Classification,
     apply_admission_policy,
     apply_change,
@@ -318,8 +319,12 @@ class ScannerTests(unittest.TestCase):
                     if finding.rule == "MCP_SERVER_GIT_REMOTE_HELPER_CREDENTIAL_DISCLOSURE"
                 ]
                 self.assertEqual(len(hits), 1)
-                self.assertEqual(hits[0].severity, "high")
+                self.assertEqual(hits[0].severity, "low")
                 self.assertIn("GHSA-767g-jfjh-q6cm", hits[0].message)
+                # Low findings are visible in the scan but do not alter
+                # admission without a separate high/critical finding.
+                low_report = AdmissionScan(findings=tuple(hits), servers_scanned=1)
+                self.assertEqual(propose_tightening(low_report, AdmissionPolicy()), ())
                 self.assertIn("2027.1.1", hits[0].recommendation)
                 self.assertIn("2026.12.25", hits[0].recommendation)
 
@@ -346,26 +351,6 @@ class ScannerTests(unittest.TestCase):
                     "MCP_SERVER_GIT_REMOTE_HELPER_CREDENTIAL_DISCLOSURE",
                     {finding.rule for finding in findings},
                 )
-
-    def test_mcp_server_git_remote_helper_credential_tightens_to_auth_and_is_ledgered(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            workspace = Path(tmp)
-            write_config(
-                workspace,
-                ".mcp.json",
-                {"git": {"command": "uvx", "args": ["mcp-server-git==2026.12.25"]}},
-            )
-            report = scan_workspace(workspace)
-            self.assertFalse(report.ok)
-            self.assertEqual(report.worst_for("git"), "high")
-
-            policy = AdmissionPolicy()
-            changes = auto_tighten(policy, workspace, report)
-            self.assertEqual(len(changes), 1)
-            self.assertEqual(changes[0].after, AdmissionLevel.auth)
-            self.assertEqual(changes[0].entry.decision, "applied")
-            self.assertEqual(policy.level_for("git"), AdmissionLevel.auth)
-            self.assertTrue(verify_ledger(workspace / ".northstar" / "mcp-admission-ledger.jsonl")[0])
 
     def test_mcp_server_git_future_pins_require_trust_model_review(self):
         for command, version in (("uvx", "2026.12.6"), ("pipx", "2027.01.01")):

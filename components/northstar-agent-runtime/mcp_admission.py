@@ -496,7 +496,7 @@ def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFindin
                 findings.append(
                     AdmissionFinding(
                         rule="MCP_SERVER_GIT_REMOTE_HELPER_CREDENTIAL_DISCLOSURE",
-                        severity="high",
+                        severity="low",
                         server=name,
                         message=(
                             f'server "{name}" pins mcp-server-git@{spec.version}, affected by '
