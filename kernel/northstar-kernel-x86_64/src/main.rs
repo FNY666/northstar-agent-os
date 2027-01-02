@@ -10,9 +10,10 @@ use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, write_bytes};
 use core::slice::from_raw_parts;
 use northstar_arch::{X86IoPort};
 use northstar_arch::x86_64::{
+    enable_nx_if_supported as arch_enable_nx_if_supported,
     install_tss_and_idt as arch_install_tss_and_idt, io_read_u8, io_write_u8,
-    set_tss_rsp0 as arch_set_tss_rsp0, vga_clear_or_scroll, vga_cursor_position,
-    vga_set_cursor_position, vga_write_cell,
+    invalidate_user_page as arch_invalidate_user_page, set_tss_rsp0 as arch_set_tss_rsp0,
+    vga_clear_or_scroll, vga_cursor_position, vga_set_cursor_position, vga_write_cell,
 };
 use northstar_kernel_core::agent_contract::{CapabilityHandle, CapabilityRights, NamespaceId};
 #[cfg(all(
@@ -932,54 +933,7 @@ fn set_tss_rsp0(stack_top: u64) {
 }
 
 fn enable_nx_if_supported() -> bool {
-    let maximum = core::arch::x86_64::__cpuid(0x8000_0000).eax;
-    let supported =
-        maximum >= 0x8000_0001 && (core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 20)) != 0;
-    unsafe {
-        let cr0: u64;
-        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
-        asm!(
-            "mov cr0, {}",
-            in(reg) cr0 | (1 << 16),
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    if supported {
-        unsafe {
-            let low: u32;
-            let high: u32;
-            asm!(
-                "rdmsr",
-                in("ecx") 0xc000_0080u32,
-                out("eax") low,
-                out("edx") high,
-                options(nomem, nostack)
-            );
-            asm!(
-                "wrmsr",
-                in("ecx") 0xc000_0080u32,
-                in("eax") low | (1 << 11),
-                in("edx") high,
-                options(nomem, nostack)
-            );
-        }
-    }
-    let cr0: u64;
-    let efer_nxe: u64;
-    unsafe {
-        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
-        let low: u32;
-        let high: u32;
-        asm!(
-            "rdmsr",
-            in("ecx") 0xc000_0080u32,
-            out("eax") low,
-            out("edx") high,
-            options(nomem, nostack)
-        );
-        efer_nxe = ((high as u64) << 32) | low as u64;
-    }
-    supported && cr0 & (1 << 16) != 0 && efer_nxe & (1 << 11) != 0
+    arch_enable_nx_if_supported()
 }
 
 unsafe fn build_address_space(pml4: *mut u64, pdpt: *mut u64, pd: *mut u64, pt: *mut u64) -> u64 {
@@ -1065,9 +1019,9 @@ fn resolve_demand_zero_page(
     if unsafe { addr_of!(NX_ENABLED).read() } {
         entry |= 1u64 << 63;
     }
-    unsafe {
-        page_table.add(index).write(entry);
-        asm!("invlpg [{}]", in(reg) page_address, options(nostack, preserves_flags));
+    unsafe { page_table.add(index).write(entry) };
+    if !arch_invalidate_user_page(page_address) {
+        return false;
     }
     runtime.heap_frames[heap_slot] = physical_address;
     #[cfg(any(northstar_demand_paging_test, northstar_brk_test))]
@@ -1162,7 +1116,9 @@ fn release_heap_mappings(runtime: &mut RuntimeTask, release_start: u64, release_
             clear_physical_frame(physical_frames[index]);
             let page_index = ((pages[index] - USER_BASE) / PAGE_SIZE as u64) as usize;
             page_table.add(page_index).write(0);
-            asm!("invlpg [{}]", in(reg) pages[index], options(nostack, preserves_flags));
+        }
+        if !arch_invalidate_user_page(pages[index]) {
+            return false;
         }
         let heap_slot = ((pages[index] - USER_HEAP_START) / PAGE_SIZE as u64) as usize;
         runtime.heap_frames[heap_slot] = 0;

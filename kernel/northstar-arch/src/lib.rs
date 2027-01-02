@@ -267,6 +267,9 @@ pub mod x86_64 {
     const KERNEL_CODE_SELECTOR: u16 = 0x18;
     const TSS_SELECTOR: u16 = 0x30;
     const IDT_SYSCALL_VECTOR: usize = 128;
+    const USER_PAGE_BASE: u64 = 0x4000_0000;
+    const USER_PAGE_WINDOW_SIZE: u64 = 0x20_0000;
+    const PAGE_SIZE: u64 = 4096;
 
     #[repr(C, packed)]
     #[derive(Clone, Copy)]
@@ -368,6 +371,90 @@ pub mod x86_64 {
             core::arch::asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack, preserves_flags));
         }
         true
+    }
+
+    pub const fn user_page_address_valid(address: u64) -> bool {
+        address >= USER_PAGE_BASE
+            && address < USER_PAGE_BASE + USER_PAGE_WINDOW_SIZE
+            && address & (PAGE_SIZE - 1) == 0
+    }
+
+    pub fn invalidate_user_page(address: u64) -> bool {
+        if !user_page_address_valid(address) {
+            return false;
+        }
+        // SAFETY: The address is restricted to the fixed, page-aligned user
+        // window; callers cannot request an arbitrary virtual or physical
+        // address, and INVLPG only invalidates the current address space.
+        unsafe {
+            core::arch::asm!(
+                "invlpg [{}]",
+                in(reg) address,
+                options(nostack, preserves_flags)
+            );
+        }
+        true
+    }
+
+    pub fn enable_nx_if_supported() -> bool {
+        let maximum = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+        let supported = maximum >= 0x8000_0001
+            && (core::arch::x86_64::__cpuid(0x8000_0001).edx & (1 << 20)) != 0;
+        let (cr0, efer_nxe) = unsafe {
+            // SAFETY: This routine changes only the architectural CR0.WP and
+            // EFER.NXE bits; no caller-supplied address, port, or pointer is
+            // accepted, and the MSR index is the fixed IA32_EFER register.
+            let cr0: u64;
+            core::arch::asm!(
+                "mov {}, cr0",
+                out(reg) cr0,
+                options(nomem, nostack, preserves_flags)
+            );
+            core::arch::asm!(
+                "mov cr0, {}",
+                in(reg) cr0 | (1 << 16),
+                options(nomem, nostack, preserves_flags)
+            );
+            let low: u32;
+            let high: u32;
+            if supported {
+                core::arch::asm!(
+                    "rdmsr",
+                    in("ecx") 0xc000_0080u32,
+                    out("eax") low,
+                    out("edx") high,
+                    options(nomem, nostack)
+                );
+                core::arch::asm!(
+                    "wrmsr",
+                    in("ecx") 0xc000_0080u32,
+                    in("eax") low | (1 << 11),
+                    in("edx") high,
+                    options(nomem, nostack)
+                );
+            } else {
+                low = 0;
+                high = 0;
+            }
+            let final_cr0: u64;
+            core::arch::asm!(
+                "mov {}, cr0",
+                out(reg) final_cr0,
+                options(nomem, nostack, preserves_flags)
+            );
+            let final_low: u32;
+            let final_high: u32;
+            core::arch::asm!(
+                "rdmsr",
+                in("ecx") 0xc000_0080u32,
+                out("eax") final_low,
+                out("edx") final_high,
+                options(nomem, nostack)
+            );
+            let _ = (low, high);
+            (final_cr0, ((final_high as u64) << 32) | final_low as u64)
+        };
+        supported && cr0 & (1 << 16) != 0 && efer_nxe & (1 << 11) != 0
     }
 
     pub fn vga_cursor_position() -> (usize, usize) {
@@ -635,5 +722,15 @@ mod tests {
         assert!(super::x86_64::tss_stack_top_valid(0x8000));
         assert!(!super::x86_64::tss_stack_top_valid(0));
         assert!(!super::x86_64::tss_stack_top_valid(0x8001));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn user_page_invalidation_boundary_rejects_unaligned_and_outside_addresses() {
+        assert!(super::x86_64::user_page_address_valid(0x4000_0000));
+        assert!(super::x86_64::user_page_address_valid(0x401f_f000));
+        assert!(!super::x86_64::user_page_address_valid(0x3fff_f000));
+        assert!(!super::x86_64::user_page_address_valid(0x4200_0000));
+        assert!(!super::x86_64::user_page_address_valid(0x4000_0001));
     }
 }
