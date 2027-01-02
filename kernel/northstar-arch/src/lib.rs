@@ -252,12 +252,32 @@ pub mod aarch64 {
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64 {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
     use super::{Arch, AtaRegister, X86IoPort};
 
     pub const COM1: u16 = 0x3f8;
     const VGA_TEXT_BASE: usize = 0xb8000;
     const VGA_ROWS: usize = 25;
     const VGA_COLUMNS: usize = 80;
+    static VGA_ROW: AtomicUsize = AtomicUsize::new(0);
+    static VGA_COLUMN: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn vga_cursor_position() -> (usize, usize) {
+        (
+            VGA_ROW.load(Ordering::Relaxed),
+            VGA_COLUMN.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn vga_set_cursor_position(row: usize, column: usize) -> bool {
+        if row >= VGA_ROWS || column >= VGA_COLUMNS {
+            return false;
+        }
+        VGA_ROW.store(row, Ordering::Relaxed);
+        VGA_COLUMN.store(column, Ordering::Relaxed);
+        true
+    }
 
     pub fn vga_clear_or_scroll(row: usize) -> bool {
         if row > VGA_ROWS {
@@ -490,5 +510,15 @@ mod tests {
         assert_eq!(super::vga_cell_offset(24, 79), Some(24 * 80 + 79));
         assert_eq!(super::vga_cell_offset(25, 0), None);
         assert_eq!(super::vga_cell_offset(0, 80), None);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vga_cursor_state_rejects_out_of_range_coordinates() {
+        assert!(super::x86_64::vga_set_cursor_position(3, 7));
+        assert_eq!(super::x86_64::vga_cursor_position(), (3, 7));
+        assert!(!super::x86_64::vga_set_cursor_position(25, 0));
+        assert!(!super::x86_64::vga_set_cursor_position(0, 80));
+        assert_eq!(super::x86_64::vga_cursor_position(), (3, 7));
     }
 }

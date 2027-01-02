@@ -10,7 +10,8 @@ use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, write_bytes};
 use core::slice::from_raw_parts;
 use northstar_arch::{X86IoPort};
 use northstar_arch::x86_64::{
-    io_read_u8, io_write_u8, vga_clear_or_scroll, vga_write_cell,
+    io_read_u8, io_write_u8, vga_clear_or_scroll, vga_cursor_position,
+    vga_set_cursor_position, vga_write_cell,
 };
 use northstar_kernel_core::agent_contract::{CapabilityHandle, CapabilityRights, NamespaceId};
 #[cfg(all(
@@ -370,10 +371,6 @@ static mut KEYBOARD_QUEUE: KeyQueue = KeyQueue::new();
 static mut TTY_LINE_EDITOR: LineEditor = LineEditor::new();
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 static mut KEYBOARD_INPUT_REPORTED: bool = false;
-#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
-static mut VGA_ROW: usize = 0;
-#[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
-static mut VGA_COLUMN: usize = 0;
 static mut NX_ENABLED: bool = false;
 #[unsafe(no_mangle)]
 static mut USER_FPU_STATES: [FpuState; MAX_RUNTIME_TASKS] = [FpuState([0; 512]); MAX_RUNTIME_TASKS];
@@ -643,8 +640,7 @@ fn serial_write(text: &[u8]) {
 
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 fn vga_update_cursor() {
-    let row = unsafe { addr_of!(VGA_ROW).read() };
-    let column = unsafe { addr_of!(VGA_COLUMN).read() };
+    let (row, column) = vga_cursor_position();
     let position = (row * 80 + column) as u16;
     port_out(X86IoPort::VgaCursorIndex, 0x0f);
     port_out(X86IoPort::VgaCursorData, position as u8);
@@ -672,17 +668,13 @@ fn vga_initialize() {
     for row in 0..25 {
         vga_clear_row(row);
     }
-    unsafe {
-        addr_of_mut!(VGA_ROW).write(0);
-        addr_of_mut!(VGA_COLUMN).write(0);
-    }
+    let _ = vga_set_cursor_position(0, 0);
     vga_update_cursor();
 }
 
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 fn vga_write_byte(byte: u8) {
-    let mut row = unsafe { addr_of!(VGA_ROW).read() };
-    let mut column = unsafe { addr_of!(VGA_COLUMN).read() };
+    let (mut row, mut column) = vga_cursor_position();
     match byte {
         b'\r' => column = 0,
         b'\n' => {
@@ -708,10 +700,7 @@ fn vga_write_byte(byte: u8) {
         }
     }
     vga_scroll_if_needed(&mut row, &mut column);
-    unsafe {
-        addr_of_mut!(VGA_ROW).write(row);
-        addr_of_mut!(VGA_COLUMN).write(column);
-    }
+    let _ = vga_set_cursor_position(row, column);
     vga_update_cursor();
 }
 
