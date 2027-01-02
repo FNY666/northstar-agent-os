@@ -68,7 +68,7 @@ from typing import Any, Mapping, Sequence
 #: records the rule version it ran under, so "no findings" from an older rule
 #: set is reported as drift rather than trusted (same habit as
 #: ``skill_audit.RULES_VERSION``).
-RULES_VERSION = "mcp-admission-rules/6"
+RULES_VERSION = "mcp-admission-rules/7"
 
 #: Identity of admission decisions, reported in scan/policy dicts so a log line
 #: can say which rules produced it.
@@ -169,6 +169,14 @@ MCP_SERVER_GIT_CRITICAL_ADVISORIES: tuple[str, ...] = (
 MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE_ADVISORY = "GHSA-wmqp-mjqx-wrvr"
 MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE_LAST_AFFECTED_VERSION = (2026, 12, 18)
 MCP_SERVER_GIT_CREDENTIAL_DISCLOSURE_FIXED_VERSION = (2026, 12, 25)
+
+#: v2.11.0 fixed a second Git credential disclosure when Git constructs a
+#: remote-helper URL through insteadOf rules or legacy remote files. Exact
+#: pins through 2026.12.25 are affected; the release is 2027.1.1.
+#: https://github.com/modelcontextprotocol/servers/security/advisories/GHSA-767g-jfjh-q6cm
+MCP_SERVER_GIT_REMOTE_HELPER_CREDENTIAL_ADVISORY = "GHSA-767g-jfjh-q6cm"
+MCP_SERVER_GIT_REMOTE_HELPER_CREDENTIAL_LAST_AFFECTED_VERSION = (2026, 12, 25)
+MCP_SERVER_GIT_REMOTE_HELPER_CREDENTIAL_FIXED_RELEASE = "2027.1.1"
 
 #: The latest mcp-server-git release reviewed for the separate repository
 #: trust-model finding. Future exact date pins get a high-severity review
@@ -441,6 +449,15 @@ def _mcp_server_git_credential_disclosure_is_affected(spec: _PackageSpec) -> boo
     )
 
 
+def _mcp_server_git_remote_helper_credential_is_affected(spec: _PackageSpec) -> bool:
+    """Whether an exact pin falls within GHSA-767g-jfjh-q6cm."""
+    version = _mcp_server_git_version(spec)
+    return (
+        version is not None
+        and version <= MCP_SERVER_GIT_REMOTE_HELPER_CREDENTIAL_LAST_AFFECTED_VERSION
+    )
+
+
 def _mcp_server_git_needs_trust_model_review(spec: _PackageSpec) -> bool:
     """Whether an exact pin is newer than the last release reviewed for repo trust."""
     version = _mcp_server_git_version(spec)
@@ -472,6 +489,23 @@ def scan_server(name: str, settings: Mapping[str, Any]) -> tuple[AdmissionFindin
                         recommendation=(
                             "Upgrade to mcp-server-git 2026.12.25. The upstream advisory marks "
                             "versions through 2026.12.18 as affected."
+                        ),
+                    )
+                )
+            if _mcp_server_git_remote_helper_credential_is_affected(spec):
+                findings.append(
+                    AdmissionFinding(
+                        rule="MCP_SERVER_GIT_REMOTE_HELPER_CREDENTIAL_DISCLOSURE",
+                        severity="high",
+                        server=name,
+                        message=(
+                            f'server "{name}" pins mcp-server-git@{spec.version}, affected by '
+                            f"{MCP_SERVER_GIT_REMOTE_HELPER_CREDENTIAL_ADVISORY}: "
+                            "a Git error may expose credentials in a remote-helper URL"
+                        ),
+                        recommendation=(
+                            f"Upgrade to mcp-server-git {MCP_SERVER_GIT_REMOTE_HELPER_CREDENTIAL_FIXED_RELEASE}. "
+                            "The upstream release marks versions through 2026.12.25 as affected."
                         ),
                     )
                 )
