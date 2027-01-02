@@ -270,6 +270,8 @@ pub mod x86_64 {
     const USER_PAGE_BASE: u64 = 0x4000_0000;
     const USER_PAGE_WINDOW_SIZE: u64 = 0x20_0000;
     const PAGE_SIZE: u64 = 4096;
+    const FRAME_POOL_START: u64 = 0x0010_0000;
+    const FRAME_POOL_END: u64 = 0x4000_0000;
 
     #[repr(C, packed)]
     #[derive(Clone, Copy)]
@@ -394,6 +396,68 @@ pub mod x86_64 {
             );
         }
         true
+    }
+
+    pub const fn user_page_table_inputs_valid(cr3: u64, address: u64) -> bool {
+        cr3 & (PAGE_SIZE - 1) == 0
+            && cr3 >= FRAME_POOL_START
+            && cr3 < FRAME_POOL_END
+            && user_page_address_valid(address)
+    }
+
+    pub fn user_page_table_accessible(cr3: u64, address: u64, writable: bool) -> bool {
+        if !user_page_table_inputs_valid(cr3, address) {
+            return false;
+        }
+        const TABLE_ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
+        const PRESENT_USER: u64 = 0x5;
+        const WRITABLE: u64 = 0x2;
+        const HUGE_PAGE: u64 = 1 << 7;
+        let indices = [
+            ((address >> 39) & 0x1ff) as usize,
+            ((address >> 30) & 0x1ff) as usize,
+            ((address >> 21) & 0x1ff) as usize,
+            ((address >> 12) & 0x1ff) as usize,
+        ];
+        let table_address = |entry: u64, allow_write: bool, huge_allowed: bool| {
+            if entry & PRESENT_USER != PRESENT_USER
+                || (allow_write && entry & WRITABLE == 0)
+                || (!huge_allowed && entry & HUGE_PAGE != 0)
+            {
+                return None;
+            }
+            let address = entry & TABLE_ADDRESS_MASK;
+            (address >= FRAME_POOL_START && address < FRAME_POOL_END).then_some(address)
+        };
+        // SAFETY: cr3 and every descended table address are page-aligned and
+        // bounded to the fixed frame pool before dereference; indices are four
+        // 9-bit values, so no caller-controlled pointer or arbitrary memory
+        // read is exposed. The function returns only an accessibility boolean.
+        unsafe {
+            let Some(pdpt) = table_address(
+                (cr3 as *const u64).add(indices[0]).read(),
+                writable,
+                false,
+            ) else {
+                return false;
+            };
+            let Some(pd) = table_address(
+                (pdpt as *const u64).add(indices[1]).read(),
+                writable,
+                false,
+            ) else {
+                return false;
+            };
+            let Some(pt) = table_address(
+                (pd as *const u64).add(indices[2]).read(),
+                writable,
+                false,
+            ) else {
+                return false;
+            };
+            let leaf = (pt as *const u64).add(indices[3]).read();
+            leaf & PRESENT_USER == PRESENT_USER && (!writable || leaf & WRITABLE != 0)
+        }
     }
 
     pub fn enable_nx_if_supported() -> bool {
@@ -732,5 +796,15 @@ mod tests {
         assert!(!super::x86_64::user_page_address_valid(0x3fff_f000));
         assert!(!super::x86_64::user_page_address_valid(0x4200_0000));
         assert!(!super::x86_64::user_page_address_valid(0x4000_0001));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn user_page_table_boundary_rejects_unaligned_or_out_of_pool_roots() {
+        assert!(super::x86_64::user_page_table_inputs_valid(0x0010_0000, 0x4000_0000));
+        assert!(!super::x86_64::user_page_table_inputs_valid(0x0010_0001, 0x4000_0000));
+        assert!(!super::x86_64::user_page_table_inputs_valid(0, 0x4000_0000));
+        assert!(!super::x86_64::user_page_table_inputs_valid(0x4000_0000, 0x4000_0000));
+        assert!(!super::x86_64::user_page_table_inputs_valid(0x0010_0000, 0x4200_0000));
     }
 }

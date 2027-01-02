@@ -15,6 +15,8 @@ use northstar_arch::x86_64::{
     invalidate_user_page as arch_invalidate_user_page, set_tss_rsp0 as arch_set_tss_rsp0,
     vga_clear_or_scroll, vga_cursor_position, vga_set_cursor_position, vga_write_cell,
 };
+#[cfg(northstar_fat16_boot)]
+use northstar_arch::x86_64::user_page_table_accessible as arch_user_page_table_accessible;
 use northstar_kernel_core::agent_contract::{CapabilityHandle, CapabilityRights, NamespaceId};
 #[cfg(all(
     not(northstar_timer_preemption_test),
@@ -1705,56 +1707,7 @@ fn report_fat16_rejection(error: fat16::Error<AtaError>) -> ! {
 
 #[cfg(northstar_fat16_boot)]
 fn user_leaf_is_accessible(cr3: u64, address: u64, writable: bool) -> bool {
-    const TABLE_ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
-    const PRESENT_USER: u64 = 0x5;
-    const WRITABLE: u64 = 0x2;
-    const HUGE_PAGE: u64 = 1 << 7;
-
-    fn table_address(entry: u64, writable: bool, huge_allowed: bool) -> Option<u64> {
-        if entry & PRESENT_USER != PRESENT_USER
-            || (writable && entry & WRITABLE == 0)
-            || (!huge_allowed && entry & HUGE_PAGE != 0)
-        {
-            return None;
-        }
-        let address = entry & TABLE_ADDRESS_MASK;
-        (FRAME_POOL_START..FRAME_POOL_END)
-            .contains(&address)
-            .then_some(address)
-    }
-
-    if cr3 & (PAGE_SIZE as u64 - 1) != 0 || !(FRAME_POOL_START..FRAME_POOL_END).contains(&cr3) {
-        return false;
-    }
-    let indices = [
-        ((address >> 39) & 0x1ff) as usize,
-        ((address >> 30) & 0x1ff) as usize,
-        ((address >> 21) & 0x1ff) as usize,
-        ((address >> 12) & 0x1ff) as usize,
-    ];
-    let Some(pdpt) = table_address(
-        unsafe { (cr3 as *const u64).add(indices[0]).read() },
-        writable,
-        false,
-    ) else {
-        return false;
-    };
-    let Some(pd) = table_address(
-        unsafe { (pdpt as *const u64).add(indices[1]).read() },
-        writable,
-        false,
-    ) else {
-        return false;
-    };
-    let Some(pt) = table_address(
-        unsafe { (pd as *const u64).add(indices[2]).read() },
-        writable,
-        false,
-    ) else {
-        return false;
-    };
-    let leaf = unsafe { (pt as *const u64).add(indices[3]).read() };
-    leaf & PRESENT_USER == PRESENT_USER && (!writable || leaf & WRITABLE != 0)
+    arch_user_page_table_accessible(cr3, address, writable)
 }
 
 #[cfg(northstar_fat16_boot)]
