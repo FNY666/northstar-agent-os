@@ -18,6 +18,8 @@ use northstar_arch::x86_64::{
     zero_frame as arch_zero_frame,
     current_task_id as arch_current_task_id,
     current_task_index as arch_current_task_index,
+    clear_fpu_state as arch_clear_fpu_state,
+    copy_fpu_state as arch_copy_fpu_state,
     idle_context_active as arch_idle_context_active,
     set_current_task_id as arch_set_current_task_id,
     set_current_task_index as arch_set_current_task_index,
@@ -243,11 +245,6 @@ struct Page([u8; PAGE_SIZE]);
 #[repr(C, align(4096))]
 struct ElfPageSet([[u8; PAGE_SIZE]; MAX_ELF_PAGES]);
 
-#[allow(dead_code)]
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-struct FpuState([u8; 512]);
-
 /*
  * This exactly follows the architectural long-mode TSS byte layout. The I/O
  * bitmap offset is set to 104 while the descriptor limit is 103, so CPL3 I/O
@@ -356,8 +353,6 @@ static mut TTY_LINE_EDITOR: LineEditor = LineEditor::new();
 #[cfg(all(northstar_serial_shell, not(northstar_serial_console)))]
 static mut KEYBOARD_INPUT_REPORTED: bool = false;
 static mut NX_ENABLED: bool = false;
-#[unsafe(no_mangle)]
-static mut USER_FPU_STATES: [FpuState; MAX_RUNTIME_TASKS] = [FpuState([0; 512]); MAX_RUNTIME_TASKS];
 static mut OBSERVED_RING3_MASK: u8 = 0;
 #[cfg(northstar_agent_contract_audit_integrity_tamper_test)]
 static mut OBSERVED_AUDIT_TAMPER_MASK: u8 = 0;
@@ -447,8 +442,6 @@ static mut OBSERVED_CHILD_SECOND_REAPED: bool = false;
 static mut PROCESS_TEST_FREE_FRAMES_BASELINE: usize = 0;
 static mut ELF_LOAD_SCRATCH: ElfPageSet = ElfPageSet([[0; PAGE_SIZE]; MAX_ELF_PAGES]);
 static mut IDLE_KERNEL_STACK: Page = Page([0; PAGE_SIZE]);
-#[unsafe(no_mangle)]
-static mut IDLE_FPU_STATE: FpuState = FpuState([0; 512]);
 
 #[cfg(any(
     northstar_process_lifecycle_test,
@@ -2696,10 +2689,7 @@ fn spawn_fat16_child(
             .cast::<RuntimeTask>()
             .add(child_slot)
             .write(child);
-        addr_of_mut!(USER_FPU_STATES)
-            .cast::<FpuState>()
-            .add(child_slot)
-            .write(FpuState([0; 512]));
+        let _ = arch_clear_fpu_state(child_slot);
     }
     let free_after = frame_allocator_mut().free_count();
     serial_write(b"NORTHSTAR_PROCESS_SPAWNED task=");
@@ -3266,8 +3256,7 @@ fn create_process_child(
             .cast::<RuntimeTask>()
             .add(slot)
             .write(runtime);
-        let fpu_states = addr_of_mut!(USER_FPU_STATES).cast::<FpuState>();
-        copy_nonoverlapping(fpu_states, fpu_states.add(slot), 1);
+        let _ = arch_copy_fpu_state(0, slot);
         write_bytes(
             addr_of_mut!(ELF_LOAD_SCRATCH.0).cast::<u8>(),
             0,
@@ -3349,13 +3338,8 @@ fn create_process_child(
 fn clear_process_child_resources(runtime: &RuntimeTask) -> bool {
     let mut owned = runtime.owned_frames;
     let released = release_owned_frames(&mut owned);
-    unsafe {
-        addr_of_mut!(USER_FPU_STATES)
-            .cast::<FpuState>()
-            .add(2)
-            .write(FpuState([0; 512]));
-    }
-    released && owned.count == 0
+    let fpu_state_cleared = arch_clear_fpu_state(2);
+    fpu_state_cleared && released && owned.count == 0
 }
 
 #[cfg(any(
@@ -5497,10 +5481,7 @@ fn handle_syscall(frame: &mut TrapFrame) -> *mut TrapFrame {
                         exit_qemu(0x11);
                     }
                     unsafe {
-                        addr_of_mut!(USER_FPU_STATES)
-                            .cast::<FpuState>()
-                            .add(child_index)
-                            .write(FpuState([0; 512]));
+                        let _ = arch_clear_fpu_state(child_index);
                         addr_of_mut!(RUNTIME_TASKS)
                             .cast::<RuntimeTask>()
                             .add(child_index)

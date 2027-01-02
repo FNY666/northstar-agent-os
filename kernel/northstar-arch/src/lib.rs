@@ -264,12 +264,22 @@ pub mod x86_64 {
     static VGA_ROW: AtomicUsize = AtomicUsize::new(0);
     static VGA_COLUMN: AtomicUsize = AtomicUsize::new(0);
     const MAX_TASK_SLOTS: usize = 3;
+    const FPU_STATE_BYTES: usize = 512;
+    #[repr(C, align(16))]
+    pub struct FpuStateStorage([u8; MAX_TASK_SLOTS * FPU_STATE_BYTES]);
+    #[repr(C, align(16))]
+    pub struct IdleFpuStateStorage([u8; FPU_STATE_BYTES]);
     #[unsafe(no_mangle)]
     pub static CURRENT_TASK_INDEX: AtomicUsize = AtomicUsize::new(0);
     #[unsafe(no_mangle)]
     pub static CURRENT_TASK_ID: AtomicU32 = AtomicU32::new(1);
     #[unsafe(no_mangle)]
     pub static IDLE_CONTEXT_ACTIVE: AtomicBool = AtomicBool::new(false);
+    #[unsafe(no_mangle)]
+    pub static mut USER_FPU_STATES: FpuStateStorage =
+        FpuStateStorage([0; MAX_TASK_SLOTS * FPU_STATE_BYTES]);
+    #[unsafe(no_mangle)]
+    pub static mut IDLE_FPU_STATE: IdleFpuStateStorage = IdleFpuStateStorage([0; FPU_STATE_BYTES]);
 
     const KERNEL_CODE_SELECTOR: u16 = 0x18;
     const TSS_SELECTOR: u16 = 0x30;
@@ -354,6 +364,46 @@ pub mod x86_64 {
 
     pub fn set_idle_context_active(active: bool) {
         IDLE_CONTEXT_ACTIVE.store(active, Ordering::Relaxed);
+    }
+
+    pub fn clear_fpu_state(slot: usize) -> bool {
+        if !task_slot_index_valid(slot) {
+            return false;
+        }
+        update_fpu_state(slot, None);
+        true
+    }
+
+    pub fn copy_fpu_state(source: usize, destination: usize) -> bool {
+        if !task_slot_index_valid(source) || !task_slot_index_valid(destination) {
+            return false;
+        }
+        if source == destination {
+            return true;
+        }
+        update_fpu_state(destination, Some(source));
+        true
+    }
+
+    fn update_fpu_state(destination: usize, source: Option<usize>) {
+        // SAFETY: callers validate every slot against the fixed three-slot
+        // table; each operation covers exactly one 512-byte save area, and a
+        // copy is only requested for distinct slots.
+        unsafe {
+            let destination_ptr = core::ptr::addr_of_mut!(USER_FPU_STATES)
+                    .cast::<u8>()
+                    .add(destination * FPU_STATE_BYTES);
+            match source {
+                Some(source) => core::ptr::copy_nonoverlapping(
+                    core::ptr::addr_of!(USER_FPU_STATES)
+                        .cast::<u8>()
+                        .add(source * FPU_STATE_BYTES),
+                    destination_ptr,
+                    FPU_STATE_BYTES,
+                ),
+                None => core::ptr::write_bytes(destination_ptr, 0, FPU_STATE_BYTES),
+            }
+        }
     }
 
     pub fn set_tss_rsp0(stack_top: u64) -> bool {
@@ -966,6 +1016,17 @@ mod tests {
         super::x86_64::set_idle_context_active(true);
         assert!(super::x86_64::idle_context_active());
         super::x86_64::set_idle_context_active(false);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fpu_state_handles_reject_out_of_range_slots() {
+        assert!(super::x86_64::clear_fpu_state(0));
+        assert!(super::x86_64::copy_fpu_state(0, 1));
+        assert!(super::x86_64::copy_fpu_state(1, 1));
+        assert!(!super::x86_64::clear_fpu_state(3));
+        assert!(!super::x86_64::copy_fpu_state(0, 3));
+        assert!(!super::x86_64::copy_fpu_state(3, 0));
     }
 
     #[cfg(target_arch = "x86_64")]
